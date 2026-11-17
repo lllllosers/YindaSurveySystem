@@ -197,14 +197,15 @@ class DeploymentProgress(QDialog):
         self.setWindowModality(Qt.WindowModal)
         self.resize(790, 650)
         self.running = True
-        self.started = False
+        self.completed = set()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 24, 26, 24)
         self.heading = QLabel("正在部署 Web Center")
         self.heading.setObjectName("title")
         layout.addWidget(self.heading)
         self.meter = QProgressBar()
-        self.meter.setRange(0, 0)
+        self.meter.setRange(0, len(STEPS))
+        self.meter.setValue(0)
         layout.addWidget(self.meter)
         self.rows = {}
         for key, title in STEPS:
@@ -224,6 +225,9 @@ class DeploymentProgress(QDialog):
         self.retry_button = QPushButton("重试配置")
         self.retry_button.hide()
         actions.addWidget(self.retry_button)
+        self.recheck_button = QPushButton("重新检查")
+        self.recheck_button.hide()
+        actions.addWidget(self.recheck_button)
         self.uninstall_button = QPushButton("卸载后台服务")
         self.uninstall_button.hide()
         actions.addWidget(self.uninstall_button)
@@ -236,20 +240,37 @@ class DeploymentProgress(QDialog):
 
     def update_step(self, key, state, detail):
         if key in self.rows:
-            self.rows[key].setText({"running": "◌  ", "complete": "✓  ", "failed": "!  "}[state] + dict(STEPS)[key] + "    " + {"running": "正在执行", "complete": "已完成", "failed": "失败"}[state])
-        if detail:
+            labels = {"running": "◌  ", "complete": "✓  ", "failed": "!  ", "pending": "◷  "}
+            states = {"running": "正在执行", "complete": "已完成", "failed": "失败", "pending": "待确认"}
+            self.rows[key].setText(labels[state] + dict(STEPS)[key] + "    " + states[state])
+            if state == "complete":
+                self.completed.add(key)
+            else:
+                self.completed.discard(key)
+            self.meter.setValue(len(self.completed))
+        if detail and (state == "running" or (state == "complete" and key != "verify")):
             self.detail.append(dict(STEPS).get(key, key) + "：" + detail)
+
+    def begin_recheck(self):
+        self.running = True
+        self.heading.setText("正在重新检查网页就绪")
+        self.recheck_button.hide()
+        self.retry_button.hide()
+        self.uninstall_button.hide()
+        self.return_button.setEnabled(False)
 
     def finish(self, result=None, error="", can_uninstall=False):
         self.running = False
-        self.meter.setRange(0, 1)
-        self.meter.setValue(1 if not error else 0)
         self.return_button.setEnabled(True)
         if error:
             self.heading.setText("安装未完成，请按提示处理")
             self.detail.append(error)
             self.retry_button.show()
             self.uninstall_button.setVisible(can_uninstall)
+        elif not result.get("ok", True):
+            self.heading.setText("服务已运行，网页就绪尚未确认")
+            self.detail.append("探测日志：" + result["log_path"])
+            self.recheck_button.show()
         else:
             self.heading.setText("Web Center 已成功启动")
             self.url = result.get("local_url", "")

@@ -87,6 +87,17 @@ class ServerManager:
     def uninstall(self):
         return ServiceManager(self.require_config()).uninstall()
 
+    def repair_data_permissions(self):
+        manager = ServiceManager(self.require_config())
+        state = manager.status()
+        if state["state"] != "absent" and not state["owned"]:
+            raise RuntimeError("当前服务属于其他安装目录，请从对应目录运行控制台。")
+        return manager.repair_data_permissions()
+
+    def recheck(self, *, progress=None):
+        from deployment.installer import recheck
+        return recheck(self.require_config(), progress)
+
     def retry_startup(self):
         manager = ServiceManager(self.require_config())
         try:
@@ -158,7 +169,7 @@ class ServerManager:
                 self.home = config.install_root
             raise
         self.home = config.install_root
-        self._log("部署完成。")
+        self._log(message["message"])
         return message
 
     def backup_status(self, config) -> dict:

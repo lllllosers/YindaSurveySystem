@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import ctypes
 from ctypes import wintypes
 import json
@@ -61,8 +62,11 @@ def serve(config) -> int:
         if not stop:
             raise RuntimeError(f"无法创建服务停止事件，Windows 错误 {event_error}。")
         from app.main import app
+        logging_config = deepcopy(uvicorn.config.LOGGING_CONFIG)
+        for formatter in logging_config["formatters"].values():
+            formatter["fmt"] = "%(asctime)s " + formatter["fmt"]
         server = uvicorn.Server(uvicorn.Config(app, host=config.listen_host, port=config.web_port,
-            proxy_headers=False, workers=1, timeout_graceful_shutdown=30))
+            proxy_headers=False, workers=1, timeout_graceful_shutdown=30, log_config=logging_config))
         def watch():
             while not finished.is_set():
                 if kernel.WaitForSingleObject(stop, 250) == 0:

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import csv
+from datetime import datetime
 import hashlib
+from http.client import HTTPException
 import ipaddress
 import json
 import os
@@ -12,7 +15,8 @@ import socket
 import subprocess
 import sys
 import time
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
+from urllib.error import HTTPError
 from xml.etree import ElementTree as ET
 
 from deployment.config import DeploymentConfig
@@ -93,12 +97,30 @@ def lan_ipv4() -> list[str]:
     return sorted(set(addresses))
 
 
-def health(url: str, route: str = "/api/v1/health") -> bool:
+class NoHealthRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def probe_health(url: str, route: str) -> dict:
+    result = {"time": datetime.now().astimezone().isoformat(), "url": url + route, "http_status": None, "ok": False}
     try:
-        with build_opener(ProxyHandler({})).open(url + route, timeout=2) as response:
-            return response.status == 200 and json.loads(response.read(4096)).get("status") == "ok"
-    except (OSError, ValueError):
-        return False
+        with build_opener(ProxyHandler({}), NoHealthRedirect()).open(result["url"], timeout=2) as response:
+            result["http_status"] = response.status
+            payload = json.loads(response.read(4096))
+            result["ok"] = response.status == 200 and isinstance(payload, dict) and payload.get("status") == "ok"
+            if not result["ok"]:
+                result["error"] = "UnexpectedHealthResponse"
+    except HTTPError as exc:
+        result.update(http_status=exc.code, error="HTTPError")
+        exc.close()
+    except (OSError, ValueError, HTTPException) as exc:
+        result["error"] = type(getattr(exc, "reason", exc)).__name__
+    return result
+
+
+def health(url: str, route: str = "/api/v1/health") -> bool:
+    return probe_health(url, route)["ok"]
 
 
 def port_available(host: str, port: int) -> bool:
@@ -112,6 +134,37 @@ def port_available(host: str, port: int) -> bool:
         return False
     finally:
         sock.close()
+
+
+def protect_config_acl(path: Path, directory: bool):
+    """Replace the private ACL; never inherit data-reader access on credentials."""
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    convert = api.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    get_dacl = api.GetSecurityDescriptorDacl
+    get_dacl.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+                         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL)]
+    set_security = api.SetNamedSecurityInfoW
+    set_security.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD] + [ctypes.c_void_p] * 4
+    set_security.restype = wintypes.DWORD
+    inherit = "OICI" if directory else ""
+    sddl = f"D:P(A;{inherit};FA;;;BA)(A;{inherit};FA;;;SY)(A;{inherit};FRFX;;;LS)"
+    descriptor = ctypes.c_void_p()
+    if not convert(sddl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        dacl, present, defaulted = ctypes.c_void_p(), wintypes.BOOL(), wintypes.BOOL()
+        if not get_dacl(descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not present or not dacl:
+            raise RuntimeError("无法读取保护配置所需的访问控制列表。")
+        result = set_security(str(path), 1, 0x80000004, None, None, dacl, None)
+        if result:
+            raise ctypes.WinError(result)
+    finally:
+        free = ctypes.windll.kernel32.LocalFree
+        free.argtypes = [ctypes.c_void_p]
+        free(descriptor)
 
 
 class ServiceManager:
@@ -129,6 +182,70 @@ class ServiceManager:
         if result.returncode:
             raise ServiceError(message, result=result, log_dir=self.log_dir)
         return result
+
+    def protect_config(self):
+        private = self.config.config_file.parent
+        private.mkdir(parents=True, exist_ok=True)
+        try:
+            if private.is_symlink() or private.is_junction() or self.config.config_file.is_symlink():
+                raise RuntimeError("配置目录或文件不能使用链接。")
+            protect_config_acl(private, directory=True)
+            if self.config.config_file.is_file():
+                protect_config_acl(self.config.config_file, directory=False)
+        except OSError as exc:
+            raise ServiceError(f"保护运行配置失败，Windows 错误 {exc.winerror}。", log_dir=self.log_dir) from None
+
+    def repair_data_permissions(self):
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            raise RuntimeError("请以管理员身份运行控制台后修复数据访问权限。")
+        cfg = self.config
+        self.protect_config()
+        result = self.checked(["whoami.exe", "/user", "/fo", "csv", "/nh"], "无法读取部署用户的 Windows SID。")
+        row = next(csv.reader(result.stdout.strip().splitlines()), [])
+        if len(row) != 2 or not re.fullmatch(r"S-1-\d+(?:-\d+)+", row[1]):
+            raise RuntimeError("无法识别部署用户的 Windows SID。")
+        operator = "*" + row[1]
+        self.checked(["icacls.exe", cfg.data_root, "/inheritance:r", "/grant:r",
+                      "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F",
+                      "*S-1-5-19:RX", f"{operator}:RX", "/Q"], "数据根目录权限设置失败。")
+        if cfg.file_base != cfg.data_root:
+            self.checked(["icacls.exe", cfg.file_base, "/grant:r", "*S-1-5-19:RX", f"{operator}:RX", "/Q"],
+                         "旧版成果上级目录权限设置失败。")
+        for path, service_access in ((cfg.storage_dir, "M"), (self.log_dir, "M"),
+                                     (cfg.data_root / "backups", "RX"), (cfg.data_root / "packages", "RX")):
+            if not path.is_dir():
+                continue
+            if path.is_symlink() or path.is_junction():
+                raise RuntimeError(f"数据子目录 {path} 使用链接，请由维护人员单独核对权限。")
+            self.checked(["icacls.exe", path, "/grant:r", f"*S-1-5-19:(OI)(CI){service_access}",
+                          f"{operator}:(OI)(CI)RX", "/Q"], f"数据子目录 {path} 权限设置失败。")
+        return f"已为当前 Windows 用户 {row[0]} 设置日常读取权限。数据目录：{cfg.data_root}"
+
+    def wait_ready(self, *, timeout=45, interval=1):
+        """Confirm SCM and both local endpoints independently of process enumeration."""
+        deadline = time.monotonic() + timeout
+        log_path = self.log_dir / "startup-probes.log"
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as output:
+            while True:
+                state = self.status()
+                if not state["owned"] or state["state"] != "running":
+                    raise ServiceError("检查网页时，本安装的 Windows 服务已不在运行。", status=state, log_dir=self.log_dir)
+                probes = [probe_health(self.config.local_url, route)
+                          for route in ("/api/v1/health", "/api/v1/health/database")]
+                for probe in probes:
+                    output.write(json.dumps(probe, ensure_ascii=False) + "\n")
+                output.flush()
+                if all(probe["ok"] for probe in probes):
+                    final_state = self.status()
+                    if final_state["owned"] and final_state["state"] == "running" and final_state.get("pid") == state.get("pid"):
+                        return True
+                if time.monotonic() >= deadline:
+                    final_state = self.status()
+                    if not final_state["owned"] or final_state["state"] != "running":
+                        raise ServiceError("等待网页时 Windows 服务已停止。", status=final_state, log_dir=self.log_dir)
+                    return False
+                time.sleep(interval)
 
     def check_port(self):
         cfg = self.config
@@ -349,16 +466,11 @@ class ServiceManager:
         if not self.wrapper.is_file() or not self.server.is_file():
             raise RuntimeError("缺少正式交付程序或 WinSW，请使用完整交付包。")
         self.server_action("--check")
-        # Restrict the data root without removing inheritance from every descendant.
-        self.checked(["icacls.exe", self.config.data_root, "/inheritance:r", "/grant:r",
-                      "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-19:RX", "/Q"],
-                     "数据根目录权限设置失败。")
-        for path in {self.config.install_root, self.config.file_base} - {self.config.data_root}:
-            self.checked(["icacls.exe", path, "/grant", "*S-1-5-19:RX", "/Q"], "安装目录访问权限设置失败。")
+        self.repair_data_permissions()
+        self.checked(["icacls.exe", self.config.install_root, "/grant", "*S-1-5-19:RX", "/Q"],
+                     "程序目录访问权限设置失败。")
         self.checked(["icacls.exe", self.wrapper.parent, "/grant", "*S-1-5-19:(OI)(CI)RX", "/Q"],
                      "服务程序读取权限设置失败。")
-        for path in (self.config.storage_dir, self.log_dir, self.config.data_root / "backups", self.config.data_root / "packages"):
-            self.checked(["icacls.exe", path, "/grant", "*S-1-5-19:(OI)(CI)M", "/Q"], "数据子目录写权限设置失败。")
         self.write_xml()
         if status["state"] == "stopped":
             return "已修复本安装的服务文件权限和运行配置。"
@@ -404,8 +516,7 @@ class ServiceManager:
                             return "服务已停止，监听端口已释放。"
                         time.sleep(0.5)
                     return f"本安装服务与后台进程已停止，端口 {self.config.web_port} 仍无法绑定。{self.port_owners()}"
-                if health(self.config.local_url) and self.owns_listener():
-                    return "服务已运行，本机 HTTP 健康检查通过。"
+                return "Windows 服务已运行。"
             if action == "start" and status["state"] == "stopped" and status.get("win32_exit"):
                 break
             time.sleep(0.5)

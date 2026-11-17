@@ -9,7 +9,7 @@ import shutil
 
 from branding import PRODUCT_EXE
 from deployment.config import atomic_write, safe_error, validate_admin
-from deployment.service import LEGACY_TASK_NOTICE, ServiceError, ServiceManager, health, run
+from deployment.service import LEGACY_TASK_NOTICE, ServiceError, ServiceManager
 
 STEPS = (("environment", "检查安装环境"), ("postgres", "检查 PostgreSQL"),
          ("database", "准备专用数据库与运行账号"), ("initialize", "初始化 Web Center"),
@@ -29,6 +29,53 @@ class DeploymentError(RuntimeError):
     def __init__(self, step, reason, log_path):
         self.step, self.reason, self.log_path = step, reason, str(log_path)
         super().__init__(f"{dict(STEPS)[step]}失败：{reason}\n{REMEDIES[step]}\n安装日志：{log_path}")
+
+
+def verify_access(manager, emit):
+    emit("verify", "running", "正在检查本机 Web 和数据库。")
+    log_path = manager.log_dir / "startup-probes.log"
+    ready = manager.wait_ready()
+    message = "Web Center 已成功启动。" if ready else "Windows 服务正在运行，网页或数据库就绪尚未确认。可重新检查。"
+    emit("verify", "complete" if ready else "pending", message)
+    return {"ok": ready, "local_url": manager.config.local_url, "message": message, "log_path": str(log_path)}
+
+
+def recheck(config, progress=None):
+    manager = ServiceManager(config)
+    log_path = manager.log_dir / "install.log"
+    state_path = config.data_root / "config/install-status.json"
+    history = json.loads(state_path.read_text(encoding="utf-8"))["events"] if state_path.is_file() else []
+    completed = {event["step"] for event in history if event["state"] == "complete"}
+    for step, _ in STEPS[:-2]:
+        if step in completed and progress:
+            progress(step, "complete", "")
+
+    def emit(step, state, detail):
+        event = {"step": step, "state": state, "detail": detail, "time": datetime.now().astimezone().isoformat()}
+        history.append(event)
+        try:
+            with log_path.open("a", encoding="utf-8") as output:
+                output.write(json.dumps(event, ensure_ascii=False) + "\n")
+            atomic_write(state_path, json.dumps({"events": history}, ensure_ascii=False, indent=2))
+        except OSError:
+            if progress:
+                progress(step, "notice", "安装日志未能写入，请核对数据目录权限。")
+        if progress:
+            progress(step, state, detail)
+
+    try:
+        state = manager.status()
+        if not state["owned"] or state["state"] != "running":
+            raise ServiceError("本安装的 Windows 服务当前未运行。请先启动服务。", status=state, log_dir=manager.log_dir)
+        if "start" not in completed:
+            emit("start", "complete", "Windows 服务已运行。")
+        elif progress:
+            progress("start", "complete", "")
+        return verify_access(manager, emit)
+    except Exception as exc:
+        reason = safe_error(exc)
+        emit("verify", "failed", reason)
+        raise DeploymentError("verify", reason, log_path) from None
 
 
 def install_payload(source: Path, destination: Path) -> None:
@@ -111,11 +158,7 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
             ServiceManager(existing).recover_residual()
         manager.check_port()
         install_payload(source, config.install_root)
-        folder = config.data_root / "config"
-        folder.mkdir(parents=True, exist_ok=True)
-        acl = run(["icacls.exe", folder, "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-19:(OI)(CI)R", "/T", "/Q"])
-        if acl.returncode:
-            raise ServiceError("无法保护运行账号配置，请核对数据目录权限。", result=acl, log_dir=log_path.parent)
+        manager.protect_config()
         config.save()
         write_state = True
         emit(stage, "complete", "程序位置与运行配置已确认。")
@@ -130,11 +173,7 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
             detail = operation()
             emit(stage, "complete", detail)
         stage = "verify"
-        emit(stage, "running")
-        if not health(config.local_url) or not health(config.local_url, "/api/v1/health/database"):
-            raise RuntimeError("本机 Web 或数据库健康检查未通过。")
-        emit(stage, "complete", "Web Center 已成功启动。")
-        return {"ok": True, "local_url": config.local_url, "message": "Web Center 已成功启动", "log_path": str(log_path)}
+        return verify_access(manager, emit)
     except Exception as exc:
         reason = safe_error(exc)
         emit(stage, "failed", reason, exc)

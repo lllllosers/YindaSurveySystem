@@ -259,6 +259,10 @@ class ServerConsole(QMainWindow):
         self.pages[4].addWidget(self.button("首次安装 / 修改运行配置", self.setup, "primary"))
         self.retry_button = self.button("接续已初始化的安装并启动", lambda: self.action("retry_startup"))
         self.pages[4].addWidget(self.retry_button)
+        self.recheck_button = self.button("重新检查网页就绪", self.recheck_deployment)
+        self.pages[4].addWidget(self.recheck_button)
+        self.repair_acl_button = self.button("修复当前用户的数据访问权限", lambda: self.action("repair_data_permissions"))
+        self.pages[4].addWidget(self.repair_acl_button)
         self.uninstall_button = self.button("卸载后台服务并保留数据", lambda: self.action("uninstall"), "danger")
         self.pages[4].addWidget(self.uninstall_button)
         self.minimize_button = self.button("最小化到任务栏", self.showMinimized)
@@ -337,8 +341,8 @@ class ServerConsole(QMainWindow):
         else:
             self.log_view.setPlainText(str(result))
             self.statusBar().showMessage(str(result).splitlines()[-1])
-            if name == "uninstall":
-                QMessageBox.information(self, "卸载结果", str(result))
+            if name in {"uninstall", "repair_data_permissions"}:
+                QMessageBox.information(self, "操作结果", str(result))
             QTimer.singleShot(0, self.refresh)
 
     def show_checks(self, result):
@@ -357,6 +361,8 @@ class ServerConsole(QMainWindow):
         self.copy_button.setEnabled(self.current is not None)
         self.uninstall_button.setEnabled(self.current is not None)
         self.retry_button.setEnabled(self.current is not None)
+        self.recheck_button.setEnabled(self.current is not None)
+        self.repair_acl_button.setEnabled(self.current is not None)
         self.hide_button.setEnabled(self.tray.isVisible())
         self.setup_button.setVisible(self.current is None)
         if not self.current:
@@ -422,6 +428,8 @@ class ServerConsole(QMainWindow):
             self.copy_button.setEnabled(False)
             self.uninstall_button.setEnabled(False)
             self.retry_button.setEnabled(False)
+            self.recheck_button.setEnabled(False)
+            self.repair_acl_button.setEnabled(False)
             self.setup_button.setVisible(False)
             for button in self.operation_buttons.values():
                 button.setEnabled(False)
@@ -450,6 +458,9 @@ class ServerConsole(QMainWindow):
                 self, "卸载 Web Center", "确认停止并卸载本安装的后台服务？数据库、成果和备份会保留。"
                 "若数据在程序目录内，会整体归档到同级目录。卸载后退出控制台即可手动移除程序目录。") != QMessageBox.Yes:
             return
+        if name == "repair_data_permissions" and QMessageBox.question(
+                self, "修复数据访问权限", "为当前运行控制台的 Windows 用户授予数据目录、成果、日志和备份的读取权限？") != QMessageBox.Yes:
+            return
         handler = {"preflight": self.manager.preflight, "backup": self.manager.backup, "autostart": self.manager.install_autostart, "install": self.manager.install}.get(name)
         self.submit(name, handler or getattr(self.manager, name))
 
@@ -467,16 +478,28 @@ class ServerConsole(QMainWindow):
         if accepted:
             args = (wizard.config, wizard.deploy_mode, wizard.username, wizard.password, wizard.database_admin)
             wizard.clear_secrets()
-            self.deployment_dialog = DeploymentProgress(self)
-            self.deployment_dialog.retry_button.clicked.connect(lambda: self.deployment_followup("retry"))
-            self.deployment_dialog.uninstall_button.clicked.connect(lambda: self.deployment_followup("uninstall"))
-            self.deployment_dialog.show()
+            self.open_deployment_progress()
             submitted = self.submit("deploy", lambda: self.manager.deploy(*args, progress=self.bridge.progress.emit))
             if not submitted:
                 self.deployment_dialog.finish(error="当前另一个维护操作正在执行，请等待其完成后重试；安装未被提交。")
         else:
             wizard.clear_secrets()
             self.timer.start(15000)
+
+    def open_deployment_progress(self):
+        self.deployment_dialog = DeploymentProgress(self)
+        self.deployment_dialog.retry_button.clicked.connect(lambda: self.deployment_followup("retry"))
+        self.deployment_dialog.uninstall_button.clicked.connect(lambda: self.deployment_followup("uninstall"))
+        self.deployment_dialog.recheck_button.clicked.connect(self.recheck_deployment)
+        self.deployment_dialog.show()
+
+    def recheck_deployment(self):
+        if self.busy and self.active_task != "status":
+            return
+        if not self.deployment_dialog or not self.deployment_dialog.isVisible():
+            self.open_deployment_progress()
+        self.deployment_dialog.begin_recheck()
+        self.submit("deploy", lambda: self.manager.recheck(progress=self.bridge.progress.emit))
 
     def deployment_followup(self, action):
         self.deployment_dialog.accept()

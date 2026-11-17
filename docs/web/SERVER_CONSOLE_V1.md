@@ -53,6 +53,12 @@ PostgreSQL 自己管理其数据库物理目录，不在程序更新范围内。
 
 安装错误查看数据目录下 `logs/install.log` 与 `config/install-status.json`。服务控制错误可在「运行与诊断 → 操作日志」查看，包含原始命令退出码和可取得的 SCM 状态、Win32 及服务退出码。WinSW 的 wrapper、out、err 日志位于数据目录下的 `logs`。
 
+第六步确认 Windows 服务属于本安装且处于运行状态。第七步轮询本机 Web 和数据库健康接口。默认检查 `http://127.0.0.1:8000/api/v1/health` 及 `/api/v1/health/database`。若服务仍运行而页面尚未就绪，选择「重新检查」，或下次从「安装与设置 → 重新检查网页就绪」接续。每次探测的时间、实际 URL、HTTP 状态或异常类型保存在 `data/logs/startup-probes.log`。
+
+安装时为运行管理员控制台的 Windows 用户设置日常读取权限。请在负责日常运维的同一 Windows 账号下以管理员身份运行；如果 UAC 使用了另一账号的凭据，权限授予实际运行控制台的账号。日志、成果及备份可在普通资源管理器中读取和复制，`config/runtime.env` 继续受独立保护。
+
+已有安装可使用「安装与设置 → 修复当前用户的数据访问权限」。若当前安装仍使用旧二进制，从新版解压目录以管理员身份运行 `引大调查Web中心.exe --home "原程序目录"`，再点击修复或重新检查。该方式复用原配置和服务，保留原数据及程序版本。可在 PowerShell 中使用 `Start-Process -Verb RunAs -FilePath ".\引大调查Web中心.exe" -ArgumentList '--home "原程序绝对目录"'`。
+
 稳定服务 ID `YindaWebCenterService`、显示名 `Yinda Web Center`，长期复用且不随应用版本变化。WinSW v2.12.0 x64（MIT）以 `NT AUTHORITY\LocalService` 延迟自动启动，程序目录只读执行，数据目录允许必要读写。停止使用部署专属 Windows 命名事件，优雅退出 Uvicorn。控制台按 SCM 注册路径核对归属，不按端口杀其他程序。
 
 旧 `YindaWebCenter` 计划任务存在时，**包括已禁用任务**，新部署及启动都会拒绝。先确认旧 Web 服务/进程已停止，必要时导出旧任务 XML，再由维护人员核对并人工移除任务注册项。仅禁用不够。本程序不会自动删除历史任务。若存在早期 `YindaWebCenterV1` 草案服务，由管理员用原配置和原 wrapper 核对后处理，不能用新 XML 操作旧项。

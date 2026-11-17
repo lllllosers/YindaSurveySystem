@@ -10,6 +10,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from PySide6.QtWidgets import QApplication, QDialog
 import launcher
 from launcher import ServerConsole
+from server_setup import DeploymentProgress
+from deployment.installer import STEPS
+
+
+def test_readiness_progress_keeps_completed_steps_and_shows_error_once():
+    app = QApplication.instance() or QApplication([])
+    dialog = DeploymentProgress()
+    for step, _ in STEPS[:-1]:
+        dialog.update_step(step, "complete", "")
+    dialog.update_step("verify", "pending", "")
+    dialog.finish({"ok": False, "log_path": "startup-probes.log"})
+    assert dialog.meter.value() == 6 and not dialog.recheck_button.isHidden()
+    dialog.begin_recheck()
+    dialog.update_step("verify", "failed", "唯一错误详情")
+    dialog.finish(error="唯一错误详情")
+    assert dialog.meter.value() == 6
+    assert dialog.detail.toPlainText().count("唯一错误详情") == 1
+    dialog.close()
+    app.processEvents()
 
 
 def test_accepted_wizard_submits_deployment_and_shows_result(tmp_path, monkeypatch):

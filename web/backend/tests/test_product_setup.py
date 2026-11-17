@@ -3,7 +3,6 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from pathlib import Path
 import sys
 import json
-from types import SimpleNamespace
 
 import pytest
 from PySide6.QtWidgets import QApplication
@@ -67,20 +66,22 @@ def test_existing_layout_load_is_legacy_and_new_layout_is_flat(config):
     assert existing.storage_dir == config.data_root / "data/storage"
 
 
-@pytest.mark.parametrize("fail_step", [None, "postgres", "install"])
+@pytest.mark.parametrize("fail_step", [None, "postgres", "install", "start", "pending"])
 def test_pipeline_has_step_feedback_and_no_later_actions_after_failure(config, monkeypatch, fail_step):
     if sys.platform != "win32":
         pytest.skip("Windows setup")
     events, actions = [], []
     monkeypatch.setattr(installer.ctypes.windll.shell32, "IsUserAnAdmin", lambda: True)
     monkeypatch.setattr(installer, "install_payload", lambda *a: None)
-    monkeypatch.setattr(installer, "run", lambda *a, **k: SimpleNamespace(returncode=0))
-    monkeypatch.setattr(installer, "health", lambda *a: True)
     class Service:
-        def __init__(self, cfg): pass
+        def __init__(self, cfg):
+            self.config = cfg
+            self.log_dir = cfg.data_root / "logs"
         def status(self): return {"state": "absent", "owned": False}
         def legacy_task(self): return False
         def check_port(self): pass
+        def protect_config(self): pass
+        def wait_ready(self): return fail_step != "pending"
         def server_action(self, action, **kwargs):
             actions.append(action)
             if fail_step == "postgres" and action == "--postgres-check":
@@ -91,21 +92,68 @@ def test_pipeline_has_step_feedback_and_no_later_actions_after_failure(config, m
             if fail_step == "install":
                 raise RuntimeError("测试服务安装失败")
             return "test service installed"
-        def control(self, action): actions.append(action); return "test started"
+        def control(self, action):
+            actions.append(action)
+            if fail_step == "start":
+                raise RuntimeError("测试 SCM 启动失败")
+            return "test started"
     monkeypatch.setattr(installer, "ServiceManager", Service)
     callback = lambda *row: events.append(row)
-    if fail_step:
+    if fail_step in {"postgres", "install", "start"}:
         with pytest.raises(DeploymentError) as error:
             installer.deploy(config.install_root, config, "new", "admin", "Pass1234", database_admin={"username": "manager", "password": "do-not-store"}, progress=callback)
         assert error.value.step == fail_step
         assert events[-1][0:2] == (fail_step, "failed")
-        assert "start" not in actions
+        assert ("start" in actions) == (fail_step == "start")
     else:
         result = installer.deploy(config.install_root, config, "new", "admin", "Pass1234", progress=callback)
-        assert result["message"] == "Web Center 已成功启动"
-        assert [row[0] for row in events if row[1] == "complete"] == [step[0] for step in STEPS]
+        assert result["ok"] == (fail_step is None)
+        expected = STEPS[:-1] if fail_step == "pending" else STEPS
+        assert [row[0] for row in events if row[1] == "complete"] == [step[0] for step in expected]
+        if fail_step == "pending":
+            assert events[-1][0:2] == ("verify", "pending")
     assert "do-not-store" not in (config.data_root / "logs/install.log").read_text(encoding="utf-8")
     assert "do-not-store" not in config.config_file.read_text(encoding="utf-8")
+
+
+def test_pending_install_recheck_uses_only_existing_service_and_http(config, monkeypatch):
+    from dataclasses import replace
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from deployment.service import ServiceManager
+
+    responses = [503, 200, 200, 200]
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(responses.pop(0))
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        config = replace(config, listen_host="127.0.0.1", web_port=server.server_port)
+        config.ensure_directories()
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setattr(ServiceManager, "status", lambda self: {"owned": True, "state": "running", "pid": 2900})
+            monkeypatch.setattr(ServiceManager, "control", lambda *a: pytest.fail("recheck must not start/stop SCM"))
+            monkeypatch.setattr(ServiceManager, "server_action", lambda *a: pytest.fail("recheck must not initialize"))
+            manager = ServiceManager(config)
+            assert not manager.wait_ready(timeout=0)
+            history = [{"step": name, "state": "complete"} for name, _ in STEPS[:-1]]
+            state = config.config_file.parent / "install-status.json"
+            state.write_text(json.dumps({"events": history}), encoding="utf-8")
+            events = []
+            assert installer.recheck(config, lambda *row: events.append(row))["ok"]
+            assert [event[0] for event in events if event[1] == "complete"] == [name for name, _ in STEPS]
+            probes = [json.loads(line) for line in (manager.log_dir / "startup-probes.log").read_text(encoding="utf-8").splitlines()]
+            assert [probe["http_status"] for probe in probes] == [503, 200, 200, 200]
+            assert all(probe["time"] and probe["url"].startswith(config.local_url) for probe in probes)
+            assert probes[0]["error"] == "HTTPError"
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def test_no_admin_reports_environment_failure_without_touching_database(config, monkeypatch):
