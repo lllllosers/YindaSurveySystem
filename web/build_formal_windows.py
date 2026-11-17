@@ -50,7 +50,8 @@ def main():
     env.update(DB_PASSWORD="build-smoke-only-secret", APP_ENV="test", YINDA_CONFIG_FILE=str(stage / "nonexistent.env"))
     common = [sys.executable, "-m", "PyInstaller", "--onedir", "--noconfirm", "--noupx",
               "--paths", str(WEB), "--paths", str(WEB / "backend"), "--paths", str(ROOT),
-              "--workpath", str(stage / "work"), "--specpath", str(stage), "--distpath", str(stage / "dist")]
+              "--workpath", str(stage / "work"), "--specpath", str(stage), "--distpath", str(stage / "dist"),
+              "--copy-metadata", "psutil"]
     server = common + ["--name", "YindaWebServer", "--console", "--exclude-module", "PySide6",
         "--icon", str(WEB / "assets/YindaWebCenter.ico"),
         "--exclude-module", "alembic.testing", "--exclude-module", "shared.tests", "--exclude-module", "pytest",

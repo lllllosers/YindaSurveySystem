@@ -27,6 +27,20 @@ LEGACY_TASK_NOTICE = (
 )
 
 
+class ServiceError(RuntimeError):
+    def __init__(self, message, *, result=None, log_dir=None, status=None):
+        self.returncode = result.returncode if result is not None else None
+        self.status = status
+        if result is not None:
+            message += f"\n原始退出码：{result.returncode}"
+        if status:
+            message += (f"\nSCM：{status['state']}，PID {status.get('pid', 0)}，"
+                        f"Win32 {status.get('win32_exit', '未知')}，服务退出码 {status.get('service_exit', '未知')}")
+        if log_dir:
+            message += f"\n日志目录：{log_dir}"
+        super().__init__(message)
+
+
 def run(args, **kwargs):
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     encoding = kwargs.pop("encoding", "mbcs" if os.name == "nt" else "utf-8")
@@ -106,6 +120,132 @@ class ServiceManager:
         self.wrapper = config.install_root / "service" / "YindaWebService.exe"
         self.server = config.install_root / "service" / "YindaWebServer" / "YindaWebServer.exe"
 
+    @property
+    def log_dir(self):
+        return self.config.data_root / "logs"
+
+    def checked(self, args, message, **kwargs):
+        result = run(args, **kwargs)
+        if result.returncode:
+            raise ServiceError(message, result=result, log_dir=self.log_dir)
+        return result
+
+    def check_port(self):
+        cfg = self.config
+        if not port_available(cfg.listen_host, cfg.web_port):
+            owner = self.port_owners()
+            raise RuntimeError(f"Web 监听端口 {cfg.web_port} 已被占用或无法绑定。{owner}请在高级设置更换端口，或联系占用程序的管理员。")
+
+    def port_owners(self):
+        import psutil
+
+        try:
+            sockets = psutil.net_connections(kind="tcp")
+        except (OSError, psutil.Error):
+            return "无法查询监听进程。"
+        owners = set()
+        for connection in sockets:
+            if connection.status != psutil.CONN_LISTEN or connection.laddr.port != self.config.web_port:
+                continue
+            address = connection.laddr.ip
+            if self.config.listen_host != "0.0.0.0" and address not in {self.config.listen_host, "0.0.0.0", "::"}:
+                continue
+            pid = connection.pid
+            if pid is None:
+                continue
+            try:
+                owners.add(f"{psutil.Process(pid).name()}（PID {pid}）")
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                owners.add(f"PID {pid}")
+        return "监听进程：" + "、".join(sorted(owners)) + "。" if owners else "未找到可识别的监听进程。"
+
+    def owns_listener(self):
+        import psutil
+
+        for pid, action in self.residual_processes():
+            if action != "--serve":
+                continue
+            try:
+                if any(item.status == psutil.CONN_LISTEN and item.laddr.port == self.config.web_port
+                       for item in psutil.Process(pid).net_connections(kind="tcp")):
+                    return True
+            except psutil.NoSuchProcess:
+                continue
+        return False
+
+    def residual_processes(self):
+        import psutil
+
+        owned = []
+        for proc in psutil.process_iter(["name"]):
+            if (proc.info["name"] or "").lower() not in {"yindawebserver.exe", "yindawebservice.exe"}:
+                continue
+            try:
+                image = Path(proc.exe())
+                if image == self.wrapper:
+                    owned.append((proc.pid, "wrapper"))
+                elif image == self.server:
+                    args = proc.cmdline()
+                    if len(args) != 4 or args[1] != "--config" or Path(args[2]) != self.config.config_file:
+                        raise RuntimeError(f"PID {proc.pid} 的运行配置无法确认为本安装，请检查进程归属。")
+                    owned.append((proc.pid, args[3]))
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied:
+                raise RuntimeError(f"无法确认 PID {proc.pid} 的进程归属，请以管理员身份检查。") from None
+        return owned
+
+    def recover_residual(self):
+        pids = self.residual_processes()
+        if not pids:
+            return
+        state = self.status()
+        if not (state["state"] == "absent" or (state["owned"] and state["state"] == "stopped")):
+            raise RuntimeError("SCM 状态已变化，请等待服务状态稳定后重试。")
+        if any(action == "--serve" for _, action in pids):
+            self.server_action("--stop")
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            if not self.residual_processes():
+                return
+            time.sleep(0.5)
+        raise ServiceError(f"未确认本安装后台进程 {pids} 已退出。", log_dir=self.log_dir)
+
+    def uninstall(self):
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            raise RuntimeError("请以管理员身份运行控制台后卸载。")
+        status = self.status()
+        if status["state"] != "absent":
+            if not status["owned"]:
+                raise RuntimeError("同名服务属于其他安装目录，无法卸载。")
+            self.control("stop")
+            status = self.status()
+            if not status["owned"] or status["state"] != "stopped":
+                raise ServiceError("卸载前未确认本服务已停止。", status=status, log_dir=self.log_dir)
+            self.checked(["sc.exe", "delete", SERVICE_ID], "SCM 删除服务注册失败。")
+            for _ in range(20):
+                if self.status()["state"] == "absent":
+                    break
+                time.sleep(0.5)
+            else:
+                raise RuntimeError("SCM 尚未移除服务注册。请关闭 Windows 服务管理器后重试。")
+        self.recover_residual()
+        cfg = self.config
+        data = cfg.data_root.resolve()
+        program = cfg.install_root.resolve()
+        if not data.is_relative_to(program):
+            return f"服务已卸载。保留的数据：{data}\n退出控制台后可删除程序目录。"
+        if data == program:
+            raise RuntimeError("数据根等于程序目录，请先由维护人员归档数据。")
+        from datetime import datetime
+        archive = program.with_name(program.name + "-data-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+        try:
+            data.rename(archive)
+        except OSError as exc:
+            raise RuntimeError(f"服务已卸载，数据仍在 {data}。无法归档到 {archive}（错误 {getattr(exc, 'winerror', None) or exc.errno}）。"
+                               "请核对数据目录及其父目录的权限、属性和打开句柄，再重试卸载。") from None
+        return f"服务已卸载。数据已整体保留在：{archive}\n退出控制台后可删除程序目录。"
+
     def server_command(self, *args) -> list[str]:
         if self.server.is_file():
             return [str(self.server), "--config", str(self.config.config_file), *args]
@@ -116,10 +256,12 @@ class ServiceManager:
 
     def server_action(self, action: str, *, payload: dict | None = None) -> str:
         stream = {"input": json.dumps(payload)} if payload is not None else {"stdin": subprocess.DEVNULL}
-        result = run(self.server_command(action), **stream, encoding="utf-8", timeout=3700 if action == "--backup" else 120)
+        timeout = {"--backup": 3700, "--status": 12, "--stop": 15}.get(action, 120)
+        result = run(self.server_command(action), **stream, encoding="utf-8", timeout=timeout)
         if result.returncode:
             # server_entry emits only sanitized operational errors.
-            raise RuntimeError(result.stdout.strip()[-1800:] or "服务程序检查失败，请查看日志与诊断。")
+            raise ServiceError(result.stdout.strip()[-1800:] or "服务程序检查失败，请查看日志与诊断。",
+                               result=result, log_dir=self.log_dir)
         return result.stdout.strip()
 
     def status(self) -> dict:
@@ -135,17 +277,22 @@ class ServiceManager:
             return {"state": "absent", "owned": False}
         # Only our exact registered wrapper may be controlled. No PID killing.
         owned = os.path.normcase(image.strip('"')) == os.path.normcase(str(self.wrapper))
-        result = run(["sc.exe", "query", SERVICE_ID])
-        match = re.search(r":\s*(\d+)\s+(STOPPED|START_PENDING|STOP_PENDING|RUNNING|CONTINUE_PENDING|PAUSE_PENDING|PAUSED)\b", result.stdout)
-        state = {1: "stopped", 2: "starting", 3: "stopping", 4: "running"}.get(int(match[1]), "unknown") if match else "unknown"
-        return {"state": state, "owned": owned, "account": account, "automatic": startup == 2}
+        result = run(["sc.exe", "queryex", SERVICE_ID], timeout=10)
+        # queryex returns state, Win32 exit, service exit, checkpoint, wait hint and PID in that order.
+        numbers = re.findall(r"^[^:\r\n]+:[ \t]*(0x[\da-fA-F]+|\d+)(?=\s|$)", result.stdout, re.MULTILINE)
+        status = {"state": "unknown", "owned": owned, "account": account, "automatic": startup == 2,
+                  "query_exit": result.returncode}
+        if not result.returncode and len(numbers) >= 7:
+            _, state, win32, service, _, _, pid = (int(value, 16 if value.startswith("0x") else 10)
+                                                  for value in numbers[:7])
+            status.update(state={1: "stopped", 2: "starting", 3: "stopping", 4: "running"}.get(state, "unknown"),
+                          pid=pid, win32_exit=win32, service_exit=service)
+        return status
 
     def install_autostart(self) -> str:
         if not self.status()["owned"]:
             raise RuntimeError("请先安装此目录的正式 Windows 服务。")
-        result = run(["sc.exe", "config", SERVICE_ID, "start=", "delayed-auto"])
-        if result.returncode:
-            raise RuntimeError("设置开机自启失败，请以管理员身份运行控制台。")
+        self.checked(["sc.exe", "config", SERVICE_ID, "start=", "delayed-auto"], "设置开机自启失败。")
         return "已设置 Windows 服务开机延迟自动启动，无需登录或打开控制台。"
 
     def legacy_task(self) -> bool:
@@ -172,6 +319,8 @@ class ServiceManager:
         add("workingdirectory", self.server.parent)
         add("startmode", "Automatic")
         add("delayedAutoStart", "true")
+        if cfg.postgres_service_name:
+            add("depend", cfg.postgres_service_name)
         add("stoptimeout", "45 sec")
         account = ET.SubElement(root, "serviceaccount")
         ET.SubElement(account, "domain").text = "NT AUTHORITY"
@@ -192,25 +341,28 @@ class ServiceManager:
         if status["state"] != "absent":
             if not status["owned"]:
                 raise RuntimeError("同名服务不属于此安装目录，拒绝修改。")
-            return "此安装目录的服务已安装。"
+            if status["state"] != "stopped":
+                raise RuntimeError("请先停止本安装的服务，再修复服务配置。")
         if self.legacy_task():
             raise RuntimeError(LEGACY_TASK_NOTICE)
+        self.check_port()
         if not self.wrapper.is_file() or not self.server.is_file():
             raise RuntimeError("缺少正式交付程序或 WinSW，请使用完整交付包。")
         self.server_action("--check")
-        # Restrict credentials and persistent writes to administrator + SYSTEM + LocalService.
-        # Program files only grant LocalService read/execute; never full-control on program root.
-        for path, grants in ((self.config.data_root, ["*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-19:(OI)(CI)M"]),):
-            result = run(["icacls.exe", path, "/inheritance:r", "/grant:r", *grants, "/T", "/Q"])
-            if result.returncode:
-                raise RuntimeError("持久化目录权限设置失败，未安装服务。")
-        result = run(["icacls.exe", self.config.install_root, "/grant", "*S-1-5-19:(OI)(CI)RX", "/T", "/Q"])
-        if result.returncode:
-            raise RuntimeError("程序读取权限设置失败，未安装服务。")
+        # Restrict the data root without removing inheritance from every descendant.
+        self.checked(["icacls.exe", self.config.data_root, "/inheritance:r", "/grant:r",
+                      "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-19:RX", "/Q"],
+                     "数据根目录权限设置失败。")
+        for path in {self.config.install_root, self.config.file_base} - {self.config.data_root}:
+            self.checked(["icacls.exe", path, "/grant", "*S-1-5-19:RX", "/Q"], "安装目录访问权限设置失败。")
+        self.checked(["icacls.exe", self.wrapper.parent, "/grant", "*S-1-5-19:(OI)(CI)RX", "/Q"],
+                     "服务程序读取权限设置失败。")
+        for path in (self.config.storage_dir, self.log_dir, self.config.data_root / "backups", self.config.data_root / "packages"):
+            self.checked(["icacls.exe", path, "/grant", "*S-1-5-19:(OI)(CI)M", "/Q"], "数据子目录写权限设置失败。")
         self.write_xml()
-        result = run([self.wrapper, "install"])
-        if result.returncode:
-            raise RuntimeError("Windows 服务安装失败，请查看 WinSW 日志。")
+        if status["state"] == "stopped":
+            return "已修复本安装的服务文件权限和运行配置。"
+        self.checked([self.wrapper, "install"], "WinSW 注册服务失败。")
         return "Windows 服务已安装，低权限 LocalService，开机自动启动。"
 
     def control(self, action: str) -> str:
@@ -224,19 +376,41 @@ class ServiceManager:
         if action in {"start", "restart"}:
             if self.legacy_task():
                 raise RuntimeError(LEGACY_TASK_NOTICE)
+        if action == "restart":
+            self.control("stop")
+            return self.control("start")
+        if action == "start":
+            if status["state"] == "stopped":
+                self.recover_residual()
+                self.check_port()
+            elif status["state"] != "starting":
+                raise ServiceError("无法确认服务已停止，请刷新后重试。", status=status, log_dir=self.log_dir)
             self.server_action("--check")
-            if status["state"] == "stopped" and not port_available(self.config.listen_host, self.config.web_port):
-                raise RuntimeError("Web 监听端口已被占用；不会停止占用端口的其他程序。")
-        result = run([self.wrapper, action])
-        if result.returncode:
-            raise RuntimeError("服务操作失败。请检查管理员权限及运行日志。")
+        result = None
+        should_submit = status["state"] not in ({"stopped", "stopping"} if action == "stop" else {"starting"})
+        if should_submit:
+            result = run(["sc.exe", action, SERVICE_ID], timeout=15)
+            if result.returncode and not (action == "stop" and result.returncode == 1062):
+                raise ServiceError(f"SCM {action} 请求失败。", result=result, status=self.status(), log_dir=self.log_dir)
         expected = "stopped" if action == "stop" else "running"
-        for _ in range(40):
-            state = self.status()["state"]
-            if state == expected and (expected == "stopped" or health(self.config.local_url)):
-                return "服务已停止。" if expected == "stopped" else "服务已运行，本机 HTTP 健康检查通过。"
+        deadline = time.monotonic() + (55 if action == "stop" else 45)
+        while time.monotonic() < deadline:
+            status = self.status()
+            if status["state"] == expected and status["owned"]:
+                if action == "stop":
+                    self.recover_residual()
+                    for _ in range(10):
+                        if port_available(self.config.listen_host, self.config.web_port):
+                            return "服务已停止，监听端口已释放。"
+                        time.sleep(0.5)
+                    return f"本安装服务与后台进程已停止，端口 {self.config.web_port} 仍无法绑定。{self.port_owners()}"
+                if health(self.config.local_url) and self.owns_listener():
+                    return "服务已运行，本机 HTTP 健康检查通过。"
+            if action == "start" and status["state"] == "stopped" and status.get("win32_exit"):
+                break
             time.sleep(0.5)
-        raise RuntimeError("服务操作已提交，但尚未验证就绪。请刷新状态并查看日志。")
+        raise ServiceError(f"服务 {action} 未达到预期状态。请检查 WinSW wrapper、out、err 日志及系统事件。",
+                           result=result, status=status, log_dir=self.log_dir)
 
 
 def event_name(config: DeploymentConfig, kind: str) -> str:

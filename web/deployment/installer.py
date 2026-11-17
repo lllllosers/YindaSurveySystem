@@ -9,7 +9,7 @@ import shutil
 
 from branding import PRODUCT_EXE
 from deployment.config import atomic_write, safe_error, validate_admin
-from deployment.service import LEGACY_TASK_NOTICE, ServiceManager, health, run
+from deployment.service import LEGACY_TASK_NOTICE, ServiceError, ServiceManager, health, run
 
 STEPS = (("environment", "检查安装环境"), ("postgres", "检查 PostgreSQL"),
          ("database", "准备专用数据库与运行账号"), ("initialize", "初始化 Web Center"),
@@ -60,9 +60,12 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
     stage = "environment"
     events = []
     validated = False
+    write_state = False
     log_path = config.data_root / "logs/install.log"
-    def emit(step, state, detail=""):
+    def emit(step, state, detail="", error=None):
         event = {"step": step, "state": state, "detail": detail, "time": datetime.now().astimezone().isoformat()}
+        if isinstance(error, ServiceError):
+            event.update(returncode=error.returncode, scm={k: v for k, v in (error.status or {}).items() if k != "account"})
         events.append(event)
         if progress:
             progress(step, state, detail)
@@ -71,21 +74,22 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
             return
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write(config.data_root / "config/install-status.json", json.dumps({"events": events}, ensure_ascii=False, indent=2))
+            if write_state:
+                atomic_write(config.data_root / "config/install-status.json", json.dumps({"events": events}, ensure_ascii=False, indent=2))
             with log_path.open("a", encoding="utf-8") as output:
                 for event in events:
                     output.write(json.dumps(event, ensure_ascii=False) + "\n")
         except OSError:
             if progress:
-                progress(stage, "failed", "安装日志未能写入，请核对数据目录权限。")
+                progress(stage, "notice", "安装日志未能写入，请核对数据目录权限。")
     try:
         emit(stage, "running")
         config.validate()
-        validated = True
         if database_admin is not None and mode != "new":
             raise ValueError("接续已有部署时不能创建新库。")
         validate_admin(username, password)
         if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
+            validated = True
             raise RuntimeError("安装后台服务需要 Windows 管理员权限；请右键根目录主程序，选择“以管理员身份运行”后重试。")
         pointer = config.install_root / "config/deployment.json"
         if pointer.exists():
@@ -102,13 +106,18 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
             raise RuntimeError("同名服务属于其他目录，拒绝操作。")
         if manager.legacy_task():
             raise RuntimeError(LEGACY_TASK_NOTICE)
+        validated = True
+        if pointer.exists():
+            ServiceManager(existing).recover_residual()
+        manager.check_port()
         install_payload(source, config.install_root)
         folder = config.data_root / "config"
         folder.mkdir(parents=True, exist_ok=True)
         acl = run(["icacls.exe", folder, "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-19:(OI)(CI)R", "/T", "/Q"])
         if acl.returncode:
-            raise RuntimeError("无法保护运行账号配置，已停止安装；请核对数据目录权限。")
+            raise ServiceError("无法保护运行账号配置，请核对数据目录权限。", result=acl, log_dir=log_path.parent)
         config.save()
+        write_state = True
         emit(stage, "complete", "程序位置与运行配置已确认。")
         operations = (
             ("postgres", lambda: manager.server_action("--postgres-check", payload=database_admin)),
@@ -128,7 +137,7 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
         return {"ok": True, "local_url": config.local_url, "message": "Web Center 已成功启动", "log_path": str(log_path)}
     except Exception as exc:
         reason = safe_error(exc)
-        emit(stage, "failed", reason)
+        emit(stage, "failed", reason, exc)
         raise DeploymentError(stage, reason, log_path) from None
     finally:
         record()

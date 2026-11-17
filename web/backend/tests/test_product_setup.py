@@ -80,6 +80,7 @@ def test_pipeline_has_step_feedback_and_no_later_actions_after_failure(config, m
         def __init__(self, cfg): pass
         def status(self): return {"state": "absent", "owned": False}
         def legacy_task(self): return False
+        def check_port(self): pass
         def server_action(self, action, **kwargs):
             actions.append(action)
             if fail_step == "postgres" and action == "--postgres-check":

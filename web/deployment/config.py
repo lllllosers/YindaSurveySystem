@@ -129,7 +129,8 @@ class DeploymentConfig:
         path = Path(pointer["config_file"])
         if not path.is_absolute():
             raise ValueError("配置文件必须为绝对路径。")
-        values = dotenv_values(path, interpolate=False)
+        with path.open(encoding="utf-8-sig") as stream:
+            values = dotenv_values(stream=stream, interpolate=False)
         kwargs = {k: values[k.upper()] for k in cls.__dataclass_fields__ if k != "install_root" and k.upper() in values}
         kwargs["data_root"] = Path(kwargs["data_root"])
         kwargs["data_layout"] = values.get("DATA_LAYOUT", "legacy")
@@ -147,6 +148,10 @@ class DeploymentConfig:
 
 
 def safe_error(exc: Exception) -> str:
+    if isinstance(exc, PermissionError):
+        return "Windows 拒绝读取配置或访问目录。请右键主程序，选择“以管理员身份运行”，并核对安装目录权限。"
+    if type(exc).__name__ == "ServiceError" and type(exc).__module__ == "deployment.service":
+        return str(exc)
     if type(exc).__name__ == "DeploymentError" and type(exc).__module__ == "deployment.installer":
         return str(exc)
     if isinstance(exc, ModuleNotFoundError):

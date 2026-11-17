@@ -28,10 +28,13 @@ def serve(config) -> int:
     kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     mutex = kernel.CreateMutexW(None, False, event_name(config, "instance"))
-    if not mutex or ctypes.get_last_error() == 183:
+    mutex_error = ctypes.get_last_error()
+    if not mutex or mutex_error == 183:
         if mutex:
             kernel.CloseHandle(mutex)
-        raise RuntimeError("此部署已有运行实例。")
+        if mutex_error == 183:
+            raise RuntimeError("此部署已有运行实例。")
+        raise RuntimeError(f"无法创建部署互斥锁，Windows 错误 {mutex_error}。")
     stop = None
     try:
         preflight(config)
@@ -39,9 +42,24 @@ def serve(config) -> int:
             raise RuntimeError("缺少正式 Vue 页面。")
         if not port_available(config.listen_host, config.web_port):
             raise RuntimeError("监听端口已被其他程序占用。")
-        stop = kernel.CreateEventW(None, True, False, event_name(config, "stop"))
+        class SecurityAttributes(ctypes.Structure):
+            _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
+
+        convert = ctypes.WinDLL("advapi32", use_last_error=True).ConvertStringSecurityDescriptorToSecurityDescriptorW
+        convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        descriptor = ctypes.c_void_p()
+        # Only the creator, LocalService, SYSTEM and an elevated administrator can signal the stop event.
+        if not convert("D:P(A;;GA;;;OW)(A;;GA;;;LS)(A;;GA;;;SY)(A;;0x0002;;;BA)", 1, ctypes.byref(descriptor), None):
+            raise RuntimeError(f"无法设置停止事件权限，Windows 错误 {ctypes.get_last_error()}。")
+        try:
+            attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+            stop = kernel.CreateEventW(ctypes.byref(attributes), True, False, event_name(config, "stop"))
+            event_error = ctypes.get_last_error()
+        finally:
+            kernel.LocalFree.argtypes = [ctypes.c_void_p]
+            kernel.LocalFree(descriptor)
         if not stop:
-            raise RuntimeError("无法创建服务停止事件。")
+            raise RuntimeError(f"无法创建服务停止事件，Windows 错误 {event_error}。")
         from app.main import app
         server = uvicorn.Server(uvicorn.Config(app, host=config.listen_host, port=config.web_port,
             proxy_headers=False, workers=1, timeout_graceful_shutdown=30))
@@ -74,9 +92,14 @@ def stop_server(config) -> int:
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     handle = kernel.OpenEventW(2, False, event_name(config, "stop"))
     if not handle:
-        return 0  # Already stopped, WinSW handles failed-start cleanup.
+        code = ctypes.get_last_error()
+        if code == 2:
+            return 0
+        raise RuntimeError(f"无法打开停止事件，Windows 错误 {code}。")
     try:
-        return 0 if kernel.SetEvent(handle) else 1
+        if not kernel.SetEvent(handle):
+            raise RuntimeError(f"无法发送停止事件，Windows 错误 {ctypes.get_last_error()}。")
+        return 0
     finally:
         kernel.CloseHandle(handle)
 

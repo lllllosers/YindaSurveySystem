@@ -33,7 +33,11 @@ class ServerManager:
 
     @property
     def config(self) -> DeploymentConfig | None:
-        return DeploymentConfig.load(self.home) if (self.home / "config/deployment.json").is_file() else None
+        try:
+            (self.home / "config/deployment.json").stat()
+        except FileNotFoundError:
+            return None
+        return DeploymentConfig.load(self.home)
 
     def require_config(self) -> DeploymentConfig:
         config = self.config
@@ -55,7 +59,10 @@ class ServerManager:
             self._log(message)
             return message
         except Exception as exc:
-            self._log(safe_error(exc))
+            try:
+                self._log(safe_error(exc))
+            except OSError:
+                pass
             raise
 
     def start(self):
@@ -68,7 +75,36 @@ class ServerManager:
         return self._control("restart")
 
     def install(self):
-        return ServiceManager(self.require_config()).install()
+        try:
+            return ServiceManager(self.require_config()).install()
+        except Exception as exc:
+            try:
+                self._log(safe_error(exc))
+            except OSError:
+                pass
+            raise
+
+    def uninstall(self):
+        return ServiceManager(self.require_config()).uninstall()
+
+    def retry_startup(self):
+        manager = ServiceManager(self.require_config())
+        try:
+            status = manager.status()
+            if status["state"] == "running" and status["owned"]:
+                return manager.control("start")
+            if status["state"] != "absent" and (not status["owned"] or status["state"] != "stopped"):
+                raise RuntimeError("服务不属于本安装，或尚未停止。请先刷新服务状态。")
+            manager.recover_residual()
+            manager.check_port()
+            manager.install()
+            return manager.control("start")
+        except Exception as exc:
+            try:
+                self._log("接续服务启动失败：" + safe_error(exc))
+            except OSError:
+                pass
+            raise
 
     def install_autostart(self):
         message = ServiceManager(self.require_config()).install_autostart()

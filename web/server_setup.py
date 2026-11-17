@@ -113,7 +113,7 @@ class SetupWizard(QWizard):
         form.addRow(self.admin_group)
         self.mode.currentIndexChanged.connect(lambda: self.admin_group.setVisible(self.mode.currentData() == "create"))
         if current:
-            self.mode.setCurrentIndex(1 if current.state_file.exists() else 2)
+            self.mode.setCurrentIndex(1 if current.state_file.exists() else 0)
         download = QPushButton("安装 PostgreSQL 17：打开官方下载页")
         download.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://www.postgresql.org/download/windows/")))
         form.addRow(download)
@@ -221,6 +221,12 @@ class DeploymentProgress(QDialog):
         self.open_button.hide()
         self.open_button.clicked.connect(self.open_web)
         actions.addWidget(self.open_button)
+        self.retry_button = QPushButton("重试配置")
+        self.retry_button.hide()
+        actions.addWidget(self.retry_button)
+        self.uninstall_button = QPushButton("卸载后台服务")
+        self.uninstall_button.hide()
+        actions.addWidget(self.uninstall_button)
         self.return_button = QPushButton("返回控制台")
         self.return_button.setEnabled(False)
         self.return_button.clicked.connect(self.accept)
@@ -234,7 +240,7 @@ class DeploymentProgress(QDialog):
         if detail:
             self.detail.append(dict(STEPS).get(key, key) + "：" + detail)
 
-    def finish(self, result=None, error=""):
+    def finish(self, result=None, error="", can_uninstall=False):
         self.running = False
         self.meter.setRange(0, 1)
         self.meter.setValue(1 if not error else 0)
@@ -242,6 +248,8 @@ class DeploymentProgress(QDialog):
         if error:
             self.heading.setText("安装未完成，请按提示处理")
             self.detail.append(error)
+            self.retry_button.show()
+            self.uninstall_button.setVisible(can_uninstall)
         else:
             self.heading.setText("Web Center 已成功启动")
             self.url = result.get("local_url", "")

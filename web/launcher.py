@@ -8,7 +8,7 @@ import sys
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
     QPushButton, QStackedWidget, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -95,7 +95,7 @@ class ServerConsole(QMainWindow):
         self.deploying = False
         self.wizard_open = False
         self.deployment_dialog = None
-        self.exiting = False
+        self.status_error = ""
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.bridge = Bridge()
         self.bridge.done.connect(self.finished)
@@ -257,9 +257,14 @@ class ServerConsole(QMainWindow):
         self.settings.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.pages[4].addWidget(self.settings)
         self.pages[4].addWidget(self.button("首次安装 / 修改运行配置", self.setup, "primary"))
-        self.tray_option = QCheckBox("关闭窗口时收起到托盘，后台服务保持运行")
-        self.tray_option.setChecked(True)
-        self.pages[4].addWidget(self.tray_option)
+        self.retry_button = self.button("接续已初始化的安装并启动", lambda: self.action("retry_startup"))
+        self.pages[4].addWidget(self.retry_button)
+        self.uninstall_button = self.button("卸载后台服务并保留数据", lambda: self.action("uninstall"), "danger")
+        self.pages[4].addWidget(self.uninstall_button)
+        self.minimize_button = self.button("最小化到任务栏", self.showMinimized)
+        self.pages[4].addWidget(self.minimize_button)
+        self.hide_button = self.button("收起到托盘", self.hide)
+        self.pages[4].addWidget(self.hide_button)
         self.pages[4].addWidget(self.button("退出控制台（不停止后台服务）", self.exit_console))
         self.pages[4].addStretch()
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
@@ -332,6 +337,8 @@ class ServerConsole(QMainWindow):
         else:
             self.log_view.setPlainText(str(result))
             self.statusBar().showMessage(str(result).splitlines()[-1])
+            if name == "uninstall":
+                QMessageBox.information(self, "卸载结果", str(result))
             QTimer.singleShot(0, self.refresh)
 
     def show_checks(self, result):
@@ -342,11 +349,15 @@ class ServerConsole(QMainWindow):
             self.checks.addTopLevelItem(item)
 
     def show_status(self, result):
+        self.status_error = ""
         self.last_status = result
         self.current = result["config"]
         self.addresses = result["addresses"]
         self.statusBar().showMessage("最近检查 " + result["checked_at"])
         self.copy_button.setEnabled(self.current is not None)
+        self.uninstall_button.setEnabled(self.current is not None)
+        self.retry_button.setEnabled(self.current is not None)
+        self.hide_button.setEnabled(self.tray.isVisible())
         self.setup_button.setVisible(self.current is None)
         if not self.current:
             self.banner.setText("尚未完成首次安装。请到“安装与设置”开始，控制台会引导创建本系统专用数据库。")
@@ -392,10 +403,28 @@ class ServerConsole(QMainWindow):
         if name == "deploy":
             self.deploying = False
             if self.deployment_dialog:
-                self.deployment_dialog.finish(error=message)
+                try:
+                    config = self.manager.config
+                except (OSError, ValueError, KeyError):
+                    config = None
+                if config:
+                    message += f"\n保留的安装配置：{config.config_file}\n已完成的步骤见上方。安装后的服务可接续或卸载，数据库与文件按原位置保留。"
+                self.deployment_dialog.finish(error=message, can_uninstall=config is not None)
             self.timer.start(15000)
         elif name == "status":
+            self.status_error = message
+            self.current = None
+            self.last_status = {}
             self.banner.setText("状态检查未完成：" + message)
+            for card in (self.web_card, self.database_card, self.backup_card):
+                card.set_state("无法检查", message)
+            self.url_label.setText("访问地址未确认")
+            self.copy_button.setEnabled(False)
+            self.uninstall_button.setEnabled(False)
+            self.retry_button.setEnabled(False)
+            self.setup_button.setVisible(False)
+            for button in self.operation_buttons.values():
+                button.setEnabled(False)
         else:
             QMessageBox.warning(self, "操作未完成", message)
 
@@ -417,11 +446,18 @@ class ServerConsole(QMainWindow):
             return
         if name == "backup" and QMessageBox.question(self, "备份数据库与成果", "备份期间将短暂停止本系统 Web，完成后恢复原有状态。现在开始备份？") != QMessageBox.Yes:
             return
+        if name == "uninstall" and QMessageBox.question(
+                self, "卸载 Web Center", "确认停止并卸载本安装的后台服务？数据库、成果和备份会保留。"
+                "若数据在程序目录内，会整体归档到同级目录。卸载后退出控制台即可手动移除程序目录。") != QMessageBox.Yes:
+            return
         handler = {"preflight": self.manager.preflight, "backup": self.manager.backup, "autostart": self.manager.install_autostart, "install": self.manager.install}.get(name)
         self.submit(name, handler or getattr(self.manager, name))
 
     def setup(self):
         if self.busy:
+            return
+        if self.status_error:
+            QMessageBox.warning(self, "无法读取安装配置", self.status_error)
             return
         self.wizard_open = True
         self.timer.stop()
@@ -432,6 +468,8 @@ class ServerConsole(QMainWindow):
             args = (wizard.config, wizard.deploy_mode, wizard.username, wizard.password, wizard.database_admin)
             wizard.clear_secrets()
             self.deployment_dialog = DeploymentProgress(self)
+            self.deployment_dialog.retry_button.clicked.connect(lambda: self.deployment_followup("retry"))
+            self.deployment_dialog.uninstall_button.clicked.connect(lambda: self.deployment_followup("uninstall"))
             self.deployment_dialog.show()
             submitted = self.submit("deploy", lambda: self.manager.deploy(*args, progress=self.bridge.progress.emit))
             if not submitted:
@@ -440,9 +478,24 @@ class ServerConsole(QMainWindow):
             wizard.clear_secrets()
             self.timer.start(15000)
 
+    def deployment_followup(self, action):
+        self.deployment_dialog.accept()
+        try:
+            self.current = self.manager.config
+        except Exception as exc:
+            QMessageBox.warning(self, "无法读取安装配置", safe_error(exc))
+            return
+        if action == "retry":
+            self.setup()
+        else:
+            self.action("uninstall")
+
     def show_progress(self, step, state, detail):
         if self.deployment_dialog:
-            self.deployment_dialog.update_step(step, state, detail)
+            if state == "notice":
+                self.deployment_dialog.detail.append(detail)
+            else:
+                self.deployment_dialog.update_step(step, state, detail)
 
     def read_logs(self):
         if self.current:
@@ -450,16 +503,10 @@ class ServerConsole(QMainWindow):
             self.submit("logs", lambda: self.manager.logs(name))
 
     def exit_console(self):
-        if self.busy:
-            return
-        self.exiting = True
         self.close()
 
     def closeEvent(self, event):
-        if self.busy:
-            event.ignore()
-        elif not self.exiting and self.tray_option.isChecked() and self.tray.isVisible():
-            self.hide()
+        if self.busy and self.active_task != "status":
             event.ignore()
         else:
             self.timer.stop()

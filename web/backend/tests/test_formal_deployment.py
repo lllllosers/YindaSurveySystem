@@ -152,6 +152,56 @@ def test_real_port_occupancy_never_terminates_owner():
         assert server.fileno() >= 0
 
 
+def test_occupied_port_reports_real_pid_before_deployment_mutates(config, monkeypatch):
+    import os
+    from deployment import installer
+
+    if sys.platform != "win32":
+        pytest.skip("Windows deployment")
+    monkeypatch.setattr(installer.ctypes.windll.shell32, "IsUserAnAdmin", lambda: True)
+    monkeypatch.setattr(ServiceManager, "status", lambda self: {"state": "absent", "owned": False})
+    monkeypatch.setattr(ServiceManager, "legacy_task", lambda self: False)
+    monkeypatch.setattr(installer, "install_payload", lambda *args: pytest.fail("must check port before copying"))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        config = replace(config, listen_host="127.0.0.1", web_port=listener.getsockname()[1])
+        with pytest.raises(installer.DeploymentError, match=rf"PID {os.getpid()}") as failure:
+            installer.deploy(config.install_root, config, "new", "admin", "test-only-password")
+        assert failure.value.step == "environment"
+        assert not config.config_file.exists()
+        with socket.create_connection(("127.0.0.1", config.web_port), timeout=2):
+            pass
+
+
+def test_uninstall_archives_without_touching_database_or_foreign_listener(config, monkeypatch):
+    config = replace(config, data_root=config.install_root / "data")
+    config.ensure_directories()
+    (config.storage_dir / "probe.bin").write_bytes(b"retained")
+    (config.data_root / "backups/probe.dump").write_bytes(b"backup")
+    manager = ServiceManager(config)
+    monkeypatch.setattr(service.ctypes.windll.shell32, "IsUserAnAdmin", lambda: True)
+    present = True
+    operations = []
+
+    def delete(args, **kwargs):
+        nonlocal present
+        operations.append(args)
+        present = False
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(manager, "status", lambda: {"owned": present, "state": "stopped" if present else "absent"})
+    monkeypatch.setattr(manager, "control", lambda action: operations.append(action))
+    monkeypatch.setattr(manager, "recover_residual", lambda: operations.append("confirm absent"))
+    monkeypatch.setattr(service, "run", delete)
+    manager.uninstall()
+    assert operations == ["stop", ["sc.exe", "delete", service.SERVICE_ID], "confirm absent"]
+    archive, = config.install_root.parent.glob(config.install_root.name + "-data-*")
+    assert (archive / "storage/probe.bin").read_bytes() == b"retained"
+    assert (archive / "backups/probe.dump").read_bytes() == b"backup"
+    assert not config.data_root.exists()
+
+
 def test_event_names_are_install_specific(config):
     assert event_name(config, "stop").startswith(r"Global\YindaWebCenterService-stop-")
     assert event_name(config, "stop") != event_name(replace(config, data_root=config.data_root / "other"), "stop")
