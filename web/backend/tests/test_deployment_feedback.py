@@ -7,11 +7,15 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtTest import QTest
 import launcher
 from launcher import ServerConsole
 from server_setup import DeploymentProgress
+from deployment.config import DeploymentConfig
 from deployment.installer import STEPS
+from deployment.service import UninstallResult
 
 
 def test_readiness_progress_keeps_completed_steps_and_shows_error_once():
@@ -51,10 +55,10 @@ def test_accepted_wizard_submits_deployment_and_shows_result(tmp_path, monkeypat
     window = ServerConsole(Manager())
     try:
         deadline = time.monotonic() + 3
-        while window.busy and time.monotonic() < deadline:
+        while window.status_pending and time.monotonic() < deadline:
             app.processEvents()
         window.setup()
-        while (not called.is_set() or window.deploying) and time.monotonic() < deadline:
+        while (not called.is_set() or window.active_task) and time.monotonic() < deadline:
             app.processEvents()
             time.sleep(0.01)
         assert called.is_set()
@@ -64,8 +68,7 @@ def test_accepted_wizard_submits_deployment_and_shows_result(tmp_path, monkeypat
     finally:
         window.pool.shutdown(wait=True)
         window.timer.stop()
-        window.busy = False
-        window.exiting = True
+        window.active_task = None
         window.close()
         app.processEvents()
 
@@ -81,10 +84,10 @@ def test_deployment_is_not_dropped_when_status_refresh_is_running(tmp_path):
             return {"config": None, "addresses": [], "checked_at": "test"}
     window = ServerConsole(Manager())
     try:
-        assert window.busy
+        assert window.status_pending and window.active_task is None
         assert window.submit("deploy", lambda: called.set() or "deployment completed")
         assert not window.submit("deploy", lambda: called.set()), "duplicate deployment must be rejected"
-        assert window.deploying and not window.timer.isActive()
+        assert window.active_task == "deploy"
         release.set()
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline and not called.is_set():
@@ -95,7 +98,126 @@ def test_deployment_is_not_dropped_when_status_refresh_is_running(tmp_path):
         release.set()
         window.pool.shutdown(wait=True)
         window.timer.stop()
-        window.busy = False
-        window.exiting = True
+        window.active_task = None
+        window.close()
+        app.processEvents()
+
+
+def test_slow_source_console_refresh_keeps_clicks_and_queues_maintenance_once(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    entered = threading.Event()
+    release = threading.Event()
+    opened = []
+    operations = []
+    config = DeploymentConfig(install_root=tmp_path, data_root=tmp_path / "data", db_password="test-only-password")
+    snapshot = {"config": config, "addresses": [], "checked_at": "test", "service": {"state": "stopped", "owned": True},
+                "web": False, "database": {}, "backup": {}, "urls": [], "disk": "1 GB", "postgres_service": "",
+                "preflight": {}, "public": ""}
+
+    class Manager:
+        home = tmp_path
+        reads = 0
+
+        def status(self):
+            self.reads += 1
+            if self.reads == 2:
+                entered.set()
+                release.wait(5)
+            return snapshot
+
+        def start(self):
+            operations.append("start")
+            return "started"
+
+    monkeypatch.setattr(launcher.QDesktopServices, "openUrl", lambda url: opened.append(url.toString()))
+    manager = Manager()
+    window = ServerConsole(manager)
+    window.show()
+    start = window.operation_buttons["start"]
+    open_web = window.operation_buttons["open"]
+    try:
+        for _ in range(100):
+            if start.isEnabled():
+                break
+            QTest.qWait(10)
+        assert start.isEnabled()
+        window.timer.start(30)
+        for _ in range(100):
+            if entered.is_set():
+                break
+            QTest.qWait(10)
+        assert entered.is_set()
+        for _ in range(3):
+            QTest.qWait(40)
+            assert start.isEnabled() and open_web.isEnabled()
+            QTest.mouseClick(open_web, Qt.MouseButton.LeftButton)
+        assert manager.reads == 2
+        assert opened == [config.local_url] * 3
+
+        QTest.mouseClick(start, Qt.MouseButton.LeftButton)
+        assert window.active_task == "start"
+        assert "操作已接受" in window.statusBar().currentMessage()
+        assert not start.isEnabled() and open_web.isEnabled()
+        QTest.mouseClick(start, Qt.MouseButton.LeftButton)
+        assert not operations
+        release.set()
+        for _ in range(100):
+            if window.active_task is None:
+                break
+            QTest.qWait(10)
+        assert operations == ["start"]
+        assert start.isEnabled()
+    finally:
+        window.timer.stop()
+        release.set()
+        window.pool.shutdown(wait=True)
+        window.active_task = None
+        window.close()
+        app.processEvents()
+
+
+def test_archive_failure_dialog_accepts_retry_without_another_uninstall(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    retried = threading.Event()
+
+    class Manager:
+        def status(self):
+            return {"config": None, "addresses": [], "checked_at": "test"}
+
+        def retry_archive(self):
+            retried.set()
+            return UninstallResult("服务已移除，数据已归档。", archived=True)
+
+    window = ServerConsole(Manager())
+    window.current = DeploymentConfig(install_root=tmp_path, data_root=tmp_path / "data", db_password="test-only-password")
+    window.active_task = "uninstall"
+    clicked = []
+
+    def press_retry():
+        dialog = app.activeModalWidget()
+        if isinstance(dialog, QMessageBox):
+            retry = next((button for button in dialog.buttons() if button.text() == "重试归档"), None)
+            if retry:
+                clicked.append(dialog.text())
+                retry.click()
+                return
+            dialog.reject()
+
+    dialog_timer = QTimer(window)
+    dialog_timer.timeout.connect(press_retry)
+    dialog_timer.start(20)
+    try:
+        window.finished("uninstall", UninstallResult("服务已移除，数据仍在原处。", archive_pending=True))
+        for _ in range(100):
+            if window.active_task is None:
+                break
+            QTest.qWait(10)
+        assert clicked == ["服务已移除，数据仍在原处。"]
+        assert retried.is_set() and window.data_archived
+    finally:
+        dialog_timer.stop()
+        window.timer.stop()
+        window.pool.shutdown(wait=True)
+        window.active_task = None
         window.close()
         app.processEvents()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 import json
 from pathlib import Path
 import socket
@@ -183,9 +184,12 @@ def test_uninstall_archives_without_touching_database_or_foreign_listener(config
     monkeypatch.setattr(service.ctypes.windll.shell32, "IsUserAnAdmin", lambda: True)
     present = True
     operations = []
+    original_run = service.run
 
     def delete(args, **kwargs):
         nonlocal present
+        if args[0] != "sc.exe":
+            return original_run(args, **kwargs)
         operations.append(args)
         present = False
         return SimpleNamespace(returncode=0)
@@ -194,12 +198,53 @@ def test_uninstall_archives_without_touching_database_or_foreign_listener(config
     monkeypatch.setattr(manager, "control", lambda action: operations.append(action))
     monkeypatch.setattr(manager, "recover_residual", lambda: operations.append("confirm absent"))
     monkeypatch.setattr(service, "run", delete)
-    manager.uninstall()
+    result = manager.uninstall()
+    assert result.archived, result.message + "\n" + result.diagnostics
     assert operations == ["stop", ["sc.exe", "delete", service.SERVICE_ID], "confirm absent"]
     archive, = config.install_root.parent.glob(config.install_root.name + "-data-*")
     assert (archive / "storage/probe.bin").read_bytes() == b"retained"
     assert (archive / "backups/probe.dump").read_bytes() == b"backup"
     assert not config.data_root.exists()
+
+
+def test_uninstall_retries_after_open_log_and_preserves_existing_archive(config, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("Windows directory rename with an open child file")
+    config = replace(config, data_root=config.install_root / "data")
+    config.ensure_directories()
+    retained = {"storage/results/survey.bin": b"\x00survey", "backups/database.dump": b"\xffbackup",
+                "logs/operations.log": b"test log"}
+    for name, contents in retained.items():
+        path = config.data_root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+
+    now = datetime(2026, 11, 20, 12)
+    existing = config.install_root.with_name(config.install_root.name + "-data-" + now.strftime("%Y%m%d-%H%M%S-%f"))
+    existing.mkdir()
+    (existing / "existing").write_bytes(b"prior archive")
+    monkeypatch.setattr(service, "datetime", SimpleNamespace(now=lambda: now))
+    monkeypatch.setattr(service.ctypes.windll.shell32, "IsUserAnAdmin", lambda: True)
+    manager = ServiceManager(config)
+    monkeypatch.setattr(manager, "status", lambda: {"state": "absent", "owned": False})
+    monkeypatch.setattr(manager, "recover_residual", lambda: None)
+    monkeypatch.setattr(manager, "control", lambda *_: pytest.fail("an absent service must not be stopped"))
+    monkeypatch.setattr(manager, "checked", lambda *_: pytest.fail("an absent service must not be deleted"))
+
+    with (config.data_root / "logs/operations.log").open("rb"):
+        first = manager.uninstall()
+        assert first.archive_pending
+        assert "服务已移除，数据仍在原处" in first.message
+        assert str(config.data_root) in first.message
+        assert "Windows 错误" in first.message
+        assert "源目录" in first.diagnostics and "目标父目录" in first.diagnostics
+        assert all((config.data_root / name).read_bytes() == data for name, data in retained.items())
+    assert manager.retry_archive().archived
+    new_archive = existing.with_name(existing.name + "-1")
+    assert all((new_archive / name).read_bytes() == data for name, data in retained.items())
+    assert not config.data_root.exists()
+    assert list(existing.iterdir()) == [existing / "existing"]
+    assert (existing / "existing").read_bytes() == b"prior archive"
 
 
 def test_event_names_are_install_specific(config):

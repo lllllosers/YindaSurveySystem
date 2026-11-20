@@ -90,9 +90,12 @@ class ServerConsole(QMainWindow):
         self.current = None
         self.addresses = []
         self.last_status = {}
-        self.busy = False
+        self.status_pending = False
+        self.status_checked = False
         self.active_task = None
-        self.deploying = False
+        self.closing = False
+        self.data_archived = False
+        self.archive_pending = False
         self.wizard_open = False
         self.deployment_dialog = None
         self.status_error = ""
@@ -101,7 +104,8 @@ class ServerConsole(QMainWindow):
         self.bridge.done.connect(self.finished)
         self.bridge.error.connect(self.failed)
         self.bridge.progress.connect(self.show_progress)
-        self.buttons = []
+        self.maintenance_controls = []
+        self.config_controls = []
         self.setWindowTitle(PRODUCT_NAME + " · Web Center")
         self.setWindowIcon(icon())
         self.resize(1280, 850)
@@ -111,14 +115,29 @@ class ServerConsole(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(15000)
+        self.update_controls()
         self.refresh()
 
-    def button(self, text, action, kind=""):
+    def button(self, text, action, kind="", *, maintenance=False, configured=False):
         button = QPushButton(text)
         button.setObjectName(kind)
         button.clicked.connect(action)
-        self.buttons.append(button)
+        if maintenance:
+            self.maintenance_controls.append((button, configured))
+        elif configured:
+            self.config_controls.append(button)
         return button
+
+    def update_controls(self):
+        configured = self.current is not None
+        available = self.active_task is None and not self.wizard_open and not self.data_archived
+        for control, needs_config in self.maintenance_controls:
+            control.setEnabled(available and (configured if needs_config else self.status_checked and not self.status_error))
+        for control in self.config_controls:
+            control.setEnabled(configured)
+        self.hide_button.setEnabled(self.tray.isVisible())
+        self.retry_archive_button.setVisible(self.archive_pending)
+        self.setup_button.setVisible(not configured and not self.status_error and not self.data_archived)
 
     def _build(self):
         workspace = QWidget()
@@ -178,7 +197,7 @@ class ServerConsole(QMainWindow):
         self.banner.setWordWrap(True)
         self.banner.setObjectName("banner")
         overview.addWidget(self.banner)
-        self.setup_button = self.button("首次安装 / 运行配置", self.setup, "primary")
+        self.setup_button = self.button("首次安装 / 运行配置", self.setup, "primary", maintenance=True)
         overview.addWidget(self.setup_button)
         cards = QHBoxLayout()
         self.web_card = StatusCard("WEB 后台服务", "无需保持控制台打开")
@@ -201,14 +220,15 @@ class ServerConsole(QMainWindow):
         self.url_hint = QLabel("局域网地址为候选地址，需由办公室另一台电脑验证。")
         self.url_hint.setObjectName("hint")
         access_layout.addWidget(self.url_hint)
-        self.copy_button = self.button("复制访问地址", self.copy_url)
+        self.copy_button = self.button("复制访问地址", self.copy_url, configured=True)
         access_layout.addWidget(self.copy_button)
         overview.addWidget(access)
         actions = QGridLayout()
         self.operation_buttons = {}
         for index, (label, action, kind) in enumerate((("启动服务", "start", "primary"), ("停止服务", "stop", "danger"), ("重启服务", "restart", ""),
                 ("打开管理端", "open", ""), ("检查运行环境", "preflight", ""), ("立即备份", "backup", ""))):
-            button = self.button(label, lambda checked=False, name=action: self.action(name), kind)
+            button = self.button(label, lambda checked=False, name=action: self.action(name), kind,
+                                 maintenance=action != "open", configured=True)
             self.operation_buttons[action] = button
             actions.addWidget(button, index // 3, index % 3)
         overview.addLayout(actions)
@@ -220,7 +240,8 @@ class ServerConsole(QMainWindow):
         diagnostic_layout = self.pages[1]
         toolbar = QHBoxLayout()
         for label, name in (("检查运行环境", "preflight"), ("安装后台服务", "install"), ("设置开机自启", "autostart")):
-            toolbar.addWidget(self.button(label, lambda checked=False, a=name: self.action(a)))
+            toolbar.addWidget(self.button(label, lambda checked=False, a=name: self.action(a),
+                                          maintenance=True, configured=True))
         diagnostic_layout.addLayout(toolbar)
         self.checks = QTreeWidget()
         self.checks.setHeaderLabels(["检查项目", "结果", "说明"])
@@ -236,7 +257,7 @@ class ServerConsole(QMainWindow):
         for label, value in (("Web 服务", "server"), ("控制台操作", "operations"), ("环境检查", "preflight"), ("备份", "backup")):
             self.log_choice.addItem(label, value)
         log_toolbar.addWidget(self.log_choice)
-        log_toolbar.addWidget(self.button("读取日志", self.read_logs))
+        log_toolbar.addWidget(self.button("读取日志", self.read_logs, maintenance=True, configured=True))
         diagnostic_layout.addLayout(log_toolbar)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -245,26 +266,33 @@ class ServerConsole(QMainWindow):
         self.network = QPlainTextEdit()
         self.network.setReadOnly(True)
         self.pages[2].addWidget(self.network)
-        self.pages[2].addWidget(self.button("复制局域网候选地址", self.copy_url))
-        self.pages[2].addWidget(self.button("打开本机管理页面", lambda: self.open_web(local=True)))
+        self.pages[2].addWidget(self.button("复制局域网候选地址", self.copy_url, configured=True))
+        self.pages[2].addWidget(self.button("打开本机管理页面", lambda: self.open_web(local=True), configured=True))
         self.backup_details = QPlainTextEdit()
         self.backup_details.setReadOnly(True)
         self.pages[3].addWidget(self.backup_details)
-        self.pages[3].addWidget(self.button("立即备份数据库与成果文件", lambda: self.action("backup"), "primary"))
-        self.pages[3].addWidget(self.button("打开备份文件夹", self.open_backups))
+        self.pages[3].addWidget(self.button("立即备份数据库与成果文件", lambda: self.action("backup"), "primary",
+                                           maintenance=True, configured=True))
+        self.pages[3].addWidget(self.button("打开备份文件夹", self.open_backups, maintenance=True, configured=True))
         self.settings = QLabel()
         self.settings.setWordWrap(True)
         self.settings.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.pages[4].addWidget(self.settings)
-        self.pages[4].addWidget(self.button("首次安装 / 修改运行配置", self.setup, "primary"))
-        self.retry_button = self.button("接续已初始化的安装并启动", lambda: self.action("retry_startup"))
+        self.pages[4].addWidget(self.button("首次安装 / 修改运行配置", self.setup, "primary", maintenance=True))
+        self.retry_button = self.button("接续已初始化的安装并启动", lambda: self.action("retry_startup"),
+                                        maintenance=True, configured=True)
         self.pages[4].addWidget(self.retry_button)
-        self.recheck_button = self.button("重新检查网页就绪", self.recheck_deployment)
+        self.recheck_button = self.button("重新检查网页就绪", self.recheck_deployment, maintenance=True, configured=True)
         self.pages[4].addWidget(self.recheck_button)
-        self.repair_acl_button = self.button("修复当前用户的数据访问权限", lambda: self.action("repair_data_permissions"))
+        self.repair_acl_button = self.button("修复当前用户的数据访问权限", lambda: self.action("repair_data_permissions"),
+                                             maintenance=True, configured=True)
         self.pages[4].addWidget(self.repair_acl_button)
-        self.uninstall_button = self.button("卸载后台服务并保留数据", lambda: self.action("uninstall"), "danger")
+        self.uninstall_button = self.button("卸载后台服务并保留数据", lambda: self.action("uninstall"), "danger",
+                                            maintenance=True, configured=True)
         self.pages[4].addWidget(self.uninstall_button)
+        self.retry_archive_button = self.button("重试归档", lambda: self.action("retry_archive"),
+                                                maintenance=True, configured=True)
+        self.pages[4].addWidget(self.retry_archive_button)
         self.minimize_button = self.button("最小化到任务栏", self.showMinimized)
         self.pages[4].addWidget(self.minimize_button)
         self.hide_button = self.button("收起到托盘", self.hide)
@@ -283,6 +311,10 @@ class ServerConsole(QMainWindow):
             item = QAction(label, menu)
             item.triggered.connect(handler)
             menu.addAction(item)
+            if label in {"启动", "停止", "重启", "立即备份"}:
+                self.maintenance_controls.append((item, True))
+            elif label == "打开管理端":
+                self.config_controls.append(item)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda reason: self.show_console() if reason == QSystemTrayIcon.DoubleClick else None)
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -293,17 +325,17 @@ class ServerConsole(QMainWindow):
         self.activateWindow()
 
     def submit(self, name, function):
-        if self.busy:
-            if name != "deploy" or self.active_task != "status":
+        if self.active_task or self.wizard_open or self.closing or self.data_archived:
+            return False
+        if name == "status":
+            if self.status_pending:
                 return False
-        if name == "deploy":
-            self.deploying = True
-            self.timer.stop()
-        self.active_task = name
-        self.busy = True
-        for button in self.buttons:
-            button.setEnabled(False)
-        self.statusBar().showMessage("正在处理，请稍候…")
+            self.status_pending = True
+        else:
+            self.active_task = name
+            self.update_controls()
+            self.statusBar().showMessage("操作已接受，状态检查结束后开始…" if self.status_pending else "正在处理，请稍候…")
+
         def worker():
             try:
                 self.bridge.done.emit(name, function())
@@ -313,37 +345,62 @@ class ServerConsole(QMainWindow):
         return True
 
     def refresh(self):
-        if self.wizard_open or self.deploying:
-            return
         self.submit("status", self.manager.status)
 
     def finished(self, name, result):
-        if name == "status" and self.deploying:
+        if self.closing:
             return
-        self.active_task = None
-        self.busy = False
-        for button in self.buttons:
-            button.setEnabled(True)
+        if name == "status":
+            self.status_pending = False
+            if not self.active_task and not self.wizard_open:
+                self.show_status(result)
+            return
+        retry_archive = False
         if name == "deploy":
-            self.deploying = False
             if self.deployment_dialog:
                 self.deployment_dialog.finish(result if isinstance(result, dict) else {"message": str(result)})
             self.timer.start(15000)
-            QTimer.singleShot(0, self.refresh)
-        elif name == "status":
-            self.show_status(result)
         elif name == "preflight":
             self.show_checks(result)
             self.nav.setCurrentRow(1)
             self.statusBar().showMessage("环境检查通过。" if result["ok"] else "环境检查发现问题，请查看详细说明。")
         elif name == "logs":
             self.log_view.setPlainText(str(result))
+        elif name in {"uninstall", "retry_archive"}:
+            retry_archive = self.show_archive_result(result)
         else:
             self.log_view.setPlainText(str(result))
             self.statusBar().showMessage(str(result).splitlines()[-1])
-            if name in {"uninstall", "repair_data_permissions"}:
+            if name == "repair_data_permissions":
                 QMessageBox.information(self, "操作结果", str(result))
+        self.active_task = None
+        self.update_controls()
+        if retry_archive:
+            self.action("retry_archive")
+        elif name not in {"preflight", "logs"} and not self.data_archived:
             QTimer.singleShot(0, self.refresh)
+
+    def show_archive_result(self, result):
+        self.archive_pending = result.archive_pending
+        self.data_archived = result.archived
+        self.banner.setText(result.message)
+        self.web_card.set_state("已移除", "Windows 后台服务")
+        self.statusBar().showMessage("归档待处理" if result.archive_pending else "卸载完成")
+        self.log_view.setPlainText(result.message + ("\n\n" + result.diagnostics if result.diagnostics else ""))
+        if result.archived:
+            self.current = None
+            self.last_status = {}
+            self.url_label.setText("后台服务已移除")
+            self.settings.setText(result.message)
+            self.timer.stop()
+        dialog = QMessageBox(QMessageBox.Icon.Warning if result.archive_pending else QMessageBox.Icon.Information,
+                             "数据归档", result.message, QMessageBox.StandardButton.Close, self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        if result.diagnostics:
+            dialog.setDetailedText(result.diagnostics)
+        retry = dialog.addButton("重试归档", QMessageBox.ButtonRole.ActionRole) if result.archive_pending else None
+        dialog.exec()
+        return retry is not None and dialog.clickedButton() is retry
 
     def show_checks(self, result):
         self.checks.clear()
@@ -353,19 +410,14 @@ class ServerConsole(QMainWindow):
             self.checks.addTopLevelItem(item)
 
     def show_status(self, result):
+        self.status_checked = True
         self.status_error = ""
         self.last_status = result
         self.current = result["config"]
         self.addresses = result["addresses"]
         self.statusBar().showMessage("最近检查 " + result["checked_at"])
-        self.copy_button.setEnabled(self.current is not None)
-        self.uninstall_button.setEnabled(self.current is not None)
-        self.retry_button.setEnabled(self.current is not None)
-        self.recheck_button.setEnabled(self.current is not None)
-        self.repair_acl_button.setEnabled(self.current is not None)
-        self.hide_button.setEnabled(self.tray.isVisible())
-        self.setup_button.setVisible(self.current is None)
         if not self.current:
+            self.archive_pending = False
             self.banner.setText("尚未完成首次安装。请到“安装与设置”开始，控制台会引导创建本系统专用数据库。")
             self.web_card.set_state("尚未安装", "正式 Windows 后台服务")
             self.database_card.set_state("等待配置", "使用本机 PostgreSQL 17")
@@ -376,8 +428,12 @@ class ServerConsole(QMainWindow):
         else:
             config = self.current
             state = result["service"]
+            self.archive_pending = self.archive_pending and state["state"] == "absent"
             connected = result["database"].get("connected", False)
-            self.banner.setText("后台服务和数据库检查通过。局域网可达性仍需其他电脑确认。" if result["web"] and connected else "部分项目尚未验证通过。可先检查运行环境，查看具体原因。")
+            if self.archive_pending:
+                self.banner.setText(f"服务已移除，数据仍在原处。\n{config.data_root}\n可在“安装与设置”重试归档。")
+            else:
+                self.banner.setText("后台服务和数据库检查通过。局域网可达性仍需其他电脑确认。" if result["web"] and connected else "部分项目尚未验证通过。可先检查运行环境，查看具体原因。")
             names = {"absent": "未安装", "running": "运行中", "stopped": "已停止", "starting": "启动中", "stopping": "停止中"}
             service_label = "服务归属不符" if state["state"] != "absent" and not state["owned"] else names.get(state["state"], "未确认")
             self.web_card.set_state("运行正常" if result["web"] else service_label, "开机自启：" + ("已配置" if state.get("automatic") else "未确认") + " · 本机 HTTP " + ("通过" if result["web"] else "未通过"), result["web"])
@@ -394,20 +450,27 @@ class ServerConsole(QMainWindow):
             self.backup_details.setPlainText(("最近完整备份\n" + backup["created_at"] + "\n" + backup["path"] if backup else "暂无经完成标识确认的完整备份。") + f"\n\n备份位置\n{config.data_root / 'backups'}\n\n立即备份会短暂停止本系统 Web 写入，完成后恢复原有运行状态。\n数据库备份与全部成果文件一起保存；失败不会显示为完成。\n恢复界面不在本轮范围内。")
             self.settings.setText(f"{CONSOLE_VERSION}\n程序：{config.install_root}\n成果与备份：{config.data_root}\n运行配置：{config.config_file}\n服务账户：{state.get('account', '尚未确认')}\n\n修改配置前请先停止服务。数据库管理密码仅在创建新库时临时使用，不保存。")
             self.show_checks(result["preflight"])
-        for button in self.operation_buttons.values():
-            button.setEnabled(self.current is not None)
+        self.update_controls()
 
     def failed(self, name, message):
-        if name == "status" and self.deploying:
+        if self.closing:
             return
-        self.active_task = None
-        self.busy = False
-        for button in self.buttons:
-            button.setEnabled(True)
+        if name == "status":
+            self.status_pending = False
+            if not self.active_task and not self.wizard_open:
+                self.status_checked = True
+                self.statusBar().showMessage("状态检查未完成")
+                self.banner.setText("状态检查未完成：" + message)
+                if not self.last_status:
+                    self.status_error = message
+                    for card in (self.web_card, self.database_card, self.backup_card):
+                        card.set_state("无法检查", message)
+                    self.url_label.setText("访问地址未确认")
+                self.update_controls()
+            return
         self.statusBar().showMessage(message)
         self.log_view.setPlainText(message)
         if name == "deploy":
-            self.deploying = False
             if self.deployment_dialog:
                 try:
                     config = self.manager.config
@@ -417,24 +480,11 @@ class ServerConsole(QMainWindow):
                     message += f"\n保留的安装配置：{config.config_file}\n已完成的步骤见上方。安装后的服务可接续或卸载，数据库与文件按原位置保留。"
                 self.deployment_dialog.finish(error=message, can_uninstall=config is not None)
             self.timer.start(15000)
-        elif name == "status":
-            self.status_error = message
-            self.current = None
-            self.last_status = {}
-            self.banner.setText("状态检查未完成：" + message)
-            for card in (self.web_card, self.database_card, self.backup_card):
-                card.set_state("无法检查", message)
-            self.url_label.setText("访问地址未确认")
-            self.copy_button.setEnabled(False)
-            self.uninstall_button.setEnabled(False)
-            self.retry_button.setEnabled(False)
-            self.recheck_button.setEnabled(False)
-            self.repair_acl_button.setEnabled(False)
-            self.setup_button.setVisible(False)
-            for button in self.operation_buttons.values():
-                button.setEnabled(False)
         else:
             QMessageBox.warning(self, "操作未完成", message)
+        self.active_task = None
+        self.update_controls()
+        QTimer.singleShot(0, self.refresh)
 
     def copy_url(self):
         QApplication.clipboard().setText("\n".join(self.last_status.get("urls", [])) or (self.current.local_url if self.current else ""))
@@ -450,7 +500,7 @@ class ServerConsole(QMainWindow):
     def action(self, name):
         if name == "open":
             return self.open_web()
-        if not self.current or self.busy:
+        if not self.current or self.active_task or self.wizard_open:
             return
         if name == "backup" and QMessageBox.question(self, "备份数据库与成果", "备份期间将短暂停止本系统 Web，完成后恢复原有状态。现在开始备份？") != QMessageBox.Yes:
             return
@@ -461,16 +511,17 @@ class ServerConsole(QMainWindow):
         if name == "repair_data_permissions" and QMessageBox.question(
                 self, "修复数据访问权限", "为当前运行控制台的 Windows 用户授予数据目录、成果、日志和备份的读取权限？") != QMessageBox.Yes:
             return
-        handler = {"preflight": self.manager.preflight, "backup": self.manager.backup, "autostart": self.manager.install_autostart, "install": self.manager.install}.get(name)
-        self.submit(name, handler or getattr(self.manager, name))
+        handler = "install_autostart" if name == "autostart" else name
+        self.submit(name, getattr(self.manager, handler))
 
     def setup(self):
-        if self.busy:
+        if self.active_task or not self.status_checked or self.wizard_open:
             return
         if self.status_error:
             QMessageBox.warning(self, "无法读取安装配置", self.status_error)
             return
         self.wizard_open = True
+        self.update_controls()
         self.timer.stop()
         wizard = SetupWizard(self.manager.home, self.current, self.addresses, self)
         accepted = wizard.exec() == QDialog.DialogCode.Accepted
@@ -485,6 +536,8 @@ class ServerConsole(QMainWindow):
         else:
             wizard.clear_secrets()
             self.timer.start(15000)
+            self.update_controls()
+            self.refresh()
 
     def open_deployment_progress(self):
         self.deployment_dialog = DeploymentProgress(self)
@@ -494,7 +547,7 @@ class ServerConsole(QMainWindow):
         self.deployment_dialog.show()
 
     def recheck_deployment(self):
-        if self.busy and self.active_task != "status":
+        if self.active_task or self.wizard_open:
             return
         if not self.deployment_dialog or not self.deployment_dialog.isVisible():
             self.open_deployment_progress()
@@ -529,9 +582,10 @@ class ServerConsole(QMainWindow):
         self.close()
 
     def closeEvent(self, event):
-        if self.busy and self.active_task != "status":
+        if self.active_task:
             event.ignore()
         else:
+            self.closing = True
             self.timer.stop()
             self.tray.hide()
             self.pool.shutdown(wait=False)

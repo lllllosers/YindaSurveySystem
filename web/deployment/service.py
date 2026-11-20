@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import csv
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 from http.client import HTTPException
@@ -43,6 +44,14 @@ class ServiceError(RuntimeError):
         if log_dir:
             message += f"\n日志目录：{log_dir}"
         super().__init__(message)
+
+
+@dataclass(frozen=True)
+class UninstallResult:
+    message: str
+    archive_pending: bool = False
+    archived: bool = False
+    diagnostics: str = ""
 
 
 def run(args, **kwargs):
@@ -346,22 +355,66 @@ class ServiceManager:
                 time.sleep(0.5)
             else:
                 raise RuntimeError("SCM 尚未移除服务注册。请关闭 Windows 服务管理器后重试。")
-        self.recover_residual()
+        return self._archive_data()
+
+    def retry_archive(self):
+        if self.status()["state"] != "absent":
+            raise RuntimeError("后台服务仍存在，请先卸载，再归档数据。")
+        return self._archive_data()
+
+    def _archive_data(self):
         cfg = self.config
         data = cfg.data_root.resolve()
         program = cfg.install_root.resolve()
+        try:
+            # Confirm that the backend has exited before attempting the Windows rename.
+            self.recover_residual()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            return UninstallResult(f"服务已移除，数据仍在原处。\n{data}\n无法确认后台进程已退出，请重试归档。",
+                                   archive_pending=True, diagnostics=str(exc))
         if not data.is_relative_to(program):
-            return f"服务已卸载。保留的数据：{data}\n退出控制台后可删除程序目录。"
+            return UninstallResult(f"服务已移除，数据仍在原处。\n{data}\n退出控制台后可删除程序目录。")
         if data == program:
             raise RuntimeError("数据根等于程序目录，请先由维护人员归档数据。")
-        from datetime import datetime
-        archive = program.with_name(program.name + "-data-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+        base = program.with_name(program.name + "-data-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+        archive = base
+        suffix = 1
+        while os.path.lexists(archive):
+            archive = base.with_name(f"{base.name}-{suffix}")
+            suffix += 1
         try:
             data.rename(archive)
         except OSError as exc:
-            raise RuntimeError(f"服务已卸载，数据仍在 {data}。无法归档到 {archive}（错误 {getattr(exc, 'winerror', None) or exc.errno}）。"
-                               "请核对数据目录及其父目录的权限、属性和打开句柄，再重试卸载。") from None
-        return f"服务已卸载。数据已整体保留在：{archive}\n退出控制台后可删除程序目录。"
+            error = f"Windows 错误 {exc.winerror}" if getattr(exc, "winerror", None) is not None else f"错误 {exc.errno}"
+            return UninstallResult(
+                f"服务已移除，数据仍在原处。\n{data}\n归档目标 {archive}\n"
+                f"移动失败（{error}）。请核对目录权限和文件占用后重试归档。",
+                archive_pending=True, diagnostics=self._archive_diagnostics(data, archive.parent))
+        return UninstallResult(f"服务已移除，数据已归档。\n{archive}\n退出控制台后可删除程序目录。", archived=True)
+
+    @staticmethod
+    def _archive_diagnostics(data, destination_parent):
+        if os.name != "nt":
+            return ""
+        import psutil
+
+        lines = []
+        try:
+            process = psutil.Process()
+            cwd = Path(process.cwd()).resolve()
+            opened = [item.path for item in process.open_files() if Path(item.path).is_relative_to(data)]
+            lines.append(f"控制台工作目录 {cwd}" + ("（位于数据目录内）" if cwd.is_relative_to(data) else ""))
+            lines.append("控制台可枚举的打开文件 " + ("、".join(opened) or "未发现数据目录内的文件"))
+            lines.append("文件枚举可能不完整，仍需核对其他进程和实际访问权限。")
+        except (OSError, psutil.Error) as exc:
+            lines.append(f"无法检查控制台文件占用（{type(exc).__name__}）。")
+        for label, path in (("源目录", data), ("源目录父级", data.parent), ("目标父目录", destination_parent)):
+            try:
+                result = run(["icacls.exe", path], timeout=5)
+                lines.append(f"{label} {path} 的 ACL（退出码 {result.returncode}）\n{(result.stdout + result.stderr).strip()}")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                lines.append(f"无法读取{label} {path} 的 ACL（{type(exc).__name__}）。")
+        return "\n\n".join(lines)
 
     def server_command(self, *args) -> list[str]:
         if self.server.is_file():

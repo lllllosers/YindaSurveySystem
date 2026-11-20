@@ -87,6 +87,9 @@ class ServerManager:
     def uninstall(self):
         return ServiceManager(self.require_config()).uninstall()
 
+    def retry_archive(self):
+        return ServiceManager(self.require_config()).retry_archive()
+
     def repair_data_permissions(self):
         manager = ServiceManager(self.require_config())
         state = manager.status()
