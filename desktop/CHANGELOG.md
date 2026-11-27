@@ -1,13 +1,26 @@
-# Changelog
+# Desktop 版本记录
 
-引大入秦工程现状调查采集系统版本变更记录。
+## [1.2.2]
 
----
-## [Unreleased]
+[V1.2.2 正式 Release](https://github.com/lllllosers/YindaSurveySystem/releases/tag/v1.2.2) 对应 2ac54d9，复用已验收原始完整包和 1.2.1 → 1.2.2 更新包。修复附表 2.1～2.14 在短窗口和高 DPI 下的列表滚动，无新数据迁移。见[发布说明](../docs/desktop/18_V1.2.2发布说明.md)和[升级验收](../docs/desktop/19_V1.2.2生产升级验收记录.md)。
 
-暂无。
+## [1.2.1]
 
----
+[V1.2.1 正式 Release](https://github.com/lllllosers/YindaSurveySystem/releases/tag/v1.2.1) 对应 26063ce，含原始完整包和 1.2.0 → 1.2.1 更新包。桩号按三位小数和数值排序处理，新增成果接收明细，支持下级成果只读和影像集合增量同步，改善小屏及高 DPI 适配。仅新增接收明细表及索引，保留 UID/revision、任务 V3 和成果 2.2。更新前先完整备份 local_data，首次运行先作 pre_v1_2_1_upgrade SQLite 备份，失败停止。见[升级与现场验收](../docs/desktop/17_V1.2.1生产升级验收记录.md)。
+
+## [1.2.0]
+
+[V1.2.0 正式源码 Tag](https://github.com/lllllosers/YindaSurveySystem/tree/v1.2.0) 对应 db1cc26。14 张附表统一起止桩号，旧单桩号保留为起点，历史状态、UID/revision 和协议保持。原始完整包、1.1.1 → 1.2.0 更新包及备份流程见[发布说明](../docs/desktop/14_V1.2.0发布说明.md)和[升级验收](../docs/desktop/15_V1.2.0生产升级验收记录.md)。
+
+## [1.1.1]
+
+[V1.1.1 正式源码 Tag](https://github.com/lllllosers/YindaSurveySystem/tree/v1.1.1)。修复处级父任务接收后分发白屏、处级录入的水管所与渠系过滤、历史分管范围提示和用户文案。数据模型、协议与三级任务保持兼容。
+
+## [1.1.0]
+
+[V1.1.0 正式源码 Tag](https://github.com/lllllosers/YindaSurveySystem/tree/v1.1.0)。引入原生三级任务、处级按父任务汇总及冻结范围核验，区分记录真实来源和提交父任务。保留中心直发水管所，任务升级为 V3 并兼容 V2，成果保持 2.2。见[当前业务规则](../docs/desktop/01_需求与范围.md#分级任务与成果)。
+
+历史 [1.0.2 Tag](https://github.com/lllllosers/YindaSurveySystem/tree/v1.0.2)、[1.0.1 Release](https://github.com/lllllosers/YindaSurveySystem/releases/tag/v1.0.1) 和 [1.0.0 Release](https://github.com/lllllosers/YindaSurveySystem/releases/tag/v1.0.0) 提供各版源码及可用原始资产。
 
 ## [1.0.2] - 2026-09-20
 
