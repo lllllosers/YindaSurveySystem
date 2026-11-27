@@ -6,8 +6,8 @@ shared/forms/engineering 保存 14 张正式表的身份、字段、分区、位
 
 shared/evaluation 保存 14 套原样评价标准；shared/export 使用 openpyxl，从显式 record、record_data、evaluation_map 和 ownership/canal_lineage 输入渲染。SQLite 读取在 Desktop adapter 中，PostgreSQL/snapshot 读取在 Web adapter 中。
 
-shared/protocol 继续维护 .ydtask/.ydresult 协议。shared/master_data 的 loader 仅读取现有 JSON，不 seed、不修数据。Desktop constants、稳定 UID、5处/20所/68渠与63 management scopes 的算法保留；当前等价检查继续存在于 Desktop 测试。尚未人工确认的骨干渠分段范围仍是技术债，Phase 2 不推断、不补齐。
+shared/protocol 维护 .ydtask/.ydresult 协议。shared/master_data 的 loader 只读取 JSON。Desktop 常量、稳定 UID、5 处、20 所、68 渠和 63 个分管范围由现有等价测试保护。待确认的骨干渠分段以获批业务资料为准。
 
 测试属于 desktop/tests、shared/tests、web/backend/tests。shared-only checkout 另含 templates，Desktop sparse 包含 desktop/shared/templates/docs/desktop/docs/architecture，Web sparse 包含 web/shared/templates/docs/web/docs/architecture。各产品使用自己配置的 Python 依赖环境；源码中不借用另一产品。
 
-历史文档按职责归档，早期文档中的旧源码路径属于当时记录；当前命令以根 README、web README 和本文为准。旧 ignored web_center/build、release、venv、runtime、logs 与业务数据留在原位置，禁止 Phase 2 清理。
+双端任务与成果的业务约束见[存量接续与协同](17_桌面端存量数据接续与双端协同方案.md)。开发命令见[根 README](../../README.md)，构建输入及生成物管理见[构建输入与产物管理](BUILD_INPUTS.md)。

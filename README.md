@@ -6,7 +6,7 @@
 
 | 产品或维护线 | 当前状态与入口 |
 | --- | --- |
-| Desktop · [`maintenance/desktop-v1.2`](https://github.com/lllllosers/YindaSurveySystem/tree/maintenance/desktop-v1.2) | V1.2.2 正式版，已稳定投产。维护线承接该版正式源码，原始完整包、更新包和校验值见 [`v1.2.2` Release](https://github.com/lllllosers/YindaSurveySystem/releases/tag/v1.2.2)。见 [Desktop 开发与维护](desktop/README.md)及[状态与路线图](docs/desktop/05_当前开发状态与路线图.md)。 |
+| Desktop · [`maintenance/desktop-v1.2`](https://github.com/lllllosers/YindaSurveySystem/tree/maintenance/desktop-v1.2) | V1.2.2 正式版，已稳定投产。原始完整包、更新包和校验值见 [`v1.2.2` Release](https://github.com/lllllosers/YindaSurveySystem/releases/tag/v1.2.2)。开发与维护见 [Desktop README](desktop/README.md)，历版发布见[版本记录](desktop/CHANGELOG.md)。 |
 | Web Center · [`develop/web`](https://github.com/lllllosers/YindaSurveySystem/tree/develop/web) | Vue、FastAPI 与 PostgreSQL 中心端，当前在独立开发测试线，尚未获正式生产发布许可。见 [Web 开发、构建及运维入口](web/README.md)，以及 [Web 后续工作](web/README.md#后续工作)。 |
 | [`main`](https://github.com/lllllosers/YindaSurveySystem/tree/main) | 已认可的集成主干，维护项目治理及获认可的 Shared 合同。Web 正式可用并获准前留在开发线。 |
 
@@ -16,4 +16,6 @@
 
 两份 Windows 稀疏检出分别用于 Desktop 与 Web，使用各自的 Python 环境。Desktop 通过 `desktop\启动引大调查系统.bat` 启动，Web 在 `develop/web` 用 `web\run_dev.bat --check-only` 预检，再运行 `web\run_dev.bat`。在仓库根用对应解释器执行 `run_tests.py desktop`、`run_tests.py shared` 或 `run_tests.py web`。Web 后端测试须使用独立测试 PostgreSQL。环境、构建和运维命令以对应的产品 README 为准。
 
-当前工作已进入项目治理与规范接入。后续保持 Desktop 稳定维护，按批准范围整理 Web 部署及构建入口，完成独立 PG17、Windows 后台服务和唯一控制台的备份恢复、升级和实机验收。产品源码的最新开发状态请以对应的长期分支为准。稀疏检出中如缺少另一产品的文档，可通过上表分支入口查看。
+后续优先整理 Desktop 构建体系，保持生产兼容。Web 在开发线上处理 [R01–R04、恢复、升级及 Windows 实机验收](web/README.md#后续工作)。产品源代码以对应长期分支为准。稀疏检出缺少另一产品文档时，通过上表分支入口查看。
+
+构建输入、交付物、测试环境和临时文件的保留口径见[构建输入与产物管理](docs/architecture/BUILD_INPUTS.md)。
