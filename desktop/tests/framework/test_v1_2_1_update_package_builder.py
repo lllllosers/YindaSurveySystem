@@ -1,308 +1,182 @@
-from __future__ import annotations
 
-import importlib.util
+"""Keep the historical 1.2.1 -> 1.2.2 pair and exercise a second pair."""
+
 import os
+from pathlib import Path
 import shutil
 import subprocess
-import tempfile
-import unittest
-from pathlib import Path
+import zipfile
+
+import pytest
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DESKTOP = Path(__file__).resolve().parents[2]
+WINDOWS = pytest.mark.skipif(
+    os.name != "nt" or not shutil.which("powershell.exe"), reason="Windows updater",
+)
+COMMIT = "a" * 40
 
 
-def load_builder_module():
-    path = PROJECT_ROOT / "build_update_package.py"
-    spec = importlib.util.spec_from_file_location(
-        "v121_update_builder",
-        path,
+@pytest.fixture
+def tools(monkeypatch):
+    monkeypatch.syspath_prepend(str(DESKTOP))
+    import build_update_package
+    return build_update_package
+
+
+def full_package(tools, directory, version):
+    (directory / "_internal").mkdir(parents=True)
+    (directory / "templates/excel").mkdir(parents=True)
+    exe = directory / "YindaSurveySystem.exe"
+    exe.write_bytes(b"new-program")
+    (directory / "_internal/sqlite3.dll").write_bytes(b"synthetic-sqlite")
+    (directory / "_internal/new.bin").write_bytes(b"new-runtime")
+    (directory / "templates/excel/template.xlsx").write_bytes(b"template")
+    (directory / "README.md").write_text("verification", encoding="utf-8")
+    (directory / "RELEASE_INFO.txt").write_text(
+        f"Version=V{version}\nArtifactKind=verification\nGitCommit={COMMIT}\n"
+        f"ExecutableSHA256={tools.calculate_sha256(exe)}\n",
+        encoding="utf-8",
+    )
+    return directory
+
+
+def package(tools, root, source="1.2.1", target="1.2.2"):
+    full = full_package(tools, root / "full", target)
+    return tools.build_update_package(
+        full, from_version=source, to_version=target, output_dir=root / "output",
     )
 
-    if spec is None or spec.loader is None:
-        raise RuntimeError(
-            "无法加载 build_update_package.py"
-        )
 
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-class V121UpdatePackageBuilderTestCase(
-    unittest.TestCase,
-):
-    def _package(self, root):
-        module = load_builder_module()
-        source = root / "full"
-        (source / "_internal").mkdir(parents=True)
-        (source / "templates").mkdir()
-        (source / "YindaSurveySystem.exe").write_bytes(b"new-program")
-        (source / "_internal/new.bin").write_bytes(b"new-runtime")
-        (source / "RELEASE_INFO.txt").write_text("Version=V1.2.2\n", encoding="utf-8")
-        result = module.build_update_package(source, release_root=root / "packages")
-        self.assertEqual(Path(result["zip_path"]).name, "YindaSurveySystem_V1.2.1_to_V1.2.2_Update.zip")
-        return module, Path(result["update_dir"])
-
-    def _install(self, root, version="1.2.1"):
-        install = root / "install"
-        (install / "_internal").mkdir(parents=True)
-        (install / "local_data").mkdir()
-        (install / "YindaSurveySystem.exe").write_bytes(b"old-program")
-        (install / "_internal/old.bin").write_bytes(b"old-runtime")
-        (install / "local_data/keep.txt").write_bytes(b"preserve-test-data")
-        (install / "RELEASE_INFO.txt").write_text(f"Version=V{version}\n", encoding="utf-8")
-        return install
-
-    def _run_updater(self, package, install):
-        # Targets are exclusively beneath this test's TemporaryDirectory.
-        self.assertEqual(package.parents[1], install.parent)
-        environment = os.environ.copy()
-        # pwsh-hosted test runners can export an incompatible PSModulePath to PS5.
-        environment["PSModulePath"] = str(
-            Path(environment.get("SYSTEMROOT", r"C:\Windows"))
-            / "System32/WindowsPowerShell/v1.0/Modules"
-        )
-        return subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-             str(package / "update_v1_2_2.ps1"), "-TargetDir", str(install)],
-            capture_output=True, timeout=60, env=environment,
-        )
-
-    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "Windows updater")
-    def test_updater_preserves_data_and_replaces_complete_payload(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            _, package = self._package(root)
-            install = self._install(root)
-            result = self._run_updater(package, install)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual((install / "YindaSurveySystem.exe").read_bytes(), b"new-program")
-            self.assertFalse((install / "_internal/old.bin").exists())
-            self.assertEqual((install / "local_data/keep.txt").read_bytes(), b"preserve-test-data")
-            backups = list((install / "upgrade_backups").glob("V1.2.1_to_V1.2.2_*/local_data/keep.txt"))
-            self.assertEqual(len(backups), 1)
-            self.assertEqual(backups[0].read_bytes(), b"preserve-test-data")
-            self.assertTrue(list((install / "upgrade_backups").rglob("UPDATE_COMPLETED.txt")))
-
-    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "Windows updater")
-    def test_updater_rejects_corrupt_payload_before_touching_installation(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            _, package = self._package(root)
-            install = self._install(root)
-            (package / "update_payload/YindaSurveySystem.exe").write_bytes(b"corrupt")
-            result = self._run_updater(package, install)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("升级包文件校验失败", result.stdout.decode("utf-8", errors="replace"))
-            self.assertEqual((install / "YindaSurveySystem.exe").read_bytes(), b"old-program")
-            self.assertFalse((install / "upgrade_backups").exists())
-
-    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "Windows updater")
-    def test_updater_rejects_wrong_origin_version(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            _, package = self._package(root)
-            install = self._install(root, version="1.2.0")
-            result = self._run_updater(package, install)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("仅支持 V1.2.1 -> V1.2.2", result.stdout.decode("utf-8", errors="replace"))
-            self.assertFalse((install / "upgrade_backups").exists())
-            self.assertEqual((install / "YindaSurveySystem.exe").read_bytes(), b"old-program")
-
-    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "Windows updater")
-    def test_updater_rolls_back_program_when_target_version_check_fails(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            module, package = self._package(root)
-            install = self._install(root)
-            payload = package / "update_payload"
-            (payload / "RELEASE_INFO.txt").write_text("Version=V0.0.0\n", encoding="utf-8")
-            module.write_manifest(payload, package / "UPDATE_MANIFEST.sha256")
-            result = self._run_updater(package, install)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("正在回滚程序文件", result.stdout.decode("utf-8", errors="replace"))
-            self.assertEqual((install / "YindaSurveySystem.exe").read_bytes(), b"old-program")
-            self.assertEqual((install / "_internal/old.bin").read_bytes(), b"old-runtime")
-            self.assertFalse((install / "_internal/new.bin").exists())
-            self.assertEqual((install / "local_data/keep.txt").read_bytes(), b"preserve-test-data")
-
-    def test_ui_patch_introduces_no_database_migration_requirement(self):
-        module = load_builder_module()
-        self.assertNotIn("pre_v1_2_2_upgrade", module.POWERSHELL_UPDATER)
-        bootstrap = (PROJECT_ROOT / "src/services/application_bootstrap.py").read_text(encoding="utf-8")
-        self.assertNotIn("v1_2_2", bootstrap)
-        self.assertIn("历史", module.UPGRADE_NOTE)
-
-    def test_update_builder_has_safety_contract(
-        self,
-    ):
-        source = (
-            PROJECT_ROOT
-            / "build_update_package.py"
-        ).read_text(
-            encoding="utf-8"
-        )
-
-        for expected in (
-            'BASE_VERSION = "1.2.1"',
-            'TARGET_VERSION = "1.2.2"',
-            "SafeFullPayloadUpdater",
-            "UPDATE_MANIFEST.sha256",
-            "Get-FileHash",
-            "local_data",
-            "upgrade_backups",
-            "program_rollback",
-            "Get-Process",
-            '$currentVersion -ne "1.2.1"',
-            '$newVersion -ne "1.2.2"',
-            "Restore-ProgramFiles",
-            "update_v1_2_2.ps1",
-        ):
-            self.assertIn(
-                expected,
-                source,
-            )
-
-    def test_builder_creates_verified_update_package(
-        self,
-    ):
-        module = load_builder_module()
-
-        with tempfile.TemporaryDirectory() as temp:
-            temp_root = Path(temp)
-            source_release = temp_root / "full_release"
-
-            (source_release / "_internal").mkdir(
-                parents=True,
-            )
-            (
-                source_release
-                / "templates"
-                / "excel"
-            ).mkdir(
-                parents=True,
-            )
-
-            (
-                source_release
-                / "YindaSurveySystem.exe"
-            ).write_bytes(
-                b"fake-exe"
-            )
-            (
-                source_release
-                / "_internal"
-                / "runtime.bin"
-            ).write_bytes(
-                b"runtime"
-            )
-            (
-                source_release
-                / "templates"
-                / "excel"
-                / "template.xlsx"
-            ).write_bytes(
-                b"template"
-            )
-            (
-                source_release
-                / "RELEASE_INFO.txt"
-            ).write_text(
-                "Version=V1.2.2\nStage=正式版\n",
-                encoding="utf-8",
-            )
-
-            release_root = temp_root / "release"
-
-            result = module.build_update_package(
-                source_release,
-                release_root=release_root,
-            )
-
-            update_dir = Path(result["update_dir"])
-            zip_path = Path(result["zip_path"])
-
-            self.assertTrue(update_dir.exists())
-            self.assertTrue(zip_path.exists())
-            self.assertTrue(
-                (
-                    update_dir
-                    / "升级到V1.2.2.bat"
-                ).exists()
-            )
-            self.assertTrue(
-                (
-                    update_dir
-                    / "update_v1_2_2.ps1"
-                ).exists()
-            )
-            self.assertTrue(
-                (
-                    update_dir
-                    / "UPDATE_MANIFEST.sha256"
-                ).exists()
-            )
-            self.assertTrue(
-                (
-                    update_dir
-                    / "update_payload"
-                    / "YindaSurveySystem.exe"
-                ).exists()
-            )
-            self.assertFalse(
-                (
-                    update_dir
-                    / "update_payload"
-                    / "local_data"
-                ).exists()
-            )
-
-            module.verify_zip(zip_path)
-
-    def test_source_release_with_local_data_is_rejected(
-        self,
-    ):
-        module = load_builder_module()
-
-        with tempfile.TemporaryDirectory() as temp:
-            source_release = Path(temp) / "full_release"
-            (source_release / "_internal").mkdir(
-                parents=True,
-            )
-            (source_release / "templates").mkdir(
-                parents=True,
-            )
-            (source_release / "local_data").mkdir(
-                parents=True,
-            )
-
-            (
-                source_release
-                / "YindaSurveySystem.exe"
-            ).write_bytes(
-                b"fake-exe"
-            )
-            (
-                source_release
-                / "RELEASE_INFO.txt"
-            ).write_text(
-                "Version=V1.2.2\n",
-                encoding="utf-8",
-            )
-            (
-                source_release
-                / "local_data"
-                / "yinda_survey.db"
-            ).write_bytes(
-                b"do-not-package"
-            )
-
-            with self.assertRaises(RuntimeError):
-                module.validate_source_release(
-                    source_release
-                )
+def installation(root, version="1.2.1"):
+    install = root / "现有安装"
+    (install / "_internal").mkdir(parents=True)
+    (install / "local_data").mkdir()
+    (install / "upgrade_backups/历史备份").mkdir(parents=True)
+    (install / "YindaSurveySystem.exe").write_bytes(b"old-program")
+    (install / "_internal/old.bin").write_bytes(b"old-runtime")
+    (install / "local_data/保留.txt").write_bytes(b"preserve-test-data")
+    (install / "upgrade_backups/历史备份/保留.txt").write_bytes(b"old-backup")
+    (install / "其他用户文件.txt").write_bytes(b"other-user-data")
+    (install / "RELEASE_INFO.txt").write_text(f"Version=V{version}\n", encoding="utf-8")
+    return install
 
 
-if __name__ == "__main__":
-    unittest.main()
+def run_updater(root, package_dir, install, *, lock=None):
+    assert package_dir.is_relative_to(root) and install.parent == root
+    env = os.environ.copy()
+    env["PSModulePath"] = str(Path(env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/Modules")
+    env.update(TEST_UPDATER=str(package_dir / "update.ps1"), TEST_INSTALL=str(install))
+    command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass"]
+    if not lock:
+        command += ["-File", env["TEST_UPDATER"], "-TargetDir", str(install)]
+    else:
+        path, share = lock
+        env.update(TEST_LOCK=str(path), TEST_SHARE=share)
+        command += ["-Command", (
+            "$h=[IO.File]::Open($env:TEST_LOCK, 'Open', 'Read', $env:TEST_SHARE); "
+            "try { & $env:TEST_UPDATER -TargetDir $env:TEST_INSTALL; exit $LASTEXITCODE } "
+            "finally { $h.Dispose() }"
+        )]
+    return subprocess.run(command, env=env, capture_output=True, timeout=60,
+                          encoding="utf-8", errors="replace")
+
+
+@WINDOWS
+@pytest.mark.parametrize("source,target", [("1.2.1", "1.2.2"), ("9.11.4", "10.2.0")])
+def test_full_replacement_and_version_consistency(tools, tmp_path, source, target):
+    result = package(tools, tmp_path, source, target)
+    directory = result["update_dir"]
+    pair = f"V{source}_to_V{target}"
+    assert result["zip_path"].name == f"YindaSurveySystem_{pair}_Update_verification.zip"
+    with zipfile.ZipFile(result["zip_path"]) as archive:
+        assert archive.testzip() is None
+        assert f"升级到V{target}.bat" in archive.namelist()
+        info = archive.read("UPDATE_INFO.txt").decode().splitlines()
+        assert f"FromVersion=V{source}" in info
+        assert f"ToVersion=V{target}" in info
+        assert f"GitCommit={COMMIT}" in info
+    install = installation(tmp_path, source)
+    run = run_updater(tmp_path, directory, install)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert (install / "YindaSurveySystem.exe").read_bytes() == b"new-program"
+    assert not (install / "_internal/old.bin").exists()
+    assert (install / "local_data/保留.txt").read_bytes() == b"preserve-test-data"
+    assert (install / "upgrade_backups/历史备份/保留.txt").read_bytes() == b"old-backup"
+    assert (install / "其他用户文件.txt").read_bytes() == b"other-user-data"
+    [backup] = list((install / "upgrade_backups").glob(f"{pair}_*"))
+    assert (backup / "local_data/保留.txt").read_bytes() == b"preserve-test-data"
+    assert (backup / "UPDATE_COMPLETED.txt").is_file()
+
+
+@WINDOWS
+@pytest.mark.parametrize("failure", ["wrong-origin", "corrupt", "missing", "extra", "escape", "storage"])
+def test_invalid_upgrade_is_rejected_before_backup(tools, tmp_path, failure):
+    directory = package(tools, tmp_path)["update_dir"]
+    payload = directory / "update_payload"
+    install = installation(tmp_path, "1.2.0" if failure == "wrong-origin" else "1.2.1")
+    if failure == "corrupt":
+        (payload / "YindaSurveySystem.exe").write_bytes(b"tampered")
+    elif failure == "missing":
+        (payload / "_internal/new.bin").unlink()
+    elif failure == "extra":
+        (payload / "_internal/rogue.dll").write_bytes(b"not in manifest")
+    elif failure == "escape":
+        with (directory / tools.MANIFEST).open("a", encoding="utf-8") as stream:
+            stream.write("0" * 64 + "\tupdate_payload/../escape\n")
+    elif failure == "storage":
+        (payload / "local_data").mkdir()
+        (payload / "local_data/extra.txt").write_text("foreign", encoding="utf-8")
+    run = run_updater(tmp_path, directory, install)
+    assert run.returncode != 0, run.stdout + run.stderr
+    assert (install / "YindaSurveySystem.exe").read_bytes() == b"old-program"
+    assert (install / "local_data/保留.txt").read_bytes() == b"preserve-test-data"
+    assert len(list((install / "upgrade_backups").iterdir())) == 1
+
+
+@WINDOWS
+@pytest.mark.parametrize("failure", ["backup", "replacement"])
+def test_locked_file_prevents_upgrade_or_restores_old_program(tools, tmp_path, failure):
+    directory = package(tools, tmp_path)["update_dir"]
+    install = installation(tmp_path)
+    lock = ((install / "local_data/保留.txt", "None") if failure == "backup"
+            else (install / "YindaSurveySystem.exe", "Read"))
+    run = run_updater(tmp_path, directory, install, lock=lock)
+    assert run.returncode != 0, run.stdout + run.stderr
+    if failure == "replacement":
+        assert "program_rollback" in str(list((install / "upgrade_backups").rglob("program_rollback")))
+        assert "正在回滚程序文件" in run.stdout
+    assert (install / "_internal/old.bin").read_bytes() == b"old-runtime"
+    assert (install / "YindaSurveySystem.exe").read_bytes() == b"old-program"
+    assert (install / "local_data/保留.txt").read_bytes() == b"preserve-test-data"
+    assert not list((install / "upgrade_backups").rglob("UPDATE_COMPLETED.txt"))
+
+
+@pytest.mark.parametrize("source,target", [("1.2.1; echo bad", "1.2.2"), ("1.2.1", "01.2.2"), ("1.2.2", "1.2.2")])
+def test_invalid_versions_rejected_without_creating_output(tools, tmp_path, source, target):
+    with pytest.raises(ValueError):
+        tools.build_update_package(tmp_path, from_version=source, to_version=target, output_dir=tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_full_package_identity_and_protection(tools, tmp_path):
+    full = full_package(tools, tmp_path / "full", "1.2.2")
+    output = tmp_path / "output"
+    args = dict(from_version="1.2.1", to_version="1.2.2", output_dir=output)
+    with pytest.raises(RuntimeError, match="does not match full package"):
+        tools.build_update_package(full, **{**args, "to_version": "1.2.3"})
+    (full / "local_data").mkdir()
+    with pytest.raises(RuntimeError, match="runtime data"):
+        tools.build_update_package(full, **args)
+    (full / "local_data").rmdir()
+    (full / "YindaSurveySystem.exe").write_bytes(b"wrong")
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        tools.build_update_package(full, **args)
+    assert not output.exists()
+
+
+def test_historical_ui_patch_has_no_new_database_migration():
+    bootstrap = (DESKTOP / "src/services/application_bootstrap.py").read_text(encoding="utf-8")
+    assert "pre_v1_2_0_upgrade" in bootstrap
+    assert "pre_v1_2_1_upgrade" in bootstrap
+    assert "pre_v1_2_2_upgrade" not in bootstrap

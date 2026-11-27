@@ -23,6 +23,18 @@ desktop\.venv\Scripts\python.exe run_tests.py shared
 
 ## 构建与维护
 
-完整包和升级包入口为 `desktop/build_release.py` 与 `desktop/build_update_package.py`。现有脚本绑定 V1.2.2 发布身份和 V1.2.1 → V1.2.2 升级路径，完整包脚本要求 `release/v1.2.2` 及已提交的源码。安装和升级使用已发布的原始资产。
+使用桌面端 Windows x64 Python 3.12 虚拟环境。从仓库根执行以下示例，验证目录每次取新路径：
 
-稳定线优先处理生产缺陷、历史数据兼容及经确认的桌面业务需求。下一项获准后开展的工作是整理构建入口，保留已验证的安全更新和备份保护。构建环境、正式产物及证据按[产物管理](../docs/architecture/BUILD_INPUTS.md)保留。
+```powershell
+$commit = git rev-parse HEAD
+desktop\build_release.bat --expected-commit $commit --check
+desktop\build_release.bat --expected-commit $commit --kind verification --output-dir desktop/build/full-check
+# 左右版本是此处明确批准的历史验证路径。完整包目录以构建输出为准。
+desktop\build_update_package.bat --from-version 1.2.1 --to-version 1.2.2 --source-release desktop/build/full-check/YindaSurveySystem_V1.2.2_Windows_x64_verification --output-dir desktop/build/update-check
+```
+
+`src/version.py` 定义目标程序版本。完整包校验指定的完整 Git 提交、工作区、依赖和模板，写入构建类别、完整提交和 EXE SHA-256。默认执行 Desktop 和 Shared 回归。验证和候选构建可用 `--reuse-tests` 复用同提交的完整回归证据。仅验证构建允许排除未暂存的编辑器设置，候选和交付构建要求干净工作区。
+
+`verification` 用于隔离验证，`candidate` 用于验收，`release` 只用于已获授权的新版本打包。后者要求 `--authorize-release`、干净源码、当次完整回归及 `--release-notes` 指定的已提交 Markdown 交付说明。说明须标明版本、适用升级路径、兼容性与验收依据。已存在同版正式 Tag 时拒绝重做交付包。授权参数记录操作者选择，发布仍需独立审查和负责人放行。各类构建输出均使用新目录，正式旧版本从 GitHub Release 获取。
+
+升级包校验完整包身份并绑定单一来源/目标版本。执行前应退出所有 Desktop 进程，在安装目录外解压并核对 SHA-256。升级器校验 payload 和完整 local_data 备份后替换程序。程序回滚与已迁移 SQLite 的恢复分别验证，后者按目标版本说明执行。构建环境、正式产物及证据按[产物管理](../docs/architecture/BUILD_INPUTS.md)保留。

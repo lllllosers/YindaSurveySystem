@@ -1,96 +1,110 @@
-import ast
-import unittest
+
 from pathlib import Path
+import runpy
+import zipfile
+
+import pytest
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DESKTOP = Path(__file__).resolve().parents[2]
 
 
-class V1ReleaseBuilderContractTestCase(
-    unittest.TestCase,
-):
-    def test_production_builder_exists_and_test_builder_is_removed(self):
-        self.assertTrue(
-            (
-                PROJECT_ROOT
-                / "build_release.py"
-            ).exists()
-        )
-        self.assertTrue(
-            (
-                PROJECT_ROOT
-                / "build_release.bat"
-            ).exists()
-        )
-        self.assertFalse(
-            (
-                PROJECT_ROOT
-                / "build_test_release.py"
-            ).exists()
-        )
-        self.assertFalse(
-            (
-                PROJECT_ROOT
-                / "build_test_release.bat"
-            ).exists()
-        )
-
-    def test_builder_has_final_release_contract(self):
-        source = (
-            PROJECT_ROOT
-            / "build_release.py"
-        ).read_text(
-            encoding="utf-8"
-        )
-
-        ast.parse(source)
-
-        for expected in (
-            'EXPECTED_VERSION = "1.2.2"',
-            'EXPECTED_STAGE = "正式版"',
-            'EXPECTED_BRANCH = "release/v1.2.2"',
-            "require_clean=True",
-            "run_tests.py",
-            "PyInstaller",
-            "verify_release_tree",
-            "verify_zip",
-            "calculate_sha256",
-            "build_update_package.py",
-            "V1.2.1 -> V1.2.2",
-            "RELEASE_INFO.txt",
-            "V1.2.2_发布说明.md",
-            "V1.2.2_生产验收记录.md",
-            "local_data",
-        ):
-            self.assertIn(
-                expected,
-                source,
-            )
-
-        for stale in (
-            "Test Release Builder",
-            "阶段性测试发布包",
-            'f"V{version}_test"',
-            "甲方测试反馈模板",
-        ):
-            self.assertNotIn(
-                stale,
-                source,
-            )
-
-    def test_pyinstaller_version_is_pinned(self):
-        requirements = (
-            PROJECT_ROOT
-            / "requirements.txt"
-        ).read_text(
-            encoding="utf-8"
-        )
-
-        self.assertIn(
-            "PyInstaller==6.22.2",
-            requirements,
-        )
+@pytest.fixture
+def builder(monkeypatch):
+    monkeypatch.syspath_prepend(str(DESKTOP))
+    import build_release
+    return build_release
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_version_comes_from_runtime(builder):
+    source = runpy.run_path(str(DESKTOP / "src/version.py"))
+    info = builder.load_version_info()
+    assert info == {
+        "version": source["APP_VERSION"], "stage": source["APP_STAGE"],
+        "app_name": source["APP_NAME"],
+    }
+
+
+@pytest.mark.parametrize("kind, suffix", [
+    ("verification", "_verification"), ("candidate", "_candidate"), ("release", ""),
+])
+def test_name_exposes_artifact_intent(builder, kind, suffix):
+    assert builder.make_release_name("12.4.0", kind) == f"YindaSurveySystem_V12.4.0_Windows_x64{suffix}"
+
+
+def test_source_identity_and_working_tree_guards(builder, monkeypatch):
+    head = "a" * 40
+    status = " M .vscode/settings.json"
+    filtered_status = ""
+
+    def fake_git(*args):
+        if args == ("rev-parse", "--show-toplevel"):
+            return str(builder.REPO_ROOT)
+        if args == ("rev-parse", "HEAD"):
+            return head
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return "refactor/example"
+        assert args[1:3] == ("status", "--porcelain=v1")
+        return filtered_status if ":(exclude,top).vscode/settings.json" in args else status
+
+    monkeypatch.setattr(builder, "git", fake_git)
+    assert builder.check_git_state(head, "verification") == {
+        "commit": head, "branch": "refactor/example", "ignored_settings": True,
+    }
+    with pytest.raises(RuntimeError, match="clean build inputs"):
+        builder.check_git_state(head, "candidate")
+    filtered_status = "?? desktop/src/unapproved.py"
+    with pytest.raises(RuntimeError, match="clean build inputs"):
+        builder.check_git_state(head, "verification")
+    status = "M  .vscode/settings.json"
+    with pytest.raises(RuntimeError, match="clean build inputs"):
+        builder.check_git_state(head, "verification")
+    with pytest.raises(RuntimeError, match="does not match"):
+        builder.check_git_state("b" * 40, "verification")
+    with pytest.raises(ValueError, match="complete"):
+        builder.check_git_state(head[:7], "verification")
+
+
+def test_release_requires_authorization_and_cannot_reproduce_an_existing_tag(builder, monkeypatch):
+    info = {"version": "12.4.0", "stage": "正式版"}
+    monkeypatch.setattr(builder, "git", lambda *args: "v12.4.0")
+    with pytest.raises(RuntimeError, match="authorization"):
+        builder.check_build_authorization("release", info, False, None, False)
+    with pytest.raises(RuntimeError, match="fresh tests"):
+        builder.check_build_authorization("release", info, True, DESKTOP / "README.md", True)
+    with pytest.raises(RuntimeError, match="already exists"):
+        builder.check_build_authorization("release", info, True, DESKTOP / "README.md", False)
+
+
+def test_zip_and_output_conflict_protect_originals(builder, tmp_path):
+    output = builder.create_output(tmp_path / "run")
+    tree = output / "payload"
+    tree.mkdir()
+    (tree / "example.txt").write_text("check", encoding="utf-8")
+    zip_path = output / "test.zip"
+    checksum = builder.package_zip(tree, zip_path)
+    original = zip_path.read_bytes()
+    with zipfile.ZipFile(zip_path) as archive:
+        assert archive.namelist() == ["example.txt"]
+        assert archive.testzip() is None
+    assert checksum.read_text(encoding="ascii").split()[0] == builder.calculate_sha256(zip_path)
+    with pytest.raises(FileExistsError):
+        builder.create_output(output)
+    with pytest.raises(FileExistsError):
+        builder.package_zip(tree, zip_path)
+    assert zip_path.read_bytes() == original
+
+
+def test_runtime_data_and_unsafe_paths_are_rejected(builder, tmp_path):
+    from release_artifacts import check_member
+
+    for name in (
+        "../escape", "templates/C:escape", "templates/CON.txt", "_internal/local_data/key",
+        "_internal/archive.sqlite3", "_internal/copy.db-wal", "upgrade_backups/keep.txt", "file. ",
+    ):
+        with pytest.raises(RuntimeError):
+            check_member(name)
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested/data.sqlite").write_bytes(b"not program files")
+    with pytest.raises(RuntimeError, match="runtime data"):
+        builder.scan_tree(tmp_path)
