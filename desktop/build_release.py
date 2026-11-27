@@ -1,1052 +1,241 @@
+
+"""Build a Desktop full package from an explicitly selected Git commit."""
+
 from __future__ import annotations
 
 import argparse
 from datetime import datetime
-from hashlib import sha256
-from pathlib import Path
-import importlib.util
+from importlib.metadata import version
 import os
+from pathlib import Path
+import platform
+import runpy
 import shutil
+import sqlite3
+import struct
 import subprocess
 import sys
-import zipfile
+
+from release_artifacts import (
+    ARTIFACT_KINDS, COMMIT_RE, EXE, INFO, calculate_sha256, checked_path,
+    checked_version, create_output, package_zip, scan_tree, verify_release_tree,
+)
 
 
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parent
-DOCS_ROOT = REPO_ROOT / "docs" / "desktop"
-
-EXPECTED_BRANCH = "release/v1.2.2"
-EXPECTED_APP_NAME = "引大入秦工程现状调查采集系统"
-EXPECTED_VERSION = "1.2.2"
-EXPECTED_STAGE = "正式版"
-
-VENV_PYTHON = (
-    ROOT
-    / ".venv"
-    / "Scripts"
-    / "python.exe"
-)
-
-SPEC_PATH = (
-    ROOT
-    / "YindaSurveySystem.spec"
-)
-
-ICON_PATH = (
-    ROOT
-    / "assets"
-    / "app_icon.ico"
-)
-
-TEMPLATES_DIR = (
-    REPO_ROOT
-    / "templates"
-)
-
-BUILD_DIR = (
-    ROOT
-    / "build"
-)
-
-DIST_DIR = (
-    ROOT
-    / "dist"
-)
-
-DIST_APP = (
-    DIST_DIR
-    / "YindaSurveySystem"
-)
-
-RELEASE_ROOT = (
-    ROOT
-    / "release"
-)
-
-RELEASE_NAME = (
-    "YindaSurveySystem_"
-    f"V{EXPECTED_VERSION}_"
-    "Windows_x64"
-)
-
-FORBIDDEN_RUNTIME_NAMES = {
-    "local_data",
-    "data",
-    "backup",
-    "backups",
-}
-
-FORBIDDEN_SUFFIXES = {
-    ".db",
-    ".sqlite",
-    ".sqlite3",
-}
+SPEC_PATH = ROOT / "YindaSurveySystem.spec"
+TEMPLATES = REPO_ROOT / "templates" / "excel"
+VENV_PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 
 
 def load_version_info():
-    version_path = (
-        ROOT
-        / "src"
-        / "version.py"
-    )
+    source = runpy.run_path(str(ROOT / "src/version.py"))
+    app_version = checked_version(source["APP_VERSION"])
+    app_name = source["APP_NAME"]
+    stage = source["APP_STAGE"]
+    if source["APP_VERSION_LABEL"] != f"V{app_version}":
+        raise RuntimeError("Version label does not match src/version.py.")
+    if any(not value.strip() or "\n" in value or "\r" in value for value in (app_name, stage)):
+        raise RuntimeError("Invalid application name or stage in src/version.py.")
+    return {"version": app_version, "app_name": app_name, "stage": stage}
 
-    if not version_path.exists():
-        raise RuntimeError(
-            "src/version.py does not exist."
-        )
 
-    spec = (
-        importlib.util
-        .spec_from_file_location(
-            "yinda_version",
-            version_path,
-        )
-    )
+def git(*args):
+    return subprocess.check_output(
+        ["git", *args], cwd=REPO_ROOT, encoding="utf-8",
+    ).rstrip("\r\n")
 
-    if (
-        spec is None
-        or spec.loader is None
-    ):
-        raise RuntimeError(
-            "Could not load src/version.py."
-        )
 
-    module = (
-        importlib.util
-        .module_from_spec(
-            spec
-        )
-    )
-
-    spec.loader.exec_module(
-        module
-    )
-
+def check_git_state(expected_commit, kind):
+    if not COMMIT_RE.fullmatch(expected_commit):
+        raise ValueError("--expected-commit requires the complete lowercase Git SHA.")
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != REPO_ROOT:
+        raise RuntimeError("The builder must run from its own repository.")
+    commit = git("rev-parse", "HEAD")
+    if commit != expected_commit:
+        raise RuntimeError(f"HEAD {commit} does not match approved commit {expected_commit}.")
+    status_args = ("--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all")
+    status = git(*status_args)
+    ignored_settings = kind == "verification" and " M .vscode/settings.json" in status.splitlines()
+    if ignored_settings:
+        status = git(*status_args, "--", ".", ":(exclude,top).vscode/settings.json")
+    if status:
+        raise RuntimeError(f"{kind} build requires clean build inputs:\n{status}")
     return {
-        "version": str(
-            getattr(
-                module,
-                "APP_VERSION",
-                "",
-            )
-        ).strip(),
-        "stage": str(
-            getattr(
-                module,
-                "APP_STAGE",
-                "",
-            )
-        ).strip(),
-        "app_name": str(
-            getattr(
-                module,
-                "APP_NAME",
-                "",
-            )
-        ).strip(),
+        "commit": commit,
+        "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+        "ignored_settings": ignored_settings,
     }
 
 
-def run_git(
-    *args,
-    check=True,
-):
-    result = subprocess.run(
-        [
-            "git",
-            *args,
-        ],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-
+def check_build_environment():
     if (
-        check
-        and result.returncode != 0
+        os.name != "nt" or struct.calcsize("P") != 8
+        or platform.machine().lower() not in {"amd64", "x86_64"}
+        or sys.version_info[:2] != (3, 12)
+        or Path(sys.executable).resolve() != VENV_PYTHON.resolve()
     ):
-        raise RuntimeError(
-            "git "
-            + " ".join(args)
-            + " failed:\n"
-            + result.stderr.strip()
-        )
-
-    return result.stdout.strip()
-
-
-def check_required_paths():
+        raise RuntimeError("Use Desktop's Windows x64 Python 3.12 virtual environment.")
     required = (
-        VENV_PYTHON,
-        SPEC_PATH,
-        ICON_PATH,
-        TEMPLATES_DIR,
-        ROOT / "run_tests.py",
-        ROOT / "src" / "version.py",
-        ROOT / "build_update_package.py",
-        ROOT / "README.md",
-        DOCS_ROOT / "18_V1.2.2发布说明.md",
-        DOCS_ROOT / "19_V1.2.2生产升级验收记录.md",
+        SPEC_PATH, ROOT / "assets/app_icon.ico", ROOT / "src/main.py",
+        REPO_ROOT / "shared/forms/engineering/registry.py",
+        REPO_ROOT / "shared/export/original_form_renderer.py",
+        REPO_ROOT / "run_tests.py",
     )
-
-    missing = [
-        path
-        for path in required
-        if not path.exists()
-    ]
-
-    if missing:
-        raise RuntimeError(
-            "Required release inputs are missing:\n"
-            + "\n".join(
-                f"- {path}"
-                for path in missing
-            )
-        )
+    if missing := [str(path) for path in required if not path.is_file()]:
+        raise RuntimeError(f"Missing build inputs: {missing}")
+    templates = scan_tree(TEMPLATES)
+    required_templates = {f"form_2_{number}_V1.xlsx" for number in range(1, 15)}
+    if not required_templates <= templates.keys():
+        raise RuntimeError("The 14 original Excel templates are required.")
+    sqlite3.connect(":memory:").close()
+    installed = version("pyinstaller")
+    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    if not any(line.lower() == f"pyinstaller=={installed}".lower() for line in requirements):
+        raise RuntimeError("PyInstaller must match the version pinned in desktop/requirements.txt.")
+    return installed, templates
 
 
-def check_release_identity(
-    version_info,
-):
-    errors = []
-
+def check_build_authorization(kind, info, authorize_release, release_notes, reuse_tests):
+    if kind not in ARTIFACT_KINDS:
+        raise ValueError(f"Invalid build kind: {kind}")
+    if kind != "release":
+        if authorize_release or release_notes:
+            raise ValueError("Release authorization and notes apply only to --kind release.")
+        return None
+    if not authorize_release or not release_notes or reuse_tests or info["stage"] != "正式版":
+        raise RuntimeError("Release packaging requires explicit authorization, committed delivery notes, a final stage and fresh tests.")
+    tag = f"v{info['version']}"
+    if git("tag", "--list", tag):
+        raise RuntimeError(f"{tag} already exists. Keep its original assets and use verification output.")
+    notes = checked_path(release_notes)
     if (
-        version_info["app_name"]
-        != EXPECTED_APP_NAME
+        not notes.is_relative_to(REPO_ROOT) or notes.suffix.lower() != ".md"
+        or not notes.is_file()
     ):
-        errors.append(
-            "APP_NAME="
-            + repr(
-                version_info["app_name"]
-            )
-        )
-
-    if (
-        version_info["version"]
-        != EXPECTED_VERSION
-    ):
-        errors.append(
-            "APP_VERSION="
-            + repr(
-                version_info["version"]
-            )
-        )
-
-    if (
-        version_info["stage"]
-        != EXPECTED_STAGE
-    ):
-        errors.append(
-            "APP_STAGE="
-            + repr(
-                version_info["stage"]
-            )
-        )
-
-    if errors:
-        raise RuntimeError(
-            "Release identity is not V1.2.2 final:\n"
-            + "\n".join(
-                f"- {item}"
-                for item in errors
-            )
-        )
+        raise ValueError("Release notes must be a committed Markdown file in this repository.")
+    git("cat-file", "-e", f"HEAD:{notes.relative_to(REPO_ROOT).as_posix()}")
+    content = notes.read_text(encoding="utf-8-sig")
+    if f"V{info['version']}" not in content:
+        raise RuntimeError("Release notes must identify the selected version.")
+    return content
 
 
-def check_git_state(
-    *,
-    require_clean,
-):
-    branch = run_git(
-        "branch",
-        "--show-current",
+def make_release_name(app_version, kind):
+    app_version = checked_version(app_version)
+    suffix = "" if kind == "release" else f"_{kind}"
+    return f"YindaSurveySystem_V{app_version}_Windows_x64{suffix}"
+
+
+def write_release_info(release_dir, info, source, installer, kind):
+    content = (
+        f"{info['app_name']}\n"
+        f"Version=V{info['version']}\nStage={info['stage']}\nArtifactKind={kind}\n"
+        f"Platform=Windows x64\nBuildTime={datetime.now().astimezone().isoformat(timespec='seconds')}\n"
+        f"GitBranch={source['branch']}\nGitCommit={source['commit']}\n"
+        f"PyInstaller={installer}\nPython={platform.python_version()}\n"
+        f"UnstagedEditorSettingsExcluded={'yes' if source['ignored_settings'] else 'no'}\n"
+        f"ExecutableSHA256={calculate_sha256(release_dir / EXE)}\n"
     )
+    (release_dir / INFO).write_text(content, encoding="utf-8", newline="\n")
 
-    if branch != EXPECTED_BRANCH:
-        raise RuntimeError(
-            "Final release build must run from branch "
-            f"{EXPECTED_BRANCH!r}; current={branch!r}."
-        )
 
-    tracked_status = run_git(
-        "status",
-        "--short",
-        "--untracked-files=no",
-        check=False,
-    )
-
-    if (
-        require_clean
-        and tracked_status
-    ):
-        raise RuntimeError(
-            "Tracked working tree is not clean. "
-            "Commit V1.2.2 release closeout changes before building:\n"
-            + tracked_status
-        )
-
-    return {
-        "branch": branch,
-        "commit": run_git(
-            "rev-parse",
-            "--short",
-            "HEAD",
-        ),
-        "tracked_clean": (
-            not bool(
-                tracked_status
+def build_release(*, expected_commit, output_dir, kind="verification", authorize_release=False,
+                  release_notes=None, reuse_tests=False):
+    source = check_git_state(expected_commit, kind)
+    info = load_version_info()
+    notes = check_build_authorization(kind, info, authorize_release, release_notes, reuse_tests)
+    installer, templates = check_build_environment()
+    output = create_output(output_dir)
+    package_name = make_release_name(info["version"], kind)
+    temp = output / "test-temp"
+    if not reuse_tests:
+        temp.mkdir()
+        test_environment = dict(os.environ, TEMP=str(temp), TMP=str(temp),
+                                PYTHONDONTWRITEBYTECODE="1", QT_QPA_PLATFORM="offscreen")
+        for suite in ("desktop", "shared"):
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "run_tests.py"), suite, "-p", "no:cacheprovider",
+                 "--basetemp", str(temp / suite)],
+                env=test_environment, cwd=REPO_ROOT, check=True,
             )
-        ),
-    }
-
-
-def check_pyinstaller():
-    result = subprocess.run(
-        [
-            str(
-                VENV_PYTHON
-            ),
-            "-c",
-            (
-                "import PyInstaller; "
-                "print(PyInstaller.__version__)"
-            ),
-        ],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
+    environment = os.environ.copy()
+    system_root = Path(environment.get("SYSTEMROOT", r"C:\Windows"))
+    # Preserve the isolated toolchain PATH used by the legacy Windows builder.
+    environment["PATH"] = os.pathsep.join(str(p) for p in (
+        system_root / "System32", system_root, Path(sys.executable).parent, Path(sys.base_prefix),
+    ))
+    for key in ("PYTHONPATH", "PYTHONHOME", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
+        environment.pop(key, None)
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    subprocess.run(
+        [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+         "--distpath", str(output / "dist"), "--workpath", str(output / "work"), str(SPEC_PATH)],
+        cwd=ROOT, env=environment, check=True,
+    )
+    check_git_state(expected_commit, kind)
+    dist = output / "dist" / "YindaSurveySystem"
+    dist_files = scan_tree(dist)
+    if not any(name.endswith("/qwindows.dll") for name in dist_files):
+        raise RuntimeError("The Windows Qt platform plugin is missing from the frozen program.")
+    if "_internal/assets/app_icon.ico" not in dist_files:
+        raise RuntimeError("The application icon is missing from the frozen program.")
+    package = output / package_name
+    shutil.copytree(dist, package)
+    shutil.copytree(TEMPLATES, package / "templates" / "excel")
+    for name, path in templates.items():
+        if calculate_sha256(path) != calculate_sha256(package / "templates" / "excel" / name):
+            raise RuntimeError(f"Bundled Excel template differs from source: {name}")
+    purpose = {
+        "verification": "工程验证产物。用于隔离环境，不属于正式交付物。",
+        "candidate": "候选产物。等待独立审查、验收及发布放行。",
+        "release": "已授权生成的交付包。以负责人放行及正式发布记录为准。",
+    }[kind]
+    (package / "README.md").write_text(
+        f"# {info['app_name']} V{info['version']}\n\n{purpose}\n\n"
+        "首次使用请完整解压并运行 YindaSurveySystem.exe。请核对 ZIP 的 SHA-256。\n"
+        "现有安装请使用明确支持其来源版本的升级包，保留 local_data 和历史备份。\n"
+        + ("\n版本变更、支持的升级路径及验收说明见 RELEASE_NOTES.md。\n" if notes else ""),
         encoding="utf-8",
-        errors="replace",
-        check=False,
     )
-
-    if result.returncode != 0:
-        raise RuntimeError(
-            "PyInstaller is not available in .venv:\n"
-            + result.stderr.strip()
-        )
-
-    return result.stdout.strip()
-
-
-def run_command(
-    command,
-    *,
-    label,
-):
-    print()
-    print(
-        f"[RUN] {label}"
-    )
-    print(
-        " ".join(
-            str(part)
-            for part in command
-        )
-    )
-
-    environment = None
-    if label == "PyInstaller":
-        environment = os.environ.copy()
-        system_root = Path(environment.get("SYSTEMROOT", r"C:\Windows"))
-        # Toolchain PATH entries can shadow Windows ICU with an incompatible ABI.
-        environment["PATH"] = os.pathsep.join(str(path) for path in (
-            system_root / "System32", system_root,
-            Path(sys.executable).parent, Path(sys.base_prefix),
-        ))
-
-    result = subprocess.run(
-        command,
-        cwd=ROOT,
-        env=environment,
-        check=False,
-    )
-
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"{label} failed "
-            f"(exit code {result.returncode})."
-        )
-
-
-def remove_path(
-    path,
-):
-    if not path.exists():
-        return
-
-    if path.is_dir():
-        shutil.rmtree(
-            path
-        )
-    else:
-        path.unlink()
-
-
-def copy_release_docs(
-    release_dir,
-):
-    copies = (
-        (
-            ROOT / "README.md",
-            release_dir / "README.md",
-        ),
-        (
-            DOCS_ROOT
-            / "18_V1.2.2发布说明.md",
-            release_dir
-            / "V1.2.2_发布说明.md",
-        ),
-        (
-            DOCS_ROOT
-            / "19_V1.2.2生产升级验收记录.md",
-            release_dir
-            / "V1.2.2_生产验收记录.md",
-        ),
-    )
-
-    copied = []
-
-    for source, target in copies:
-        shutil.copy2(
-            source,
-            target,
-        )
-        copied.append(
-            target
-        )
-
-    return copied
-
-
-def calculate_sha256(
-    path,
-):
-    digest = sha256()
-
-    with open(
-        path,
-        "rb",
-    ) as source:
-        while True:
-            chunk = source.read(
-                1024 * 1024
-            )
-
-            if not chunk:
-                break
-
-            digest.update(
-                chunk
-            )
-
-    return digest.hexdigest()
-
-
-def write_release_info(
-    *,
-    release_dir,
-    version_info,
-    git_info,
-    pyinstaller_version,
-):
-    exe_path = (
-        release_dir
-        / "YindaSurveySystem.exe"
-    )
-
-    exe_sha256 = (
-        calculate_sha256(
-            exe_path
-        )
-        if exe_path.exists()
-        else "unknown"
-    )
-
-    info_path = (
-        release_dir
-        / "RELEASE_INFO.txt"
-    )
-
-    text = (
-        f"{version_info['app_name']}\n"
-        "\n"
-        f"Version=V{version_info['version']}\n"
-        f"Stage={version_info['stage']}\n"
-        f"Platform=Windows x64\n"
-        f"BuildTime="
-        f"{datetime.now().astimezone().isoformat(timespec='seconds')}\n"
-        f"GitBranch={git_info['branch']}\n"
-        f"GitCommit={git_info['commit']}\n"
-        f"PyInstaller={pyinstaller_version}\n"
-        f"ExecutableSHA256={exe_sha256}\n"
-        "\n"
-        "该目录为 V1.2.2 正式发布包。\n"
-        "正式运行数据由程序在本目录下 local_data 中创建；"
-        "发布包本身不预置开发数据库。\n"
-    )
-
-    info_path.write_text(
-        text,
-        encoding="utf-8",
-        newline="\n",
-    )
-
-    return info_path
-
-
-def find_forbidden_runtime_artifacts(
-    root,
-):
-    problems = []
-
-    for path in root.rglob("*"):
-        relative = (
-            path.relative_to(
-                root
-            )
-        )
-
-        if any(
-            part.lower()
-            in FORBIDDEN_RUNTIME_NAMES
-            for part in relative.parts
-        ):
-            problems.append(
-                relative.as_posix()
-            )
-            continue
-
-        if (
-            path.is_file()
-            and path.suffix.lower()
-            in FORBIDDEN_SUFFIXES
-        ):
-            problems.append(
-                relative.as_posix()
-            )
-
-    return sorted(
-        set(
-            problems
-        )
-    )
-
-
-def verify_release_tree(
-    release_dir,
-):
-    required = (
-        release_dir
-        / "YindaSurveySystem.exe",
-        release_dir
-        / "_internal",
-        release_dir / "_internal" / "sqlite3.dll",
-        release_dir
-        / "templates"
-        / "excel",
-        release_dir
-        / "RELEASE_INFO.txt",
-        release_dir
-        / "README.md",
-        release_dir
-        / "V1.2.2_发布说明.md",
-        release_dir
-        / "V1.2.2_生产验收记录.md",
-    )
-
-    missing = [
-        path
-        for path in required
-        if not path.exists()
-    ]
-
-    if missing:
-        raise RuntimeError(
-            "Release tree integrity check failed:\n"
-            + "\n".join(
-                f"- missing: {path}"
-                for path in missing
-            )
-        )
-
-    forbidden = (
-        find_forbidden_runtime_artifacts(
-            release_dir
-        )
-    )
-
-    if forbidden:
-        raise RuntimeError(
-            "Release tree contains forbidden runtime/development data:\n"
-            + "\n".join(
-                f"- {item}"
-                for item in forbidden
-            )
-        )
-
-
-def verify_zip(
-    zip_path,
-):
-    with zipfile.ZipFile(
-        zip_path,
-        "r",
-    ) as archive:
-        names = (
-            archive.namelist()
-        )
-
-    required_names = {
-        "YindaSurveySystem.exe",
-        "_internal/sqlite3.dll",
-        "RELEASE_INFO.txt",
-        "README.md",
-        "V1.2.2_发布说明.md",
-        "V1.2.2_生产验收记录.md",
-    }
-
-    missing = [
-        item
-        for item in required_names
-        if item not in names
-    ]
-
-    if missing:
-        raise RuntimeError(
-            "ZIP integrity check failed; missing entries:\n"
-            + "\n".join(
-                f"- {item}"
-                for item in missing
-            )
-        )
-
-    forbidden = []
-
-    for name in names:
-        parts = [
-            part
-            for part in name.split("/")
-            if part
-        ]
-
-        if any(
-            part.lower()
-            in FORBIDDEN_RUNTIME_NAMES
-            for part in parts
-        ):
-            forbidden.append(
-                name
-            )
-            continue
-
-        if (
-            parts
-            and Path(
-                parts[-1]
-            ).suffix.lower()
-            in FORBIDDEN_SUFFIXES
-        ):
-            forbidden.append(
-                name
-            )
-
-    if forbidden:
-        raise RuntimeError(
-            "ZIP contains forbidden runtime/development data:\n"
-            + "\n".join(
-                f"- {item}"
-                for item in forbidden[:30]
-            )
-        )
-
-
-def preflight(
-    *,
-    require_clean,
-):
-    check_required_paths()
-
-    version_info = (
-        load_version_info()
-    )
-    check_release_identity(
-        version_info
-    )
-
-    git_info = (
-        check_git_state(
-            require_clean=(
-                require_clean
-            )
-        )
-    )
-
-    pyinstaller_version = (
-        check_pyinstaller()
-    )
-
-    return (
-        version_info,
-        git_info,
-        pyinstaller_version,
-    )
-
-
-def build_release(*, skip_tests=False):
-    (
-        version_info,
-        git_info,
-        pyinstaller_version,
-    ) = preflight(
-        require_clean=True
-    )
-
-    release_dir = (
-        RELEASE_ROOT
-        / RELEASE_NAME
-    )
-
-    zip_path = (
-        RELEASE_ROOT
-        / (
-            RELEASE_NAME
-            + ".zip"
-        )
-    )
-
-    checksum_path = (
-        RELEASE_ROOT
-        / (
-            zip_path.name
-            + ".sha256.txt"
-        )
-    )
-
-    print()
-    print(
-        "=" * 72
-    )
-    print(
-        version_info[
-            "app_name"
-        ]
-    )
-    print(
-        "V1.2.2 Production Release Builder"
-    )
-    print(
-        f"Version: V{version_info['version']}"
-    )
-    print(
-        f"Stage:   {version_info['stage']}"
-    )
-    print(
-        f"Commit:  {git_info['commit']}"
-    )
-    print(
-        "=" * 72
-    )
-
-    if not skip_tests:
-        run_command(
-            [
-                str(
-                    VENV_PYTHON
-                ),
-                str(
-                    ROOT
-                    / "run_tests.py"
-                ),
-            ],
-            label="Full regression tests",
-        )
-    else:
-        print("[OK] Reusing the completed Desktop full suite; artifact checks remain enabled.")
-
-    print()
-    print(
-        "[1/6] Cleaning build outputs..."
-    )
-
-    remove_path(
-        BUILD_DIR
-    )
-    remove_path(
-        DIST_DIR
-    )
-    remove_path(
-        release_dir
-    )
-    remove_path(
-        zip_path
-    )
-    remove_path(
-        checksum_path
-    )
-
-    RELEASE_ROOT.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    run_command(
-        [
-            str(
-                VENV_PYTHON
-            ),
-            "-m",
-            "PyInstaller",
-            "--noconfirm",
-            "--clean",
-            str(
-                SPEC_PATH
-            ),
-        ],
-        label="PyInstaller",
-    )
-
-    exe_path = (
-        DIST_APP
-        / "YindaSurveySystem.exe"
-    )
-
-    if not exe_path.exists():
-        raise RuntimeError(
-            "PyInstaller completed but "
-            "YindaSurveySystem.exe was not produced."
-        )
-
-    print()
-    print(
-        "[2/6] Assembling final release directory..."
-    )
-
-    shutil.copytree(
-        DIST_APP,
-        release_dir,
-    )
-
-    target_templates = (
-        release_dir
-        / "templates"
-    )
-
-    if target_templates.exists():
-        shutil.rmtree(
-            target_templates
-        )
-
-    shutil.copytree(
-        TEMPLATES_DIR,
-        target_templates,
-    )
-
-    copied_docs = (
-        copy_release_docs(
-            release_dir
-        )
-    )
-
-    write_release_info(
-        release_dir=release_dir,
-        version_info=version_info,
-        git_info=git_info,
-        pyinstaller_version=(
-            pyinstaller_version
-        ),
-    )
-
-    print()
-    print(
-        "[3/6] Verifying release directory..."
-    )
-
-    verify_release_tree(
-        release_dir
-    )
-
-    print()
-    print(
-        "[4/6] Creating final ZIP..."
-    )
-
-    created_zip = Path(
-        shutil.make_archive(
-            str(
-                RELEASE_ROOT
-                / RELEASE_NAME
-            ),
-            "zip",
-            root_dir=release_dir,
-        )
-    )
-
-    if (
-        not created_zip.exists()
-        or created_zip.stat().st_size
-        <= 0
-    ):
-        raise RuntimeError(
-            "Final release ZIP was not created correctly."
-        )
-
-    print()
-    print(
-        "[5/6] Verifying ZIP contents..."
-    )
-
-    verify_zip(
-        created_zip
-    )
-
-    print()
-    print(
-        "[6/6] Writing ZIP SHA-256..."
-    )
-
-    checksum = (
-        calculate_sha256(
-            created_zip
-        )
-    )
-
-    checksum_path.write_text(
-        (
-            f"{checksum}  "
-            f"{created_zip.name}\n"
-        ),
-        encoding="ascii",
-        newline="\n",
-    )
-
-    run_command(
-        [
-            str(
-                VENV_PYTHON
-            ),
-            str(
-                ROOT
-                / "build_update_package.py"
-            ),
-            "--source-release",
-            str(
-                release_dir
-            ),
-        ],
-        label=(
-            "V1.2.1 -> V1.2.2 "
-            "safe update package"
-        ),
-    )
-
-    print()
-    print(
-        "=" * 72
-    )
-    print(
-        "[SUCCESS] V1.2.2 production release completed."
-    )
-    print(
-        f"Directory: {release_dir}"
-    )
-    print(
-        f"ZIP:       {created_zip}"
-    )
-    print(
-        f"SHA256:    {checksum_path}"
-    )
-    print(
-        "Included release docs:"
-    )
-
-    for path in copied_docs:
-        print(
-            f"  - {path.name}"
-        )
-
-    print()
-    print(
-        "NEXT: smoke-test both deliverables: "
-        "(1) the full V1.2.2 release on a clean directory; "
-        "(2) the V1.2.1 -> V1.2.2 update package against "
-        "a copy of a V1.2.1 installation."
-    )
-    print(
-        "=" * 72
-    )
-
-
-def check_only():
-    (
-        version_info,
-        git_info,
-        pyinstaller_version,
-    ) = preflight(
-        require_clean=False
-    )
-
-    print(
-        "[OK] Production release environment preflight passed."
-    )
-    print(
-        f"App:       {version_info['app_name']}"
-    )
-    print(
-        f"Version:   V{version_info['version']}"
-    )
-    print(
-        f"Stage:     {version_info['stage']}"
-    )
-    print(
-        f"Branch:    {git_info['branch']}"
-    )
-    print(
-        f"Commit:    {git_info['commit']}"
-    )
-    print(
-        "Tracked working tree clean: "
-        + (
-            "yes"
-            if git_info[
-                "tracked_clean"
-            ]
-            else "no"
-        )
-    )
-    print(
-        f"PyInstaller: {pyinstaller_version}"
-    )
+    if notes:
+        (package / "RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
+    write_release_info(package, info, source, installer, kind)
+    verify_release_tree(package)
+    zip_path = output / f"{package_name}.zip"
+    package_zip(package, zip_path)
+    print(f"[OK] {kind}, V{info['version']}, {source['commit']}")
+    print(f"Full package: {package}\nZIP: {zip_path}")
+    return package
 
 
 def main():
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help=(
-            "Validate production build prerequisites "
-            "without building."
-        ),
-    )
-    parser.add_argument(
-        "--skip-tests",
-        action="store_true",
-        help="Use only after the Desktop full suite has passed for this release source.",
-    )
-
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expected-commit", required=True)
+    parser.add_argument("--kind", choices=ARTIFACT_KINDS, default="verification")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--authorize-release", action="store_true")
+    parser.add_argument("--release-notes", type=Path)
+    parser.add_argument("--reuse-tests", action="store_true",
+                        help="Non-release builds only, after testing the same commit separately.")
+    parser.add_argument("--check", action="store_true", help="Check inputs without creating output.")
     args = parser.parse_args()
-
-    if args.check:
-        check_only()
-        return
-
-    build_release(skip_tests=args.skip_tests)
+    if not args.check and args.output_dir is None:
+        parser.error("--output-dir is required for a build")
+    params = vars(args)
+    check = params.pop("check")
+    try:
+        if check:
+            source = check_git_state(args.expected_commit, args.kind)
+            info = load_version_info()
+            check_build_authorization(args.kind, info, args.authorize_release, args.release_notes, args.reuse_tests)
+            installer, _ = check_build_environment()
+            print(f"[OK] {args.kind}, V{info['version']}, {source['commit']}, PyInstaller {installer}")
+        else:
+            build_release(**params)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"[ERROR] {error}\n")
 
 
 if __name__ == "__main__":
