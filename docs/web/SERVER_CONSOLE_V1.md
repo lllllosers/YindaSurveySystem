@@ -65,7 +65,7 @@ PostgreSQL 自己管理其数据库物理目录，不在程序更新范围内。
 
 默认生产内网 HTTP 保留会话、Argon2、CSRF、权限、精确 Host、安全头；生产 API 文档关闭，没有开发 CORS。内网 HTTP 不加密，不得映射到公网。控制台保留已有合法 HTTPS 地址检查，不提供证书或反向代理管理。控制台不更改路由器或防火墙，也不开放数据库端口。
 
-立即备份会先停止本安装 Web 写入，转储数据库并复制完整成果文件，再恢复原运行状态。只有 dump、成果及完成标识齐全才显示完整备份；原服务停止则保持停止。旧备份无完成标识时显示待核对。恢复界面、定时备份及在线升级尚未开发。
+立即备份按当前实现请求停止本安装 Web 服务，转储数据库并复制成果文件，再尝试恢复原运行状态。确认停写和恢复后实际就绪仍需完成 R02 验证。只有 dump、成果及完成标识齐全才显示完整备份；原服务停止则保持停止。旧备份无完成标识时显示待核对。恢复界面、定时备份及在线升级尚未开发。
 
 ## 开发机构建
 
@@ -73,7 +73,7 @@ PostgreSQL 自己管理其数据库物理目录，不在程序更新范围内。
 
 ```powershell
 web/build/console-native-venv/Scripts/python.exe web/prepare_branding.py
-web/build/console-native-venv/Scripts/python.exe web/build_formal_windows.py --winsw web/build/winsw-2.12.0/WinSW-x64.exe
+web/build/console-native-venv/Scripts/python.exe web/build_formal_windows.py --winsw web/build/winsw-readiness-input/WinSW-x64.exe
 ```
 
 每次输出独立 `web/release/web-center-windows/<时间戳>/YindaWebCenter/` 和 `YindaWebCenter-Windows-x64.zip`，不覆盖历史包。唯一构建实现为 `build_formal_windows.py`，唯一 GUI 源码 `launcher.py`，运维门面 `server_console_core.py`；`server_setup.py` 是同一 GUI 内的向导，`server_entry.py` 是后台维护程序，没有第二套 GUI 或临时启动器。manifest 登记入口与文件哈希。

@@ -14,7 +14,7 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 
 正式部署方向是长期运行的 Windows 电脑、独立 PostgreSQL 17、WinSW 后台服务和唯一图形控制台。控制台源码入口为 `web/launcher.py`，使用冻结包根目录的 `引大调查Web中心.exe` 执行管理。候选包使用独立 Windows x64 Python 3.12 构建环境、官方 WinSW 2.12.0 x64 及许可证，先生成前端 `dist`，再执行 `web/build_formal_windows.py --winsw <WinSW-x64.exe>`。具体步骤、构建依赖和输入校验见[部署操作说明](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1.md)。旧源码和便携部署说明保存在历史资料中。
 
-当前已有安装、启停、立即备份和日志诊断入口。恢复与本地版本升级仍待落实。技术证据见[候选包验收记录](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md)，管理员安装、服务账户、注销、重启和外机访问见 [Windows 实机验收步骤](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md)。
+当前支持安装、启停、立即备份和日志诊断。恢复与本地版本升级仍待落实。业务验收见 [Web 业务验收](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/ACCEPTANCE.md)。构建输入及候选包保留口径见[产物管理](../docs/architecture/BUILD_INPUTS.md)。技术证据见[候选包验收记录](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md)，管理员安装、服务账户、注销、重启和外机访问见 [Windows 实机验收步骤](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md)。
 
 ## 后续工作
 
