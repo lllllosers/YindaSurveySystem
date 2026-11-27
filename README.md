@@ -1,33 +1,19 @@
 # 引大调查系统 / YindaSurveySystem
 
-同一源码主线包含三个独立边界：
+本仓库维护两个产品。`desktop/` 与 `web/` 共用 `shared/` 的交换协议、表定义、评价及原表渲染规则，正式 Excel 模板位于 `templates/excel/`。
 
-```text
-Desktop 离线调查端 ──→ Shared contracts ←── Web Center 中心端
-```
+## 当前状态与维护入口
 
-- [Desktop](desktop/README.md)：PySide6 + SQLite，正式版本 1.2.2（Git Tag `v1.2.2`）。
-- [Web Center](web/README.md)：Vue 3 + FastAPI + PostgreSQL；acceptance baseline / version pending。
-- [Shared](docs/architecture/BOUNDARIES.md)：交换协议、正式表定义、评价标准与原表渲染规则。
+| 产品或维护线 | 当前状态与入口 |
+| --- | --- |
+| Desktop · [`maintenance/desktop-v1.2`](https://github.com/lllllosers/YindaSurveySystem/tree/maintenance/desktop-v1.2) | V1.2.2 正式版，已稳定投产。维护线承接该版正式源码，原始完整包、更新包和校验值见 [`v1.2.2` Release](https://github.com/lllllosers/YindaSurveySystem/releases/tag/v1.2.2)。见 [Desktop 开发与维护](desktop/README.md)及[状态与路线图](docs/desktop/05_当前开发状态与路线图.md)。 |
+| Web Center · [`develop/web`](https://github.com/lllllosers/YindaSurveySystem/tree/develop/web) | Vue、FastAPI 与 PostgreSQL 中心端，当前在独立开发测试线，尚未获正式生产发布许可。见 [Web 开发、构建及运维入口](web/README.md)，以及 [Web 后续工作](web/README.md#后续工作)。 |
+| [`main`](https://github.com/lllllosers/YindaSurveySystem/tree/main) | 已认可的集成主干，维护项目治理及获认可的 Shared 合同。Web 正式可用并获准前留在开发线。 |
 
-源代码分别位于 `desktop/`、`web/`、`shared/`。正式 Excel 模板唯一位于 `templates/excel/`。产品之间不互相导入，shared 不依赖产品、数据库 adapter 或 UI/Web framework。
+项目采用 ProjectStandards v1.0.0，默认 L2。治理、授权和分支同步见 [AGENTS.md](AGENTS.md)，依赖方向见[产品边界](docs/architecture/BOUNDARIES.md)，历史数据与双端接口约束见[兼容性合同](docs/architecture/COMPATIBILITY.md)。
 
-开发与测试环境按产品建立，不复用另一产品的源码：
+## 开发与验证
 
-```powershell
-python -m venv desktop/.venv
-desktop/.venv/Scripts/python.exe -m pip install -r desktop/requirements-dev.txt
-desktop/.venv/Scripts/python.exe run_tests.py desktop
-desktop/.venv/Scripts/python.exe run_tests.py shared
+两份 Windows 稀疏检出分别用于 Desktop 与 Web，使用各自的 Python 环境。Desktop 通过 `desktop\启动引大调查系统.bat` 启动，Web 在 `develop/web` 用 `web\run_dev.bat --check-only` 预检，再运行 `web\run_dev.bat`。在仓库根用对应解释器执行 `run_tests.py desktop`、`run_tests.py shared` 或 `run_tests.py web`。Web 后端测试须使用独立测试 PostgreSQL。环境、构建和运维命令以对应的产品 README 为准。
 
-python -m venv web/backend/.venv
-web/backend/.venv/Scripts/python.exe -m pip install -r web/backend/requirements-dev.txt
-# Web tests need a dedicated test PostgreSQL database and explicit DB_* environment.
-web/backend/.venv/Scripts/python.exe run_tests.py web
-```
-
-`run_tests.py` 只分派独立 pytest 子进程；`all` 可用 `YINDA_DESKTOP_TEST_PYTHON`、`YINDA_SHARED_TEST_PYTHON`、`YINDA_WEB_TEST_PYTHON` 分别指定完整环境。Web 数据库参数由环境提供，勿对正式数据库运行测试。
-
-版本与已安装用户兼容合同见 [COMPATIBILITY](docs/architecture/COMPATIBILITY.md)，便携构建输入见 [BUILD_INPUTS](docs/architecture/BUILD_INPUTS.md)。[Desktop 历史文档](docs/desktop/05_当前开发状态与路线图.md)与 [Web 验收记录](docs/web/ACCEPTANCE.md)保留原发布/验收历史。
-
-Phase 2 不清理旧 ignored 环境、数据或构建目录；Phase 3 前须落实独立可恢复的二进制构建输入来源。
+当前工作已进入项目治理与规范接入。后续保持 Desktop 稳定维护，按批准范围整理 Web 部署及构建入口，完成独立 PG17、Windows 后台服务和唯一控制台的备份恢复、升级和实机验收。产品源码的最新开发状态请以对应的长期分支为准。稀疏检出中如缺少另一产品的文档，可通过上表分支入口查看。
