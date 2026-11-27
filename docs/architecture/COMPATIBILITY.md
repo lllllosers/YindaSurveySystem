@@ -2,8 +2,8 @@
 
 | 合同 | 当前值 |
 | --- | --- |
-| Desktop | 1.2.0，正式版 |
-| Web | acceptance baseline / version pending |
+| Desktop | 正式生产维护，当前版本与发布资产见 [Desktop README](../../desktop/README.md) |
+| Web | 在 `develop/web` 开发测试，待生产验收与发布放行 |
 | .ydtask | 当前 3.0；兼容 2.0 |
 | .ydresult | 当前 2.2；兼容 2.0、2.1 |
 | master contract schema | 1.0 |
@@ -12,12 +12,12 @@
 | form contract schema | 1.0 |
 | form contract | 2026-09-v1.2.0；14表 version_code V2 |
 
-Phase 2 只拆分源码与测试归属；SQLite schema、seed、migration、Alembic revisions、稳定 UID、协议键与版本、正式字段与模板坐标保持不变。
+历史 Phase 2 拆分了源码及测试归属。现行维护须保护数据库迁移、稳定 UID、协议键与版本、正式字段及模板坐标的历史兼容。
 
-冻结 Desktop EXE 继续名为 YindaSurveySystem.exe。数据库继续在 exe 旁 `local_data/yinda_survey.db`，已安装原表模板继续在 exe 旁 `templates/excel/`。完整 ZIP 继续叫 `YindaSurveySystem_V1.2.0_Windows_x64.zip`；V1.1.1 → V1.2.0 update_payload/manifest 与保留 local_data 的升级合同不变。
+冻结 Desktop EXE 名为 `YindaSurveySystem.exe`，数据库在 exe 旁 `local_data/yinda_survey.db`，已安装原表模板在 exe 旁 `templates/excel/`。正式 ZIP 和允许的升级来源以对应 Release 为准。保留历史升级的 payload 校验、数据备份与保留 `local_data` 合同。
 
 源码开发环境的默认数据位置为 desktop/local_data；测试使用临时库。源码模板使用唯一 root templates/excel，不复制到产品源码目录。
 
-Web source 在 web，部署 ZIP/portable ZIP 内仍在 web_center；已有 `D:\YindaWeb\web_center` 不改。DB name/source_channel/backup CLI 不改。便携 PostgreSQL 55432 与 Web 8000 的 GUI initialize/start/Stop All、隐藏进程与 CREATE_NO_WINDOW 行为保持。
+Web 源码位于 `web/`。当前 Windows 部署路线见 [Web README](../../web/README.md)。旧便携目录和启动方式属于历史部署资料。Desktop 历史任务、成果、影像及记录来源的接续能力按[存量数据接续方案](17_桌面端存量数据接续与双端协同方案.md)保护。
 
-冻结工程阶段 tag `pre-monorepo-20261001` 指向 cbe4c8b12abf122d1043e9e8f32e7218cf7845aa，不是产品 release。重构只在 refactor/monorepo-layout；完成验收后仍需人工批准合回 main。
+Tag `pre-monorepo-20261001` 是目录调整前的历史工程快照。当前分支策略与集成条件见 [AGENTS.md](../../AGENTS.md)。

@@ -6,7 +6,7 @@
 
 **V1.2.2 正式版**
 
-V1.2.2 为列表布局补丁候选版本：附表2.1～2.14公共列表支持页面纵向滚动，表格最小高度300px并随窗口扩展。仅支持从V1.2.1使用对应安全更新包升级；无新数据库迁移，业务定义、UID/revision、任务V3及成果2.2协议保持不变。现场验收待甲方确认。
+V1.2.2 已稳定投产，后续维护在 `maintenance/desktop-v1.2` 进行。正式源码以 Tag `v1.2.2` 为准，完整包、V1.2.1 → V1.2.2 安全更新包和校验清单见 [GitHub Release](https://github.com/lllllosers/YindaSurveySystem/releases/tag/v1.2.2)。本版为附表2.1～2.14列表布局补丁，无新数据库迁移。业务定义、UID/revision、任务 V3 及成果 2.2 兼容合同继续适用。
 
 V1.2.1 修复生产反馈：桩号三位小数与数值排序、下级成果只读、按接收批次查看新增/更新、权威影像集合增量同步，以及小屏幕和高 DPI 窗口适配。已有 V1.2.0 数据库首次升级前自动创建 `pre_v1_2_1_upgrade` 备份，仅新增成果接收明细辅助表与索引，不批量改写历史业务数据、UID 或 revision，无需人工迁移或重新导入。原 V1.2.0 升级备份机制保留。
 
@@ -193,6 +193,12 @@ desktop\run_tests.bat
 ```bat
 desktop\.venv\Scripts\python.exe desktop\src\main.py
 ```
+
+也可从仓库根运行 `desktop\启动引大调查系统.bat`。Shared 回归使用 Desktop venv 执行 `run_tests.py shared`。
+
+## 构建与交付
+
+完整包和升级包入口分别为 `desktop/build_release.py` 和 `desktop/build_update_package.py`。现有脚本绑定 V1.2.2 发布及 V1.2.1 → V1.2.2 升级路径，完整包脚本要求 `release/v1.2.2` 和干净源码。使用正式 Release 的原始资产执行该版安装或升级。后续正式版本按获批的发布任务确定构建基线和允许的升级来源。
 
 ## 文档
 
