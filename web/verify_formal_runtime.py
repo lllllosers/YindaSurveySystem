@@ -288,7 +288,7 @@ def main():
         assert process.wait(timeout=40) == 0
         try:
             httpx.get(config.local_url + "/api/v1/health", trust_env=False, timeout=2)
-        except httpx.ConnectError:
+        except (httpx.ConnectError, httpx.ConnectTimeout):
             pass
         else:
             raise AssertionError("Web listener remained reachable after stopping the independent process.")
