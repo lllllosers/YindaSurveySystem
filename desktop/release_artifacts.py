@@ -10,7 +10,14 @@ import zipfile
 
 EXE = "YindaSurveySystem.exe"
 INFO = "RELEASE_INFO.txt"
-PROGRAM_FILES = {EXE, INFO, "_internal", "templates", "README.md", "RELEASE_NOTES.md"}
+MANIFEST = "FULL_MANIFEST.sha256"
+TEMPLATE_NAMES = frozenset(f"form_2_{number}_V1.xlsx" for number in range(1, 15))
+REQUIRED_PACKAGE_FILES = frozenset({
+    EXE, INFO, "README.md", "_internal/sqlite3.dll", "_internal/assets/app_icon.ico",
+    "_internal/PySide6/plugins/platforms/qwindows.dll",
+    *(f"templates/excel/{name}" for name in TEMPLATE_NAMES),
+})
+PROGRAM_FILES = {EXE, INFO, MANIFEST, "_internal", "templates", "README.md", "RELEASE_NOTES.md"}
 ARTIFACT_KINDS = ("verification", "candidate", "release")
 DATA_DIRS = {"local_data", "data", "backup", "backups", "upgrade_backups", "storage"}
 DATA_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".ydtask", ".ydresult", ".dump"}
@@ -115,20 +122,70 @@ def release_info(root):
     }
 
 
-def verify_release_tree(root):
-    files = scan_tree(root)
-    if not {EXE, INFO, "README.md", "_internal/sqlite3.dll"} <= files.keys():
-        raise RuntimeError("Full package is missing executable, identity, guide or SQLite DLL.")
-    if not any(name.startswith("templates/excel/") and name.endswith(".xlsx") for name in files):
-        raise RuntimeError("Full package is missing Excel templates.")
-    if unexpected := {p.name for p in root.iterdir()} - PROGRAM_FILES:
+def check_release_resources(root, files):
+    if missing := REQUIRED_PACKAGE_FILES - files.keys():
+        raise RuntimeError(f"Full package is missing required resources: {sorted(missing)}")
+    if unexpected := {path.name for path in root.iterdir()} - PROGRAM_FILES:
         raise RuntimeError(f"Unexpected full package entries: {sorted(unexpected)}")
+
+
+def write_release_manifest(root):
+    """Record original hashes once, in a newly built package."""
+    files = scan_tree(root)
+    check_release_resources(root, files)
+    with (root / MANIFEST).open("x", encoding="utf-8", newline="\n") as stream:
+        for name, path in sorted(files.items()):
+            stream.write(f"{calculate_sha256(path)}\t{name}\n")
+
+
+def read_original_manifest(root):
+    """Use the original full ZIP and its retained checksum as the source of truth."""
+    archive_path = checked_path(root.with_name(root.name + ".zip"))
+    checksum_path = checked_path(archive_path.with_name(archive_path.name + ".sha256.txt"))
+    if not archive_path.is_file() or not checksum_path.is_file():
+        raise RuntimeError("Keep the original full ZIP and its SHA-256 sidecar beside the extracted directory.")
+    if checksum_path.read_text(encoding="ascii").splitlines() != [
+        f"{calculate_sha256(archive_path)}  {archive_path.name}"
+    ]:
+        raise RuntimeError("Original full ZIP SHA-256 sidecar does not match.")
+    with zipfile.ZipFile(archive_path) as archive:
+        if archive.namelist().count(MANIFEST) != 1:
+            raise RuntimeError("Original full ZIP must contain exactly one full manifest.")
+        return archive.read(MANIFEST)
+
+
+def verify_release_tree(root, *, original_manifest=None):
+    files = scan_tree(root)
+    check_release_resources(root, files)
+    if MANIFEST not in files:
+        raise RuntimeError("Full package has no original file manifest.")
+    data = files.pop(MANIFEST).read_bytes()
+    if original_manifest is not None and data != original_manifest:
+        raise RuntimeError("Extracted manifest differs from the original full ZIP.")
+    hashes = {}
+    folded_names = set()
+    for line in data.decode("utf-8").splitlines():
+        digest, separator, name = line.partition("\t")
+        if not separator or not HASH_RE.fullmatch(digest):
+            raise RuntimeError("Invalid full package manifest record.")
+        check_member(name)
+        if name.casefold() in folded_names:
+            raise RuntimeError(f"Duplicate full package manifest path: {name}")
+        folded_names.add(name.casefold())
+        hashes[name] = digest
+    if hashes.keys() != files.keys():
+        missing = sorted(hashes.keys() - files.keys())
+        extra = sorted(files.keys() - hashes.keys())
+        raise RuntimeError(f"Full package file set differs from its manifest: missing={missing}, extra={extra}")
+    for name, path in files.items():
+        if calculate_sha256(path) != hashes[name]:
+            raise RuntimeError(f"Full package SHA-256 mismatch: {name}")
     identity = release_info(root)
     if identity["kind"] not in ARTIFACT_KINDS or not COMMIT_RE.fullmatch(identity["commit"]):
         raise RuntimeError("Full package has no valid artifact kind or source commit.")
     if identity["kind"] == "release" and "RELEASE_NOTES.md" not in files:
         raise RuntimeError("Release package is missing its approved delivery notes.")
-    if identity["exe_sha256"] != calculate_sha256(files[EXE]):
+    if identity["exe_sha256"] != hashes[EXE]:
         raise RuntimeError("Full package executable SHA-256 does not match its identity.")
     return identity
 

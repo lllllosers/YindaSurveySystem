@@ -9,6 +9,7 @@ from importlib.metadata import version
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import shutil
 import sqlite3
@@ -17,8 +18,8 @@ import subprocess
 import sys
 
 from release_artifacts import (
-    ARTIFACT_KINDS, COMMIT_RE, EXE, INFO, calculate_sha256, checked_path,
-    checked_version, create_output, package_zip, scan_tree, verify_release_tree,
+    ARTIFACT_KINDS, COMMIT_RE, EXE, INFO, TEMPLATE_NAMES, calculate_sha256, checked_path,
+    checked_version, create_output, package_zip, scan_tree, verify_release_tree, write_release_manifest,
 )
 
 
@@ -43,7 +44,8 @@ def load_version_info():
 
 def git(*args):
     return subprocess.check_output(
-        ["git", *args], cwd=REPO_ROOT, encoding="utf-8",
+        ["git", *args], cwd=REPO_ROOT, encoding="utf-8", stderr=subprocess.PIPE, timeout=30,
+        env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never"),
     ).rstrip("\r\n")
 
 
@@ -86,8 +88,7 @@ def check_build_environment():
     if missing := [str(path) for path in required if not path.is_file()]:
         raise RuntimeError(f"Missing build inputs: {missing}")
     templates = scan_tree(TEMPLATES)
-    required_templates = {f"form_2_{number}_V1.xlsx" for number in range(1, 15)}
-    if not required_templates <= templates.keys():
+    if not TEMPLATE_NAMES <= templates.keys():
         raise RuntimeError("The 14 original Excel templates are required.")
     sqlite3.connect(":memory:").close()
     installed = version("pyinstaller")
@@ -95,6 +96,31 @@ def check_build_environment():
     if not any(line.lower() == f"pyinstaller=={installed}".lower() for line in requirements):
         raise RuntimeError("PyInstaller must match the version pinned in desktop/requirements.txt.")
     return installed, templates
+
+
+def check_formal_release_identity(app_version):
+    tags = (f"v{app_version}", f"desktop-v{app_version}")
+    if published := git("tag", "--list", *tags):
+        raise RuntimeError(f"Formal tag already exists locally: {published}. Use verification output.")
+    refs = {f"refs/tags/{tag}" for tag in tags}
+    try:
+        response = git("ls-remote", "--exit-code", "--refs", "--tags", "origin", *sorted(refs))
+    except subprocess.CalledProcessError as error:
+        # ls-remote --exit-code uses 2 only when the remote answered with no matching refs.
+        if error.returncode == 2 and not error.output and not error.stderr:
+            return
+        raise RuntimeError("Unable to confirm formal release tags on origin.") from error
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
+        raise RuntimeError("Unable to confirm formal release tags on origin.") from error
+    published = set()
+    for line in response.splitlines():
+        oid, separator, ref = line.partition("\t")
+        if not separator or not COMMIT_RE.fullmatch(oid) or ref not in refs:
+            raise RuntimeError("Unrecognized formal release tag response from origin.")
+        published.add(ref)
+    if not published:
+        raise RuntimeError("Unable to confirm formal release tags on origin.")
+    raise RuntimeError(f"Formal tag already exists on origin: {', '.join(sorted(published))}. Use verification output.")
 
 
 def check_build_authorization(kind, info, authorize_release, release_notes, reuse_tests):
@@ -106,9 +132,7 @@ def check_build_authorization(kind, info, authorize_release, release_notes, reus
         return None
     if not authorize_release or not release_notes or reuse_tests or info["stage"] != "正式版":
         raise RuntimeError("Release packaging requires explicit authorization, committed delivery notes, a final stage and fresh tests.")
-    tag = f"v{info['version']}"
-    if git("tag", "--list", tag):
-        raise RuntimeError(f"{tag} already exists. Keep its original assets and use verification output.")
+    check_formal_release_identity(info["version"])
     notes = checked_path(release_notes)
     if (
         not notes.is_relative_to(REPO_ROOT) or notes.suffix.lower() != ".md"
@@ -117,7 +141,7 @@ def check_build_authorization(kind, info, authorize_release, release_notes, reus
         raise ValueError("Release notes must be a committed Markdown file in this repository.")
     git("cat-file", "-e", f"HEAD:{notes.relative_to(REPO_ROOT).as_posix()}")
     content = notes.read_text(encoding="utf-8-sig")
-    if f"V{info['version']}" not in content:
+    if not re.search(rf"\bV{re.escape(info['version'])}(?![\d.])", content):
         raise RuntimeError("Release notes must identify the selected version.")
     return content
 
@@ -175,12 +199,10 @@ def build_release(*, expected_commit, output_dir, kind="verification", authorize
         cwd=ROOT, env=environment, check=True,
     )
     check_git_state(expected_commit, kind)
+    if kind == "release":
+        check_formal_release_identity(info["version"])
     dist = output / "dist" / "YindaSurveySystem"
-    dist_files = scan_tree(dist)
-    if not any(name.endswith("/qwindows.dll") for name in dist_files):
-        raise RuntimeError("The Windows Qt platform plugin is missing from the frozen program.")
-    if "_internal/assets/app_icon.ico" not in dist_files:
-        raise RuntimeError("The application icon is missing from the frozen program.")
+    scan_tree(dist)
     package = output / package_name
     shutil.copytree(dist, package)
     shutil.copytree(TEMPLATES, package / "templates" / "excel")
@@ -202,6 +224,7 @@ def build_release(*, expected_commit, output_dir, kind="verification", authorize
     if notes:
         (package / "RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
     write_release_info(package, info, source, installer, kind)
+    write_release_manifest(package)
     verify_release_tree(package)
     zip_path = output / f"{package_name}.zip"
     package_zip(package, zip_path)
