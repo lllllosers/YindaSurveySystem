@@ -18,6 +18,6 @@
 
 Desktop 构建体系已完成整理和独立复审，V1.2.2 继续作为当前正式生产版本。Desktop 转入日常生产维护，按实际缺陷和兼容需求安排改动。
 
-项目下一项主要工作是 Web 架构与工程整理，在开发线上处理 [R01–R04、恢复、升级及 Windows 实机验收](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/web/README.md#后续工作)。跨产品资料可从上表进入对应长期分支。
+Web 的 03-A 工作在 `refactor/web-deployment-foundation` 收敛 Windows 部署入口、flat 数据布局和 R01 安装实例就绪检查。独立源码审查与 04 阶段 Windows 实机验收按 [Web 后续工作](web/README.md#后续工作)推进。
 
 构建输入、交付物、测试环境和临时文件的保留口径见[构建输入与产物管理](docs/architecture/BUILD_INPUTS.md)。

@@ -112,7 +112,7 @@ def test_slow_source_console_refresh_keeps_clicks_and_queues_maintenance_once(tm
     config = DeploymentConfig(install_root=tmp_path, data_root=tmp_path / "data", db_password="test-only-password")
     snapshot = {"config": config, "addresses": [], "checked_at": "test", "service": {"state": "stopped", "owned": True},
                 "web": False, "database": {}, "backup": {}, "urls": [], "disk": "1 GB", "postgres_service": "",
-                "preflight": {}, "public": ""}
+                "preflight": {}, "public": "", "readiness": "本安装的 Windows 服务未确认运行。"}
 
     class Manager:
         home = tmp_path

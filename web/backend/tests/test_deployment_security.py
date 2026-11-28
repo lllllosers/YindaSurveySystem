@@ -1,11 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
-from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
-from zipfile import ZipFile
 
 import pytest
 import httpx
@@ -30,35 +27,37 @@ def config(*, production: bool = False, **values) -> Settings:
         app_env="production" if production else "development",
         session_cookie_secure=production,
         allowed_hosts="testserver,accept.example,127.0.0.1" if production else "",
-        **values,
+        **({"data_root": None, **values} if production else values),
     )
 
 
 def test_production_config_fails_closed() -> None:
     with pytest.raises(ValidationError, match="SESSION_COOKIE_SECURE"):
-        Settings(_env_file=None, db_password="good-password", app_env="production", allowed_hosts="accept.example")
+        Settings(_env_file=None, db_password="good-password", app_env="production", data_root=None, allowed_hosts="accept.example")
     with pytest.raises(ValidationError, match="DB_PASSWORD"):
-        Settings(_env_file=None, db_password="replace-with-local-password", app_env="production", session_cookie_secure=True, allowed_hosts="accept.example")
+        Settings(_env_file=None, db_password="replace-with-local-password", app_env="production", data_root=None, session_cookie_secure=True, allowed_hosts="accept.example")
     with pytest.raises(ValidationError, match="ALLOWED_HOSTS"):
-        Settings(_env_file=None, db_password="good-password", app_env="production", session_cookie_secure=True, allowed_hosts="*")
+        Settings(_env_file=None, db_password="good-password", app_env="production", data_root=None, session_cookie_secure=True, allowed_hosts="*")
     with pytest.raises(ValidationError, match="ALLOWED_HOSTS"):
-        Settings(_env_file=None, db_password="good-password", app_env="production", session_cookie_secure=True, allowed_hosts="<public-host>")
+        Settings(_env_file=None, db_password="good-password", app_env="production", data_root=None, session_cookie_secure=True, allowed_hosts="<public-host>")
     assert config(production=True).effective_registration_mode == "invite_only"
     assert config().effective_registration_mode == "open"
 
 
-def test_docs_hosts_headers_and_health() -> None:
+def test_docs_hosts_headers_and_health(tmp_path) -> None:
     development = TestClient(create_app(config()))
     assert development.get("/docs").status_code == 200
     assert development.get("/openapi.json").status_code == 200
     assert development.get("/api/v1/health", headers={"Origin": "http://localhost:8848"}).headers["access-control-allow-origin"] == "http://localhost:8848"
 
-    production = TestClient(create_app(config(production=True)))
+    installation_id = uuid4().hex
+    production = TestClient(create_app(config(production=True, data_root=tmp_path,
+        data_layout="flat", installation_id=installation_id)))
     for path in ("/docs", "/redoc", "/openapi.json"):
         assert production.get(path).status_code == 404
     assert production.get("/api/v1/health", headers={"host": "other.example"}).status_code == 400
     health = production.get("/api/v1/health", headers={"host": "accept.example", "Origin": "http://localhost:8848"})
-    assert health.status_code == 200 and health.json() == {"status": "ok"}
+    assert health.status_code == 200 and health.json() == {"status": "ok", "installation_id": installation_id}
     assert "access-control-allow-origin" not in health.headers
     assert health.headers["x-content-type-options"] == "nosniff"
     assert health.headers["x-frame-options"] == "DENY"
@@ -67,7 +66,7 @@ def test_docs_hosts_headers_and_health() -> None:
     assert health.headers["cache-control"] == "no-store"
     database = production.get("/api/v1/health/database")
     assert database.status_code == 200
-    assert database.json() == {"status": "ok"}
+    assert database.json() == {"status": "ok", "installation_id": installation_id}
     assert "yinda_web_center" not in database.text and "yinda_app" not in database.text
     static = production.get("/")
     assert static.status_code == 200
@@ -203,31 +202,3 @@ def test_registration_modes(monkeypatch) -> None:
                     db.delete(invite)
                     db.commit()
         cleanup_test_user(admin.user_uid)
-
-
-def test_deployment_bundle_excludes_runtime_and_secrets(monkeypatch, tmp_path: Path) -> None:
-    source = Path(__file__).resolve().parents[2] / "build_deploy_bundle.py"
-    spec = importlib.util.spec_from_file_location("build_deploy_bundle", source)
-    assert spec is not None and spec.loader is not None
-    build_deploy_bundle = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(build_deploy_bundle)
-
-    monkeypatch.setattr(build_deploy_bundle, "OUTPUT_ROOT", tmp_path)
-    build_deploy_bundle.main()
-    with ZipFile(tmp_path / "yinda-web-center.zip") as archive:
-        names = archive.namelist()
-    required = {
-        "web_center/backend/.env.example",
-        "web_center/backend/alembic.ini",
-        "web_center/backend/requirements.txt",
-        "web_center/frontend/dist/index.html",
-        "DEPLOY.md",
-        "shared/protocol/constants.py",
-        "shared/forms/engineering/registry.py",
-    }
-    assert required.issubset(names)
-    assert not any(name.startswith(("src/", "desktop/")) for name in names)
-    assert not any(
-        part in {".env", "storage", "backups", "node_modules", ".venv", ".git", "tests"}
-        for name in names for part in Path(name).parts
-    )

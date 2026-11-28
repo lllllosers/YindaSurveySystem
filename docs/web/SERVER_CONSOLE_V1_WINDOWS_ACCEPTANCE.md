@@ -65,7 +65,7 @@ while ($yindaQueue.Count -gt 0) {
 
 应看到 WinSW wrapper 和 `YindaWebServer.exe`（包括其同名子进程，如有）路径属于本次安装，实际拥有者均为 LocalService / LOCAL SERVICE，GetOwner 返回值为 0。若账户、路径不符或无法取证，标记失败或待验，不扩大权限让服务改用 LocalSystem。
 
-5. 访问 `http://127.0.0.1:58137/` 和 `/api/v1/health/database`。使用测试管理员登录，创建命名唯一的测试项目，通过现有任务/成果或在线影像流程保存一份小型测试文件。记录项目 UID、文件 UID、**真实** storage 相对路径、大小及 SHA256。仅放一个孤立探针文件不足以验收业务成果文件引用。记录初始化后的 Alembic 版本和部署 phase=ready，取证不包含密码。
+5. 访问 `http://127.0.0.1:58137/`，核对 `/api/v1/health` 和 `/api/v1/health/database` 返回同一个已登记安装 UUID。复查控制台显示就绪，并记录监听 PID、WinSW 进程树及启动探测日志。使用测试管理员登录，创建命名唯一的项目，通过现有任务/成果或在线影像流程保存一份测试文件。记录项目 UID、文件 UID、实际 storage 相对路径、大小、SHA256、Alembic 版本和部署 phase=ready。取证时避开密码。
 6. 成果上传成功且可下载，说明低权限服务实际可写存储；同时采集 `icacls` 对程序目录、持久化目录和该成果文件的只读结果。不能仅因 ACL 命令成功就认定业务存储正常。
 
 ## 4. 生命周期与数据保留

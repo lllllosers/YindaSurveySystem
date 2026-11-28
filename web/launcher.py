@@ -436,7 +436,9 @@ class ServerConsole(QMainWindow):
                 self.banner.setText("后台服务和数据库检查通过。局域网可达性仍需其他电脑确认。" if result["web"] and connected else "部分项目尚未验证通过。可先检查运行环境，查看具体原因。")
             names = {"absent": "未安装", "running": "运行中", "stopped": "已停止", "starting": "启动中", "stopping": "停止中"}
             service_label = "服务归属不符" if state["state"] != "absent" and not state["owned"] else names.get(state["state"], "未确认")
-            self.web_card.set_state("运行正常" if result["web"] else service_label, "开机自启：" + ("已配置" if state.get("automatic") else "未确认") + " · 本机 HTTP " + ("通过" if result["web"] else "未通过"), result["web"])
+            self.web_card.set_state("运行正常" if result["web"] else service_label,
+                                    result["readiness"] + "\n开机自启：" + ("已配置" if state.get("automatic") else "未确认"),
+                                    result["web"])
             database = result["database"]
             revision = database.get("revision")
             self.database_card.set_state("连接正常" if connected else "未连接", f"{config.db_host}:{config.db_port}\n结构：" + ("当前版本" if revision and revision == database.get("head") else "未确认") , connected)

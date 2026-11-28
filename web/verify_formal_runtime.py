@@ -84,7 +84,6 @@ def main():
     parser.add_argument("--create-database", action="store_true")
     parser.add_argument("--pg-bin", default="")
     parser.add_argument("--lan", action="store_true")
-    parser.add_argument("--legacy-config", action="store_true", help="Exercise a pre-layout-v2 config and state without moving storage")
     args = parser.parse_args()
     if not args.database.startswith("yinda_console_") or not args.root.is_absolute():
         raise SystemExit("只允许显式的 yinda_console_* 测试数据库及绝对测试目录。")
@@ -93,14 +92,10 @@ def main():
         db_user=args.database + "_app" if args.create_database else os.environ["YINDA_TEST_DB_USER"],
         db_password="Frozen-App-Test-Password-2026!" if args.create_database else os.environ["YINDA_TEST_DB_PASSWORD"],
         listen_host="0.0.0.0" if args.lan else "127.0.0.1", web_port=args.web_port, pg_bin=args.pg_bin,
-        allowed_hosts=",".join(["127.0.0.1", "localhost", *(lan_ipv4() if args.lan else [])]),
-        data_layout="legacy" if args.legacy_config else "flat")
+        allowed_hosts=",".join(["127.0.0.1", "localhost", *(lan_ipv4() if args.lan else [])]))
     package = args.server.resolve().parents[2]
     install_payload(package, config.install_root)
     config.save()
-    if args.legacy_config:
-        config.config_file.write_text("\n".join(line for line in config.config_file.read_text(encoding="utf-8").splitlines()
-            if not line.startswith("DATA_LAYOUT=")), encoding="utf-8")
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     server = config.install_root / "service/YindaWebServer/YindaWebServer.exe"
     command = [str(server), "--config", str(config.config_file)]
@@ -120,12 +115,6 @@ def main():
     init = call("--initialize", {"mode": "new", "username": "admin", "password": password})
     assert init.returncode == 0, init.stdout + init.stderr
     checks.append("frozen_initialize_postgresql17_alembic_admin")
-    if args.legacy_config:
-        state = json.loads(config.state_file.read_text(encoding="utf-8"))
-        state.pop("data_layout")
-        config.state_file.write_text(json.dumps(state), encoding="utf-8")
-        assert config.storage_dir.is_dir() and not (config.data_root / "storage").exists()
-        checks.append("old_config_and_state_keep_nested_storage_without_migration")
     assert call("--check").returncode == 0
     checks.append("frozen_preflight")
     diagnostic = call("--diagnose")
@@ -135,16 +124,23 @@ def main():
     process = None
     def start():
         p = subprocess.Popen([*command, "--serve"], stdout=log, stderr=log, stdin=subprocess.DEVNULL, **options)
-        for _ in range(80):
-            if p.poll() is not None:
-                raise RuntimeError("冻结服务程序提前退出，请查看测试日志。")
-            try:
-                if httpx.get(config.local_url + "/api/v1/health", trust_env=False).status_code == 200:
-                    return p
-            except httpx.HTTPError:
-                pass
-            time.sleep(0.25)
-        raise RuntimeError("冻结服务程序未就绪。")
+        try:
+            for _ in range(80):
+                if p.poll() is not None:
+                    raise RuntimeError("冻结服务程序提前退出，请查看测试日志。")
+                try:
+                    response = httpx.get(config.local_url + "/api/v1/health", trust_env=False, timeout=2)
+                    if response.status_code == 200 and response.json().get("installation_id") == config.installation_id:
+                        return p
+                except (httpx.HTTPError, ValueError):
+                    pass
+                time.sleep(0.25)
+            raise RuntimeError("冻结服务程序未就绪。")
+        except Exception:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(timeout=15)
+            raise
     try:
         process = start()
         checks.append("frozen_server_http_database_health")
@@ -157,7 +153,8 @@ def main():
         checks.append("console_exit_does_not_stop_independent_web_process")
         with httpx.Client(base_url=config.local_url, trust_env=False) as client:
             assert client.get("/").status_code == 200
-            assert client.get("/api/v1/health/database").json() == {"status": "ok"}
+            assert client.get("/api/v1/health/database").json() == {
+                "status": "ok", "installation_id": config.installation_id}
             assert client.get("/docs").status_code == 404
             assert client.get("/api/v1/projects").status_code == 401
             login = client.post("/api/v1/auth/login", json={"username": "admin", "password": password})
@@ -209,6 +206,17 @@ def main():
             call("--stop")
             process.wait(timeout=40)
         log.close()
+    original_config = config.config_file.read_text(encoding="utf-8")
+    old_config = "\n".join(line for line in original_config.splitlines() if not line.startswith("DATA_LAYOUT="))
+    config.config_file.write_text(old_config, encoding="utf-8")
+    try:
+        legacy = call("--check")
+        assert legacy.returncode != 0 and "DATA_LAYOUT=flat" in legacy.stdout
+        assert config.config_file.read_text(encoding="utf-8") == old_config
+        assert sentinel.read_bytes() == b"must-survive-restart"
+    finally:
+        config.config_file.write_text(original_config, encoding="utf-8")
+    checks.append("frozen_rejects_legacy_config_and_preserves_data")
     (args.root / "acceptance.json").write_text(json.dumps({"passed": checks,
         "not_verified": ["SCM_install_start_stop_LocalService", "SCM_backup_stop_resume", "Windows_logoff", "Windows_reboot_automatic_start", "other_LAN_computer_access"]}, indent=2), encoding="utf-8")
     print(json.dumps({"passed": checks}, indent=2))

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from copy import deepcopy
+from dataclasses import asdict
 import ctypes
 from ctypes import wintypes
 import json
@@ -129,8 +130,10 @@ def main() -> int:
         from alembic.script import ScriptDirectory
         from app.services.master_data_service import load_contract
         from app.services.original_form_export import REPOSITORY_ROOT
+        from shared.forms.engineering.registry import get_engineering_form_definitions
         assert (settings.frontend_dist / "index.html").is_file()
-        assert (REPOSITORY_ROOT / "templates" / "excel").is_dir()
+        assert len(list((REPOSITORY_ROOT / "templates" / "excel").glob("form_2_*_V1.xlsx"))) == 14
+        assert len(get_engineering_form_definitions()) == 14
         assert load_contract()[0]["departments"]
         assert ScriptDirectory.from_config(migration_config()).get_current_head()
         print("Web Server binary/resources smoke test passed.")
@@ -139,22 +142,15 @@ def main() -> int:
     try:
         if not args.config or not args.config.is_absolute() or not args.config.is_file():
             raise ValueError("缺少正式运行配置。")
-        from dotenv import dotenv_values
-        values = dotenv_values(args.config, interpolate=False)
-        # Configs created before layout v2 physically keep data/storage.
-        values.setdefault("DATA_LAYOUT", "legacy")
+        install_root = Path(sys.executable).resolve().parents[2] if getattr(sys, "frozen", False) else None
+        config, values = DeploymentConfig.read_runtime(args.config, install_root)
         # A service always uses its own file, never ambient developer DB_* or cwd .env.
-        from deployment.config import DeploymentConfig
         for key in ("APP_ENV", "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD", "DATA_ROOT", "DATA_LAYOUT",
-                    "SESSION_COOKIE_SECURE", "ENABLE_HSTS", "TRANSPORT_MODE", "ALLOWED_HOSTS", "REGISTRATION_MODE"):
+                    "INSTALLATION_ID", "PG_BIN", "SESSION_COOKIE_SECURE", "ENABLE_HSTS", "TRANSPORT_MODE", "ALLOWED_HOSTS", "REGISTRATION_MODE"):
             os.environ.pop(key, None)
         os.environ.update({k: v for k, v in values.items() if v is not None})
+        os.environ.update({key.upper(): str(value) for key, value in asdict(config).items()})
         os.environ["YINDA_CONFIG_FILE"] = str(args.config)
-        config = DeploymentConfig.load(Path(values["INSTALL_ROOT"])) if "INSTALL_ROOT" in values else DeploymentConfig(
-            install_root=Path(sys.executable).resolve().parents[2] if getattr(sys, "frozen", False) else WEB,
-            data_root=Path(values["DATA_ROOT"]), **{k: (int(values[k.upper()]) if k in {"web_port", "db_port"} else values[k.upper()])
-                for k in DeploymentConfig.__dataclass_fields__ if k not in {"install_root", "data_root"} and k.upper() in values})
-        config.validate()
         if args.stop:
             return stop_server(config)
         from deployment.database import initialize, preflight

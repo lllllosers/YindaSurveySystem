@@ -56,14 +56,48 @@ def test_network_modes_are_production_http_without_public_exposure():
         network_values("public", [])
 
 
-def test_existing_layout_load_is_legacy_and_new_layout_is_flat(config):
+@pytest.mark.parametrize("layout", ["", "DATA_LAYOUT=legacy\n"])
+def test_legacy_config_preserved_and_rejected(config, layout):
     config.save()
     assert DeploymentConfig.load(config.install_root).storage_dir == config.data_root / "storage"
+    retained = config.data_root / "data/storage/keep.bin"
+    retained.parent.mkdir(parents=True)
+    retained.write_bytes(b"original")
     text = config.config_file.read_text(encoding="utf-8")
-    config.config_file.write_text("\n".join(line for line in text.splitlines() if not line.startswith("DATA_LAYOUT=")), encoding="utf-8")
-    existing = DeploymentConfig.load(config.install_root)
-    assert existing.data_layout == "legacy"
-    assert existing.storage_dir == config.data_root / "data/storage"
+    legacy = layout + "\n".join(line for line in text.splitlines() if not line.startswith("DATA_LAYOUT="))
+    config.config_file.write_text(legacy, encoding="utf-8")
+    with pytest.raises(ValueError, match="DATA_LAYOUT=flat"):
+        DeploymentConfig.load(config.install_root)
+    with pytest.raises(ValueError, match="旧版"):
+        config.save()
+    assert config.config_file.read_text(encoding="utf-8") == legacy
+    assert retained.read_bytes() == b"original"
+    assert not config.storage_dir.exists()
+
+
+def test_config_update_preserves_identity_and_rejects_rebinding(config):
+    from dataclasses import replace
+
+    config.save()
+    updated = replace(config, web_port=8001, installation_id="")
+    updated.save()
+    assert updated.installation_id == config.installation_id
+    assert DeploymentConfig.load(config.install_root) == updated
+    with pytest.raises(ValueError, match="不能改绑"):
+        replace(updated, db_name="wrong_database").save()
+    with pytest.raises(ValueError, match="原程序目录"):
+        replace(updated, install_root=config.install_root.with_name("other")).save()
+    assert DeploymentConfig.load(config.install_root) == updated
+
+
+def test_unidentified_flat_candidate_is_preserved(config):
+    config.save()
+    old = "\n".join(line for line in config.config_file.read_text(encoding="utf-8").splitlines()
+                    if not line.startswith("INSTALLATION_ID="))
+    config.config_file.write_text(old, encoding="utf-8")
+    with pytest.raises(ValueError, match="安装实例标识"):
+        config.save()
+    assert config.config_file.read_text(encoding="utf-8") == old
 
 
 @pytest.mark.parametrize("fail_step", [None, "postgres", "install", "start", "pending"])
@@ -92,7 +126,8 @@ def test_pipeline_has_step_feedback_and_no_later_actions_after_failure(config, m
             if fail_step == "install":
                 raise RuntimeError("测试服务安装失败")
             return "test service installed"
-        def control(self, action):
+        def control(self, action, *, verify):
+            assert verify is False
             actions.append(action)
             if fail_step == "start":
                 raise RuntimeError("测试 SCM 启动失败")
@@ -116,7 +151,7 @@ def test_pipeline_has_step_feedback_and_no_later_actions_after_failure(config, m
     assert "do-not-store" not in config.config_file.read_text(encoding="utf-8")
 
 
-def test_pending_install_recheck_uses_only_existing_service_and_http(config, monkeypatch):
+def test_pending_install_recheck_uses_same_readiness_check(config, monkeypatch):
     from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -128,15 +163,17 @@ def test_pending_install_recheck_uses_only_existing_service_and_http(config, mon
         def do_GET(self):
             self.send_response(responses.pop(0))
             self.end_headers()
-            self.wfile.write(b'{"status":"ok"}')
+            self.wfile.write(json.dumps({"status": "ok", "installation_id": config.installation_id}).encode())
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         config = replace(config, listen_host="127.0.0.1", web_port=server.server_port)
+        config.save()
         config.ensure_directories()
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             monkeypatch.setattr(ServiceManager, "status", lambda self: {"owned": True, "state": "running", "pid": 2900})
+            monkeypatch.setattr(ServiceManager, "listener_identity", lambda *a: ((8496, 1), (2900, 1)))
             monkeypatch.setattr(ServiceManager, "control", lambda *a: pytest.fail("recheck must not start/stop SCM"))
             monkeypatch.setattr(ServiceManager, "server_action", lambda *a: pytest.fail("recheck must not initialize"))
             manager = ServiceManager(config)
@@ -148,8 +185,8 @@ def test_pending_install_recheck_uses_only_existing_service_and_http(config, mon
             assert installer.recheck(config, lambda *row: events.append(row))["ok"]
             assert [event[0] for event in events if event[1] == "complete"] == [name for name, _ in STEPS]
             probes = [json.loads(line) for line in (manager.log_dir / "startup-probes.log").read_text(encoding="utf-8").splitlines()]
-            assert [probe["http_status"] for probe in probes] == [503, 200, 200, 200]
-            assert all(probe["time"] and probe["url"].startswith(config.local_url) for probe in probes)
+            assert [probe["http_status"] for probe in probes if "http_status" in probe] == [503, 200, 200, 200]
+            assert all(probe["time"] and probe["url"].startswith(config.local_url) for probe in probes if "url" in probe)
             assert probes[0]["error"] == "HTTPError"
         finally:
             server.shutdown()

@@ -12,12 +12,30 @@ import subprocess
 import sys
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from build_server_console import clean_build_environment
 from branding import PRODUCT_NAME, PRODUCT_EXE, PACKAGE_NAME
 
 WEB = Path(__file__).resolve().parent
 ROOT = WEB.parent
 WINSW_SHA256 = "05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da"
+
+
+def clean_build_environment() -> dict[str, str]:
+    """Keep unrelated Qt/ICU DLLs on the developer's PATH out of the bundle."""
+    env = os.environ.copy()
+    windows = Path(env.get("SystemRoot", r"C:\Windows"))
+    search_dirs = (Path(sys.executable).parent, Path(sys.base_prefix),
+                   windows / "System32", windows, windows / "System32" / "Wbem")
+    env["PATH"] = os.pathsep.join(str(path) for path in search_dirs if path.is_dir())
+    for name in ("PYTHONPATH", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
+        env.pop(name, None)
+    return env
+
+
+def validate_package_files(files):
+    for name in files:
+        parts = Path(name).parts
+        if set(parts) & {".env", ".venv", ".runtime", ".git", "node_modules", "storage", "backups", "runtime.env"}:
+            raise RuntimeError(f"交付包包含运行数据或本机配置：{name}")
 
 
 def main():
@@ -90,6 +108,7 @@ def main():
         if path.is_file():
             with path.open("rb") as stream:
                 manifest["files"][path.relative_to(package).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    validate_package_files(manifest["files"])
     (package / "build-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     subprocess.run([str(service / "YindaWebServer" / "YindaWebServer.exe"), "--smoke-test"], env=env, check=True, timeout=60)
     subprocess.run([str(package / PRODUCT_EXE), "--smoke-test"], env=env, check=True, timeout=60)

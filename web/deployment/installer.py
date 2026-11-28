@@ -131,20 +131,13 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
                 progress(stage, "notice", "安装日志未能写入，请核对数据目录权限。")
     try:
         emit(stage, "running")
-        config.validate()
+        existing = config.prepare_save()
         if database_admin is not None and mode != "new":
             raise ValueError("接续已有部署时不能创建新库。")
         validate_admin(username, password)
         if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
             validated = True
             raise RuntimeError("安装后台服务需要 Windows 管理员权限；请右键根目录主程序，选择“以管理员身份运行”后重试。")
-        pointer = config.install_root / "config/deployment.json"
-        if pointer.exists():
-            from deployment.config import DeploymentConfig
-            existing = DeploymentConfig.load(config.install_root)
-            if existing.state_file.exists() and (existing.data_root.resolve(), existing.db_host, existing.db_port, existing.db_name, existing.data_layout) != (
-                    config.data_root.resolve(), config.db_host, config.db_port, config.db_name, config.data_layout):
-                raise RuntimeError("当前安装已绑定其他数据目录或数据库，不能改绑后创建空库替代。")
         manager = ServiceManager(config)
         state = manager.status()
         if state["state"] not in {"absent", "stopped"}:
@@ -154,7 +147,7 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
         if manager.legacy_task():
             raise RuntimeError(LEGACY_TASK_NOTICE)
         validated = True
-        if pointer.exists():
+        if existing is not None:
             ServiceManager(existing).recover_residual()
         manager.check_port()
         install_payload(source, config.install_root)
@@ -166,7 +159,7 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
             ("postgres", lambda: manager.server_action("--postgres-check", payload=database_admin)),
             ("database", lambda: manager.server_action("--provision", payload=database_admin) if database_admin is not None else "使用指定的现有数据库，不创建或重置账号。"),
             ("initialize", lambda: manager.server_action("--initialize", payload={"mode": mode, "username": username, "password": password})),
-            ("install", manager.install), ("start", lambda: manager.control("start")),
+            ("install", manager.install), ("start", lambda: manager.control("start", verify=False)),
         )
         for stage, operation in operations:
             emit(stage, "running")

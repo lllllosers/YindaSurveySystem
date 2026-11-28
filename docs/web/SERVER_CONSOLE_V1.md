@@ -39,7 +39,7 @@ YindaWebCenter/
     packages/
 ```
 
-PostgreSQL 自己管理其数据库物理目录，不在程序更新范围内。内部 `storage/...` 数据库引用不变，由统一 `Settings.file_base` 解析。**新安装**记录 `DATA_LAYOUT=flat`，映射到 `data/storage`；**原 V1 配置没有 DATA_LAYOUT 时**按 `legacy` 解析到原 `persistent/data/storage`。不改名、不搬迁、不删除旧成果。布局与部署标识不一致会拒绝接续。
+PostgreSQL 自己管理数据库物理目录。Windows 部署使用唯一 flat 布局，数据库的 `storage/...` 相对引用仍按数据根解析。控制台和后台程序使用同一个 `runtime.env`，其中登记 `DATA_LAYOUT=flat`、程序目录、数据根和安装 UUID。接续时核对数据库、数据根、布局及安装 UUID。遇到缺少布局或安装标识的历史配置、嵌套 `data/storage` 或目录不匹配时，保留原配置与数据，交由维护人员核对。
 
 本向导只复制相同版本缺少的程序文件，拒绝覆盖目标的不同版本；不实现在线升级。程序替换只处理 EXE、`_internal`、`service` 等不可变资源，不覆盖根 `config`、数据存储目录或外部数据。旧源码/便携真实数据迁移仍需维护人员先制定离线备份方案，不在本轮范围。
 
@@ -53,11 +53,11 @@ PostgreSQL 自己管理其数据库物理目录，不在程序更新范围内。
 
 安装错误查看数据目录下 `logs/install.log` 与 `config/install-status.json`。服务控制错误可在「运行与诊断 → 操作日志」查看，包含原始命令退出码和可取得的 SCM 状态、Win32 及服务退出码。WinSW 的 wrapper、out、err 日志位于数据目录下的 `logs`。
 
-第六步确认 Windows 服务属于本安装且处于运行状态。第七步轮询本机 Web 和数据库健康接口。默认检查 `http://127.0.0.1:8000/api/v1/health` 及 `/api/v1/health/database`。若服务仍运行而页面尚未就绪，选择「重新检查」，或下次从「安装与设置 → 重新检查网页就绪」接续。每次探测的时间、实际 URL、HTTP 状态或异常类型保存在 `data/logs/startup-probes.log`。
+第六步确认本安装的 Windows 服务开始运行。第七步与日常启动、重启、重新检查和控制台概览共用就绪判定。先确认 SCM 注册、WinSW 进程及其 Web 监听子进程，再检查 `/api/v1/health` 和 `/api/v1/health/database` 返回本安装 UUID，其中数据库端点实际执行查询。探测后复查 SCM、监听 PID 和进程创建时间。UUID 随安装配置持久保存，可跨程序版本使用，仅用于诊断归属。未确认时可选「重新检查」；探测记录见 `data/logs/startup-probes.log`。
 
 安装时为运行管理员控制台的 Windows 用户设置日常读取权限。请在负责日常运维的同一 Windows 账号下以管理员身份运行；如果 UAC 使用了另一账号的凭据，权限授予实际运行控制台的账号。日志、成果及备份可在普通资源管理器中读取和复制，`config/runtime.env` 继续受独立保护。
 
-已有安装可使用「安装与设置 → 修复当前用户的数据访问权限」。若当前安装仍使用旧二进制，从新版解压目录以管理员身份运行 `引大调查Web中心.exe --home "原程序目录"`，再点击修复或重新检查。该方式复用原配置和服务，保留原数据及程序版本。可在 PowerShell 中使用 `Start-Process -Verb RunAs -FilePath ".\引大调查Web中心.exe" -ArgumentList '--home "原程序绝对目录"'`。
+已登记安装可使用「安装与设置 → 修复当前用户的数据访问权限」。控制台的 `--home` 参数可明确指定符合当前配置合同的程序目录。
 
 稳定服务 ID `YindaWebCenterService`、显示名 `Yinda Web Center`，长期复用且不随应用版本变化。WinSW v2.12.0 x64（MIT）以 `NT AUTHORITY\LocalService` 延迟自动启动，程序目录只读执行，数据目录允许必要读写。停止使用部署专属 Windows 命名事件，优雅退出 Uvicorn。控制台按 SCM 注册路径核对归属，不按端口杀其他程序。
 

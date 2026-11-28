@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import tempfile
 from urllib.parse import urlparse
+from uuid import UUID, uuid4
 
 from dotenv import dotenv_values
 
@@ -21,7 +22,7 @@ def validate_admin(username: str, password: str) -> str:
     return username
 
 
-def atomic_write(path: Path, content: str) -> None:
+def atomic_write(path: Path, content: str, *, replace_existing: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".yinda-")
     try:
@@ -29,7 +30,11 @@ def atomic_write(path: Path, content: str) -> None:
             output.write(content)
             output.flush()
             os.fsync(output.fileno())
-        os.replace(name, path)
+        if replace_existing:
+            os.replace(name, path)
+        else:
+            # A concurrent first installation must not replace another registration.
+            os.link(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -51,14 +56,11 @@ class DeploymentConfig:
     postgres_service_name: str = ""
     public_base_url: str = ""
     data_layout: str = "flat"
-
-    @property
-    def file_base(self) -> Path:
-        return self.data_root / "data" if self.data_layout == "legacy" else self.data_root
+    installation_id: str = ""
 
     @property
     def storage_dir(self) -> Path:
-        return self.file_base / "storage"
+        return self.data_root / "storage"
 
     @property
     def config_file(self) -> Path:
@@ -94,8 +96,10 @@ class DeploymentConfig:
             raise ValueError("数据库名只能使用字母、数字、下划线，不能以数字开头。")
         if self.transport_mode != "lan_http":
             raise ValueError("本批向导支持明确的内网 HTTP；HTTPS 请由后续部署流程配置。")
-        if self.data_layout not in {"flat", "legacy"}:
-            raise ValueError("无法识别数据存储布局，不能自动调整已有成果目录。")
+        if self.data_layout != "flat" or path_present(self.data_root / "data/storage"):
+            raise ValueError("不支持旧版或未知的成果目录布局。请保留原配置和数据，由维护人员核对。")
+        if self.installation_id:
+            self.require_installation_id()
         if self.pg_bin and not Path(self.pg_bin).is_absolute():
             raise ValueError("PostgreSQL 工具目录必须为绝对路径。")
         if self.public_base_url:
@@ -113,32 +117,78 @@ class DeploymentConfig:
         if "127.0.0.1" not in hosts or (self.listen_host != "0.0.0.0" and self.listen_host not in hosts):
             raise ValueError("允许的主机必须包含 127.0.0.1 及实际监听地址。")
 
-    def save(self) -> None:
+    def require_installation_id(self) -> str:
+        try:
+            if UUID(self.installation_id, version=4).hex == self.installation_id:
+                return self.installation_id
+        except (ValueError, TypeError, AttributeError):
+            pass
+        raise ValueError("运行配置缺少有效安装实例标识。请保留旧配置及数据，由维护人员核对。")
+
+    def prepare_save(self) -> "DeploymentConfig | None":
         self.validate()
-        values = {k.upper(): str(v) for k, v in asdict(self).items() if k not in {"install_root"}}
+        pointer = self.install_root / "config/deployment.json"
+        if path_present(pointer):
+            existing = self.load(self.install_root)
+        elif path_present(self.config_file) or path_present(self.state_file):
+            raise ValueError("数据目录已有运行配置或部署记录，请从原程序目录核对接续。")
+        else:
+            return
+        if (existing.data_root.resolve(), existing.db_host, existing.db_port, existing.db_name) != (
+                self.data_root.resolve(), self.db_host, self.db_port, self.db_name):
+            raise ValueError("当前安装已绑定其他数据目录或数据库，不能改绑。")
+        if self.installation_id and self.installation_id != existing.installation_id:
+            raise ValueError("安装实例标识与原配置不匹配。")
+        self.installation_id = existing.installation_id
+        return existing
+
+    def save(self) -> None:
+        existing = self.prepare_save()
+        if not self.installation_id:
+            self.installation_id = uuid4().hex
+        values = {key.upper(): str(value) for key, value in asdict(self).items()}
         values.update(APP_ENV="production", SESSION_COOKIE_SECURE="false", ENABLE_HSTS="false",
                       REGISTRATION_MODE="invite_only")
         # JSON strings are dotenv-compatible; escape backslashes and quotes in secrets/paths.
-        atomic_write(self.config_file, "".join(f"{k}={json.dumps(v, ensure_ascii=False)}\n" for k, v in values.items()))
-        atomic_write(self.install_root / "config" / "deployment.json",
-                     json.dumps({"schema": 1, "config_file": str(self.config_file)}, ensure_ascii=False, indent=2))
+        atomic_write(self.config_file, "".join(f"{k}={json.dumps(v, ensure_ascii=False)}\n" for k, v in values.items()),
+                     replace_existing=existing is not None)
+        if existing is None:
+            atomic_write(self.install_root / "config" / "deployment.json",
+                         json.dumps({"schema": 1, "config_file": str(self.config_file)}, ensure_ascii=False, indent=2),
+                         replace_existing=False)
 
     @classmethod
     def load(cls, install_root: Path) -> "DeploymentConfig":
         pointer = json.loads((install_root / "config" / "deployment.json").read_text(encoding="utf-8"))
-        path = Path(pointer["config_file"])
+        if pointer.get("schema") != 1:
+            raise ValueError("无法识别部署配置定位文件，请核对原安装。")
+        config, _ = cls.read_runtime(Path(pointer["config_file"]), install_root)
+        return config
+
+    @classmethod
+    def read_runtime(cls, path: Path, install_root: Path | None = None) -> tuple["DeploymentConfig", dict]:
         if not path.is_absolute():
             raise ValueError("配置文件必须为绝对路径。")
         with path.open(encoding="utf-8-sig") as stream:
             values = dotenv_values(stream=stream, interpolate=False)
-        kwargs = {k: values[k.upper()] for k in cls.__dataclass_fields__ if k != "install_root" and k.upper() in values}
+        if values.get("DATA_LAYOUT") != "flat":
+            raise ValueError("运行配置必须明确声明 DATA_LAYOUT=flat。请保留原配置和数据，由维护人员核对。")
+        if values.get("APP_ENV") != "production":
+            raise ValueError("正式运行配置必须声明 APP_ENV=production。")
+        if not values.get("INSTALL_ROOT") or not values.get("DATA_ROOT") or not values.get("INSTALLATION_ID"):
+            raise ValueError("运行配置缺少程序路径、数据根或安装实例标识。请核对原安装。")
+        kwargs = {k: values[k.upper()] for k in cls.__dataclass_fields__ if k.upper() in values}
+        kwargs["install_root"] = Path(kwargs["install_root"])
         kwargs["data_root"] = Path(kwargs["data_root"])
-        kwargs["data_layout"] = values.get("DATA_LAYOUT", "legacy")
         for key in ("db_port", "web_port"):
             kwargs[key] = int(kwargs[key])
-        result = cls(install_root=install_root.resolve(), **kwargs)
+        result = cls(**kwargs)
         result.validate()
-        return result
+        result.require_installation_id()
+        if (path.resolve() != result.config_file.resolve()
+                or install_root is not None and install_root.resolve() != result.install_root.resolve()):
+            raise ValueError("运行配置与程序目录或数据目录不匹配，请核对原安装。")
+        return result, values
 
     def ensure_directories(self) -> None:
         for name in ("config", "backups", "logs", "packages"):
@@ -162,3 +212,11 @@ def safe_error(exc: Exception) -> str:
     if isinstance(exc, (ValueError, RuntimeError)) and type(exc).__module__ == "builtins":
         return str(exc)
     return f"操作失败（{type(exc).__name__}）。请核对配置、权限和数据库状态后重试。"
+
+
+def path_present(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True

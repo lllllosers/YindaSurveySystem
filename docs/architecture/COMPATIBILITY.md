@@ -18,6 +18,8 @@
 
 源码开发环境的默认数据位置为 desktop/local_data；测试使用临时库。源码模板使用唯一 root templates/excel，不复制到产品源码目录。
 
-Web 源码位于 `web/`。当前 Windows 部署路线见 [Web README](../../web/README.md)。旧便携目录和启动方式属于历史部署资料。Desktop 历史任务、成果、影像及记录来源的接续能力按[存量数据接续方案](17_桌面端存量数据接续与双端协同方案.md)保护。
+Web 正式数据根采用 flat 布局，数据库的 `storage/...` 相对引用语义保持稳定。旧 Web 候选配置及嵌套成果路径需保留并由维护人员核对。[Web 部署说明](../web/SERVER_CONSOLE_V1.md)
+
+Desktop 历史任务、成果、影像及记录来源的接续能力按[存量数据接续方案](17_桌面端存量数据接续与双端协同方案.md)保护。
 
 Tag `pre-monorepo-20261001` 是目录调整前的历史工程快照。当前分支策略与集成条件见 [AGENTS.md](../../AGENTS.md)。

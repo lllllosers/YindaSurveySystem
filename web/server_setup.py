@@ -172,7 +172,6 @@ class SetupWizard(QWizard):
                 values[key] = Path(values[key])
             for key in ("db_port", "web_port"):
                 values[key] = int(values[key])
-            values["data_layout"] = self.current.data_layout if self.current else "flat"
             self.config = DeploymentConfig(**values)
             self.config.validate()
             self.deploy_mode = "new" if self.mode.currentData() == "create" else self.mode.currentData()

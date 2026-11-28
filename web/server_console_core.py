@@ -8,7 +8,7 @@ import shutil
 import sys
 
 from deployment.config import DeploymentConfig, atomic_write, safe_error
-from deployment.service import LEGACY_TASK_NOTICE, SERVICE_ID, ServiceManager, health, lan_ipv4, run
+from deployment.service import ServiceManager, lan_ipv4, probe_health, run
 from branding import product_version
 
 CONSOLE_VERSION = product_version()
@@ -191,8 +191,8 @@ class ServerManager:
         if not config:
             return result
         manager = ServiceManager(config)
-        service = manager.status()
-        result.update(service=service, web=service["owned"] and service["state"] == "running" and health(config.local_url),
+        readiness = manager.check_readiness()
+        result.update(service=readiness["service"], web=readiness["ready"], readiness=readiness["reason"],
             backup=self.backup_status(config), urls=self.access_urls(config, result["addresses"]))
         try:
             result["database"] = json.loads(manager.server_action("--status"))
@@ -209,7 +209,8 @@ class ServerManager:
         result["disk"] = f"{shutil.disk_usage(config.data_root).free / 1024**3:.1f} GB"
         result["public"] = "未配置"
         if config.public_base_url:
-            result["public"] = "本机检查通过" if health(config.public_base_url) else "未验证通过"
+            probe = probe_health(config.public_base_url.rstrip("/"), "/api/v1/health", config.require_installation_id())
+            result["public"] = "本机检查通过" if probe["ok"] else "未验证通过"
         return result
 
     @staticmethod

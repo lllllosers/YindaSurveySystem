@@ -39,8 +39,7 @@ def create_dedicated_database(config, credentials: dict) -> str:
     for value in (config.db_name, config.db_user):
         if not re.fullmatch(r"yinda_[a-z0-9_]{1,57}", value):
             raise ValueError("自动创建的数据库与账号名称需以 yinda_ 开头，使用小写字母、数字或下划线。")
-    if (config.state_file.exists() or any(config.storage_dir.rglob("*"))
-            or config.data_layout == "flat" and (config.data_root / "data/storage").exists()):
+    if config.state_file.exists() or any(config.storage_dir.rglob("*")):
         raise RuntimeError("已有部署或成果文件，不能创建新的数据库替代。")
     progress_file = config.data_root / "config/database-creation.json"
     identity = [config.db_host, config.db_port, config.db_name, config.db_user]

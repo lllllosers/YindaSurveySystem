@@ -111,7 +111,7 @@ class NoHealthRedirect(HTTPRedirectHandler):
         return None
 
 
-def probe_health(url: str, route: str) -> dict:
+def probe_health(url: str, route: str, installation_id: str) -> dict:
     result = {"time": datetime.now().astimezone().isoformat(), "url": url + route, "http_status": None, "ok": False}
     try:
         with build_opener(ProxyHandler({}), NoHealthRedirect()).open(result["url"], timeout=2) as response:
@@ -120,16 +120,14 @@ def probe_health(url: str, route: str) -> dict:
             result["ok"] = response.status == 200 and isinstance(payload, dict) and payload.get("status") == "ok"
             if not result["ok"]:
                 result["error"] = "UnexpectedHealthResponse"
+            elif payload.get("installation_id") != installation_id:
+                result.update(ok=False, error="InstallationIdentityMismatch")
     except HTTPError as exc:
         result.update(http_status=exc.code, error="HTTPError")
         exc.close()
     except (OSError, ValueError, HTTPException) as exc:
         result["error"] = type(getattr(exc, "reason", exc)).__name__
     return result
-
-
-def health(url: str, route: str = "/api/v1/health") -> bool:
-    return probe_health(url, route)["ok"]
 
 
 def port_available(host: str, port: int) -> bool:
@@ -217,9 +215,6 @@ class ServiceManager:
         self.checked(["icacls.exe", cfg.data_root, "/inheritance:r", "/grant:r",
                       "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F",
                       "*S-1-5-19:RX", f"{operator}:RX", "/Q"], "数据根目录权限设置失败。")
-        if cfg.file_base != cfg.data_root:
-            self.checked(["icacls.exe", cfg.file_base, "/grant:r", "*S-1-5-19:RX", f"{operator}:RX", "/Q"],
-                         "旧版成果上级目录权限设置失败。")
         for path, service_access in ((cfg.storage_dir, "M"), (self.log_dir, "M"),
                                      (cfg.data_root / "backups", "RX"), (cfg.data_root / "packages", "RX")):
             if not path.is_dir():
@@ -230,29 +225,58 @@ class ServiceManager:
                           f"{operator}:(OI)(CI)RX", "/Q"], f"数据子目录 {path} 权限设置失败。")
         return f"已为当前 Windows 用户 {row[0]} 设置日常读取权限。数据目录：{cfg.data_root}"
 
+    def check_readiness(self) -> dict:
+        """Observe the same registered service and listener across both health requests."""
+        import psutil
+
+        result = {"ready": False, "reason": "", "service": {"state": "unknown", "owned": False}, "probes": []}
+        try:
+            state = result["service"] = self.status()
+            if not state["owned"] or state["state"] != "running":
+                result["reason"] = "本安装的 Windows 服务未确认运行。"
+                return result
+            installation_id = self.config.require_installation_id()
+            before = self.listener_identity(state)
+            if before is None:
+                result["reason"] = "无法确认监听进程属于本安装的 Windows 服务进程树。"
+                return result
+            probes = result["probes"] = [
+                probe_health(self.config.local_url, route, installation_id)
+                for route in ("/api/v1/health", "/api/v1/health/database")
+            ]
+            final_state = result["service"] = self.status()
+            if not final_state["owned"] or final_state["state"] != "running" or (
+                    final_state.get("pid"), final_state.get("account")) != (state.get("pid"), state.get("account")) or (
+                    self.listener_identity(final_state) != before):
+                result["reason"] = "检查期间 Windows 服务或监听进程身份发生变化。"
+            elif not all(probe["ok"] for probe in probes):
+                result["reason"] = "Web 实例身份或数据库健康检查尚未通过。"
+            else:
+                result["ready"] = True
+                result["reason"] = "本安装的 Web 和数据库已就绪。"
+        except (OSError, psutil.Error, subprocess.TimeoutExpired, ValueError) as exc:
+            result["reason"] = f"无法完成安装实例就绪检查（{type(exc).__name__}）。"
+        return result
+
     def wait_ready(self, *, timeout=45, interval=1):
-        """Confirm SCM and both local endpoints independently of process enumeration."""
         deadline = time.monotonic() + timeout
         log_path = self.log_dir / "startup-probes.log"
         self.log_dir.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as output:
             while True:
-                state = self.status()
-                if not state["owned"] or state["state"] != "running":
-                    raise ServiceError("检查网页时，本安装的 Windows 服务已不在运行。", status=state, log_dir=self.log_dir)
-                probes = [probe_health(self.config.local_url, route)
-                          for route in ("/api/v1/health", "/api/v1/health/database")]
-                for probe in probes:
+                check = self.check_readiness()
+                for probe in check["probes"]:
                     output.write(json.dumps(probe, ensure_ascii=False) + "\n")
+                if not check["ready"]:
+                    output.write(json.dumps({"time": datetime.now().astimezone().isoformat(),
+                                             "readiness": check["reason"]}, ensure_ascii=False) + "\n")
                 output.flush()
-                if all(probe["ok"] for probe in probes):
-                    final_state = self.status()
-                    if final_state["owned"] and final_state["state"] == "running" and final_state.get("pid") == state.get("pid"):
-                        return True
+                if check["ready"]:
+                    return True
+                state = check["service"]
+                if state["state"] not in {"unknown", "running"} or (state["state"] == "running" and not state["owned"]):
+                    raise ServiceError(check["reason"], status=state, log_dir=self.log_dir)
                 if time.monotonic() >= deadline:
-                    final_state = self.status()
-                    if not final_state["owned"] or final_state["state"] != "running":
-                        raise ServiceError("等待网页时 Windows 服务已停止。", status=final_state, log_dir=self.log_dir)
                     return False
                 time.sleep(interval)
 
@@ -285,19 +309,32 @@ class ServiceManager:
                 owners.add(f"PID {pid}")
         return "监听进程：" + "、".join(sorted(owners)) + "。" if owners else "未找到可识别的监听进程。"
 
-    def owns_listener(self):
+    def listener_identity(self, state: dict) -> tuple | None:
         import psutil
 
-        for pid, action in self.residual_processes():
-            if action != "--serve":
-                continue
-            try:
-                if any(item.status == psutil.CONN_LISTEN and item.laddr.port == self.config.web_port
-                       for item in psutil.Process(pid).net_connections(kind="tcp")):
-                    return True
-            except psutil.NoSuchProcess:
-                continue
-        return False
+        if not state.get("pid") or state.get("account", "").casefold() not in {
+                r"nt authority\localservice", "localservice"}:
+            return None
+        wrapper = psutil.Process(state["pid"])
+        if Path(wrapper.exe()) != self.wrapper:
+            return None
+        addresses = {"0.0.0.0", "127.0.0.1" if self.config.listen_host == "0.0.0.0" else self.config.listen_host}
+        pids = {item.pid for item in psutil.net_connections(kind="tcp4")
+                if item.status == psutil.CONN_LISTEN and item.laddr.port == self.config.web_port
+                and item.laddr.ip in addresses}
+        if len(pids) != 1 or None in pids:
+            return None
+        listener = psutil.Process(pids.pop())
+        args = listener.cmdline()
+        if (Path(listener.exe()) != self.server or len(args) != 4 or args[1] != "--config"
+                or Path(args[2]) != self.config.config_file or args[3] != "--serve"):
+            return None
+        ancestry = listener.parents()
+        if wrapper not in ancestry or not listener.is_running() or not wrapper.is_running():
+            return None
+        # Birth times disambiguate reused PIDs. Include intermediate frozen launcher processes.
+        return tuple((proc.pid, proc.create_time()) for proc in (
+            listener, *ancestry[:ancestry.index(wrapper) + 1]))
 
     def residual_processes(self):
         import psutil
@@ -530,20 +567,20 @@ class ServiceManager:
         self.checked([self.wrapper, "install"], "WinSW 注册服务失败。")
         return "Windows 服务已安装，低权限 LocalService，开机自动启动。"
 
-    def control(self, action: str) -> str:
+    def control(self, action: str, *, verify=True) -> str:
         if action not in {"start", "stop", "restart"}:
             raise ValueError("不支持的服务操作。")
         status = self.status()
         if not status["owned"]:
             raise RuntimeError("服务未安装或不属于此目录，拒绝操作。")
         if action == "start" and status["state"] == "running":
-            return "服务已运行，不会重复启动。"
+            return self._confirm_started() if verify else "Windows 服务已运行。"
         if action in {"start", "restart"}:
             if self.legacy_task():
                 raise RuntimeError(LEGACY_TASK_NOTICE)
         if action == "restart":
             self.control("stop")
-            return self.control("start")
+            return self.control("start", verify=verify)
         if action == "start":
             if status["state"] == "stopped":
                 self.recover_residual()
@@ -569,12 +606,18 @@ class ServiceManager:
                             return "服务已停止，监听端口已释放。"
                         time.sleep(0.5)
                     return f"本安装服务与后台进程已停止，端口 {self.config.web_port} 仍无法绑定。{self.port_owners()}"
-                return "Windows 服务已运行。"
+                return self._confirm_started() if verify else "Windows 服务已运行。"
             if action == "start" and status["state"] == "stopped" and status.get("win32_exit"):
                 break
             time.sleep(0.5)
         raise ServiceError(f"服务 {action} 未达到预期状态。请检查 WinSW wrapper、out、err 日志及系统事件。",
                            result=result, status=status, log_dir=self.log_dir)
+
+    def _confirm_started(self) -> str:
+        if not self.wait_ready():
+            raise ServiceError("Windows 服务已启动，但 Web 或数据库就绪尚未确认。可重新检查。",
+                               log_dir=self.log_dir)
+        return "本安装的 Web 和数据库已就绪。"
 
 
 def event_name(config: DeploymentConfig, kind: str) -> str:

@@ -10,4 +10,6 @@ shared/protocol 维护 .ydtask/.ydresult 协议。shared/master_data 的 loader 
 
 测试属于 desktop/tests、shared/tests、web/backend/tests。shared-only checkout 另含 templates，Desktop sparse 包含 desktop/shared/templates/docs/desktop/docs/architecture，Web sparse 包含 web/shared/templates/docs/web/docs/architecture。各产品使用自己配置的 Python 依赖环境；源码中不借用另一产品。
 
+Web 正式部署由 WinSW 托管独立后台程序，统一控制台通过 `ServiceManager` 核对服务进程与 HTTP 安装实例身份。PostgreSQL 17 独立运行。布局及操作见 [Web 部署说明](../web/SERVER_CONSOLE_V1.md)。
+
 双端任务与成果的业务约束见[存量接续与协同](17_桌面端存量数据接续与双端协同方案.md)。开发命令见[根 README](../../README.md)，构建输入及生成物管理见[构建输入与产物管理](BUILD_INPUTS.md)。

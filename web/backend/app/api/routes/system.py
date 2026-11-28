@@ -29,7 +29,7 @@ DbSession = Annotated[Session, Depends(get_db)]
 @router.get("/health")
 def health_check(request: Request) -> dict[str, str]:
     if request.app.state.settings.app_env == "production":
-        return {"status": "ok"}
+        return production_health(request)
     return {
         "status": "ok",
         "service": "yinda-web-center-api",
@@ -38,7 +38,7 @@ def health_check(request: Request) -> dict[str, str]:
 
 
 @router.get("/health/database")
-def database_health_check() -> dict[str, str]:
+def database_health_check(request: Request) -> dict[str, str]:
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1")).one()
@@ -48,7 +48,15 @@ def database_health_check() -> dict[str, str]:
             detail="Database connection is unavailable.",
         ) from exc
 
-    return {"status": "ok"}
+    return production_health(request)
+
+
+def production_health(request: Request) -> dict[str, str]:
+    settings = request.app.state.settings
+    result = {"status": "ok"}
+    if settings.app_env == "production" and settings.installation_id:
+        result["installation_id"] = settings.installation_id
+    return result
 
 
 @router.get("/overview")

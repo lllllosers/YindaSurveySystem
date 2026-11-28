@@ -26,7 +26,8 @@ class Settings(BaseSettings):
     session_cookie_secure: bool = False
     transport_mode: Literal["https", "lan_http"] = "https"
     data_root: Path | None = None
-    data_layout: Literal["legacy", "flat"] = "legacy"
+    data_layout: Literal["flat"] | None = None
+    installation_id: str = Field(default="", pattern=r"^(?:[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15})?$")
     pg_bin: str = ""
     allowed_hosts: str = ""
     registration_mode: Literal["open", "invite_only", "closed"] | None = None
@@ -67,8 +68,12 @@ class Settings(BaseSettings):
     def validate_production(self) -> "Settings":
         if self.data_root is not None and not self.data_root.is_absolute():
             raise ValueError("DATA_ROOT must be an absolute persistent directory.")
+        if self.data_root is not None and os.path.lexists(self.data_root / "data/storage"):
+            raise ValueError("旧版 data/storage 目录需要人工核对。")
         if self.app_env != "production":
             return self
+        if self.data_root is not None and (self.data_layout != "flat" or not self.installation_id):
+            raise ValueError("正式数据目录需要 DATA_LAYOUT=flat 和安装实例标识。")
         if not self.session_cookie_secure and self.transport_mode != "lan_http":
             raise ValueError("Production requires SESSION_COOKIE_SECURE=true.")
         if self.transport_mode == "lan_http" and (self.session_cookie_secure or self.enable_hsts):
@@ -97,7 +102,7 @@ class Settings(BaseSettings):
         # Retain database values such as storage/tasks/... across relocation.
         if not self.data_root:
             return BACKEND_DIR
-        return (self.data_root / "data").resolve() if self.data_layout == "legacy" else self.data_root.resolve()
+        return self.data_root.resolve()
 
     @property
     def storage_dir(self) -> Path:

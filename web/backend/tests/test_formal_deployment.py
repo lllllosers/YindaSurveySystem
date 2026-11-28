@@ -51,14 +51,14 @@ def test_no_persistent_directory_inside_release(config):
 
 def test_all_business_paths_share_one_base(config):
     settings = Settings(_env_file=None, db_password="test-password", data_root=config.data_root)
-    assert settings.storage_dir == config.data_root / "data/storage"
+    assert settings.storage_dir == config.data_root / "storage"
     assert settings.backups_dir == config.data_root / "backups"
     assert settings.file_base / "storage/tasks/x.ydtask" == settings.storage_dir / "tasks/x.ydtask"
 
 
 def production(**kwargs):
     return Settings(_env_file=None, db_password="test-only-password", app_env="production",
-        allowed_hosts="testserver,127.0.0.1", **kwargs)
+        allowed_hosts="testserver,127.0.0.1", **{"data_root": None, **kwargs})
 
 
 def test_lan_http_keeps_production_guards():
@@ -99,7 +99,8 @@ def test_continue_requires_identity_and_storage(config):
     with pytest.raises(RuntimeError, match="不匹配"):
         check_adoption(config, "continue", {"tables": set(), "revision": None})
     config.state_file.write_text(json.dumps({"database": [config.db_host, config.db_port, config.db_name],
-        "data_root": str(config.data_root.resolve()), "data_layout": config.data_layout, "phase": "initializing"}))
+        "data_root": str(config.data_root.resolve()), "data_layout": config.data_layout,
+        "installation_id": config.installation_id, "phase": "initializing"}))
     with pytest.raises(RuntimeError, match="丢失"):
         check_adoption(config, "continue", {"tables": set(), "revision": None})
 
@@ -128,7 +129,8 @@ def test_foreign_service_never_controlled(config, monkeypatch):
 def test_repeated_start_and_busy_port(config, monkeypatch):
     manager = ServiceManager(config)
     monkeypatch.setattr(manager, "status", lambda: {"state": "running", "owned": True})
-    assert "不会重复" in manager.control("start")
+    monkeypatch.setattr(manager, "wait_ready", lambda: True)
+    assert "就绪" in manager.control("start")
     monkeypatch.setattr(manager, "status", lambda: {"state": "stopped", "owned": True})
     monkeypatch.setattr(manager, "legacy_task", lambda: False)
     monkeypatch.setattr(manager, "server_action", lambda action: "ok")
@@ -315,7 +317,7 @@ def test_real_legacy_task_detection_and_service_status(config):
 
 def test_online_legacy_relative_path_reads_from_relocated_storage(config, monkeypatch):
     from app.services import online_entry_service as media
-    base = config.data_root / "data"
+    base = config.data_root
     root = base / "storage/online_media"
     file = root / "entry/media/image.jpg"
     file.parent.mkdir(parents=True)
@@ -325,3 +327,106 @@ def test_online_legacy_relative_path_reads_from_relocated_storage(config, monkey
     assert media.online_media_path({"storage_relative_path": "storage/online_media/entry/media/image.jpg"}) == file.resolve()
     with pytest.raises(RuntimeError, match="越界"):
         media.online_media_path({"storage_relative_path": "storage/online_media/../../../outside.jpg"})
+
+
+@pytest.mark.parametrize("scenario, reason", [
+    ("healthy", "已就绪"),
+    ("generic_http", "健康检查"),
+    ("other_installation", "健康检查"),
+    ("foreign_scm", "未确认运行"),
+    ("unconfirmed_listener", "进程树"),
+    ("db_down", "健康检查"),
+    ("scm_pid_changed", "身份发生变化"),
+    ("listener_replaced", "身份发生变化"),
+    ("access_denied", "AccessDenied"),
+    ("process_exited", "NoSuchProcess"),
+    ("scm_query_failed", "TimeoutExpired"),
+])
+def test_r01_checks_service_tree_and_both_health_endpoints(config, monkeypatch, scenario, reason):
+    import subprocess
+    from uuid import uuid4
+    import psutil
+
+    config.save()
+    manager = ServiceManager(config)
+    state = {"state": "running", "owned": scenario != "foreign_scm", "pid": 200}
+    snapshots = iter([state, dict(state, pid=300 if scenario == "scm_pid_changed" else 200)])
+    identities = iter([((400, 1), (200, 1)), ((400, 2 if scenario == "listener_replaced" else 1), (200, 1))])
+    requests = []
+
+    def status():
+        if scenario == "scm_query_failed":
+            raise subprocess.TimeoutExpired("sc", 1)
+        return next(snapshots)
+
+    def listener(_):
+        if scenario == "access_denied":
+            raise psutil.AccessDenied(400)
+        if scenario == "process_exited":
+            raise psutil.NoSuchProcess(400)
+        return None if scenario == "unconfirmed_listener" else next(identities)
+
+    def open_request(_, url, timeout):
+        requests.append(url)
+        payload = {"status": "ok", "installation_id": config.installation_id}
+        code = 503 if scenario == "db_down" and url.endswith("/database") else 200
+        if scenario == "generic_http":
+            payload.pop("installation_id")
+        elif scenario == "other_installation":
+            payload["installation_id"] = uuid4().hex
+        return SimpleNamespace(status=code, read=lambda size: json.dumps(payload).encode())
+
+    from contextlib import nullcontext
+    monkeypatch.setattr(manager, "status", status)
+    monkeypatch.setattr(manager, "listener_identity", listener)
+    monkeypatch.setattr(service, "build_opener", lambda *_: SimpleNamespace(
+        open=lambda url, timeout: nullcontext(open_request(None, url, timeout))))
+    result = manager.check_readiness()
+    assert result["ready"] is (scenario == "healthy")
+    assert reason in result["reason"]
+    if scenario in {"foreign_scm", "unconfirmed_listener", "access_denied", "process_exited", "scm_query_failed"}:
+        assert not requests
+    else:
+        assert requests == [config.local_url + "/api/v1/health", config.local_url + "/api/v1/health/database"]
+
+
+@pytest.mark.parametrize("belongs", [True, False])
+def test_listener_must_descend_from_registered_wrapper(config, monkeypatch, belongs):
+    import psutil
+
+    manager = ServiceManager(config)
+    wrapper = SimpleNamespace(pid=200, exe=lambda: str(manager.wrapper), is_running=lambda: True, create_time=lambda: 1)
+    listener = SimpleNamespace(pid=400, exe=lambda: str(manager.server), is_running=lambda: True, create_time=lambda: 2,
+        cmdline=lambda: [str(manager.server), "--config", str(config.config_file), "--serve"],
+        parents=lambda: [wrapper] if belongs else [])
+    socket = SimpleNamespace(status=psutil.CONN_LISTEN, laddr=SimpleNamespace(ip="0.0.0.0", port=config.web_port), pid=400)
+    monkeypatch.setattr(psutil, "Process", {200: wrapper, 400: listener}.__getitem__)
+    monkeypatch.setattr(psutil, "net_connections", lambda kind: [socket])
+    assert manager.listener_identity({"pid": 200, "account": r"NT AUTHORITY\LocalService"}) == (
+        ((400, 2), (200, 1)) if belongs else None)
+
+
+def test_console_status_uses_shared_readiness(config, monkeypatch):
+    from server_console_core import ServerManager
+    import server_console_core
+
+    config.save()
+    config.ensure_directories()
+    monkeypatch.setattr(server_console_core, "lan_ipv4", lambda: [])
+    monkeypatch.setattr(ServiceManager, "server_action", lambda *_: '{"connected":true}')
+    for ready in (False, True):
+        monkeypatch.setattr(ServiceManager, "check_readiness", lambda _: {
+            "ready": ready, "service": {"state": "running", "owned": True}, "reason": "测试结果"})
+        result = ServerManager(config.install_root).status()
+        assert result["database"]["connected"]
+        assert result["web"] is ready
+        assert result["readiness"] == "测试结果"
+
+
+def test_formal_bundle_rejects_runtime_and_secret_paths():
+    from build_formal_windows import validate_package_files
+
+    validate_package_files(["service/YindaWebServer/_internal/alembic.ini", "WinSW-LICENSE.txt"])
+    for name in ("data/config/runtime.env", "data/storage/probe.bin", "service/.env", "data/backups/database.dump"):
+        with pytest.raises(RuntimeError, match="交付包包含"):
+            validate_package_files([name])
