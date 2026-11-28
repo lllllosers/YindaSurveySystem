@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from deployment.config import DeploymentConfig, safe_error
+from deployment.config import DeploymentConfig, atomic_write, safe_error
 from deployment.database import check_adoption
 from deployment.service import ServiceManager, event_name, port_available
 from deployment import service
@@ -35,6 +35,15 @@ def test_config_roundtrip_absolute_paths_and_secret(config, monkeypatch, tmp_pat
     assert loaded == config
     assert config.db_password not in repr(loaded)
     assert config.db_password not in (config.install_root / "config/deployment.json").read_text()
+
+
+def test_first_registration_write_preserves_competing_file(tmp_path):
+    path = tmp_path / "runtime.env"
+    atomic_write(path, "original", replace_existing=False)
+    with pytest.raises(FileExistsError):
+        atomic_write(path, "other", replace_existing=False)
+    assert path.read_text(encoding="utf-8") == "original"
+    assert list(tmp_path.iterdir()) == [path]
 
 
 @pytest.mark.parametrize("update", [dict(data_root=Path("relative")), dict(data_root=Path("E:/")),

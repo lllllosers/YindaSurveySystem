@@ -32,8 +32,10 @@ def atomic_write(path: Path, content: str, *, replace_existing: bool = True) -> 
             os.fsync(output.fileno())
         if replace_existing:
             os.replace(name, path)
+        elif os.name == "nt":
+            # Windows rename fails if a competing first installation already wrote the file.
+            os.rename(name, path)
         else:
-            # A concurrent first installation must not replace another registration.
             os.link(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
