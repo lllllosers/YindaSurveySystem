@@ -12,13 +12,15 @@ from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-    QPushButton, QStackedWidget, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+    QPushButton, QScrollArea, QStackedWidget, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "backend"))
 from server_console_core import CONSOLE_VERSION, ServerManager, safe_error
 from server_setup import SetupWizard, DeploymentProgress
 from branding import PRODUCT_NAME, asset
 from console_windows import ConsoleAlreadyOpen, ConsoleInstance, request_elevation
+from console_network import LABELS, MODES, NetworkPage, active_mode, card as section_card, note
+from deployment.network import access_addresses, network_snapshot
 from deployment.service import ServiceManager, describe_probe, probe_installation_health
 
 STYLE = """
@@ -107,6 +109,8 @@ class ServerConsole(QMainWindow):
         self.wizard_open = False
         self.deployment_dialog = None
         self.status_error = ""
+        self.network_inventory = None
+        self.pending_network_mode = None
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.bridge = Bridge()
         self.bridge.done.connect(self.finished)
@@ -145,22 +149,30 @@ class ServerConsole(QMainWindow):
             control.setEnabled(available and (configured if needs_config else self.status_checked and not self.status_error))
         for control in self.config_controls:
             control.setEnabled(configured)
-        self.copy_lan_button.setEnabled(configured and bool(self.last_status.get("urls")))
         service = self.last_status.get("service", {})
+        stable_network = not self.last_status.get("network_recovery")
         owned = configured and service.get("owned")
         running = owned and service["state"] == "running"
         stopped = owned and service["state"] == "stopped"
-        for action, enabled in (("start", stopped), ("stop", running), ("restart", running),
-                                ("backup", running or stopped)):
+        for action, enabled in (("start", stopped and stable_network), ("stop", running),
+                                ("restart", running and stable_network), ("backup", (running or stopped) and stable_network)):
             self.operation_buttons[action].setEnabled(bool(available and enabled))
             self.tray_operations[action].setEnabled(bool(available and enabled))
-        self.backup_now_button.setEnabled(bool(available and (running or stopped)))
+        self.backup_now_button.setEnabled(bool(available and stable_network and (running or stopped)))
         self.tray_status.setText("后台服务 · " + self.service_label(service))
         self.tray.setToolTip(self.tray_status.text())
         self.tray_operations["stop_exit"].setEnabled(bool(available and running))
         self.tray_exit.setEnabled(not self.active_task and not self.wizard_open)
         self.retry_archive_button.setVisible(self.archive_pending)
         self.setup_button.setVisible(not configured and not self.status_error and not self.data_archived)
+        self.settings_install.setVisible(not configured and not self.data_archived)
+        state = service.get("state")
+        self.settings_autostart.setEnabled(bool(available and stable_network and owned and state in {"running", "stopped"} and not service.get("delayed")))
+        self.retry_button.setEnabled(bool(available and stable_network and configured and (state == "absent" or stopped)))
+        self.recheck_button.setEnabled(bool(available and running))
+        self.repair_acl_button.setEnabled(bool(available and stable_network and configured and (owned or state == "absent")))
+        self.uninstall_button.setEnabled(bool(available and stable_network and configured and (running or stopped or state == "absent")))
+        self.network.enable_actions(available and not self.status_error)
 
     def _build(self):
         workspace = QWidget()
@@ -233,7 +245,7 @@ class ServerConsole(QMainWindow):
         access.setObjectName("panel")
         access_layout = QVBoxLayout(access)
         access_layout.setContentsMargins(20, 16, 20, 16)
-        label = QLabel("办公室访问地址")
+        label = QLabel("网络访问")
         label.setObjectName("cardTitle")
         access_layout.addWidget(label)
         self.url_label = QLabel("完成安装后显示访问地址")
@@ -243,6 +255,10 @@ class ServerConsole(QMainWindow):
         self.url_hint = QLabel("局域网地址为候选地址，需由办公室另一台电脑验证。")
         self.url_hint.setObjectName("hint")
         access_layout.addWidget(self.url_hint)
+        modes = QHBoxLayout()
+        for key, title in MODES.items():
+            modes.addWidget(self.button(title, lambda checked=False, mode=key: self.open_network(mode)))
+        access_layout.addLayout(modes)
         self.copy_button = self.button("复制访问地址", self.copy_url, configured=True)
         access_layout.addWidget(self.copy_button)
         overview.addWidget(access)
@@ -291,13 +307,16 @@ class ServerConsole(QMainWindow):
         self.log_view.setReadOnly(True)
         self.log_view.setPlaceholderText("每份日志只显示最近 100 行。")
         diagnostic_layout.addWidget(self.log_view, 1)
-        self.network = QPlainTextEdit()
-        self.network.setReadOnly(True)
-        self.pages[2].addWidget(self.network)
-        self.pages[2].addWidget(self.button("复制本机地址", lambda: self.copy_url(local=True), configured=True))
-        self.copy_lan_button = self.button("复制局域网候选地址", lambda: self.copy_url(lan=True), configured=True)
-        self.pages[2].addWidget(self.copy_lan_button)
-        self.pages[2].addWidget(self.button("打开本机管理页面", lambda: self.open_web(local=True), configured=True))
+        self.network = NetworkPage()
+        self.pages[2].addWidget(self.scroll_panel(self.network))
+        self.network.scan.clicked.connect(self.scan_network)
+        self.network.apply.clicked.connect(self.apply_network)
+        self.network.editor.mode.currentIndexChanged.connect(self.update_controls)
+        self.network.repair.clicked.connect(lambda: self.apply_network(repair=True))
+        self.network.recover.clicked.connect(self.recover_network)
+        for key, (_, _, record) in self.network.address_rows.items():
+            if record:
+                record.clicked.connect(lambda checked=False, key=key: self.record_network(key))
         self.backup_details = QPlainTextEdit()
         self.backup_details.setReadOnly(True)
         self.pages[3].addWidget(self.backup_details)
@@ -305,31 +324,55 @@ class ServerConsole(QMainWindow):
                                              maintenance=True, configured=True)
         self.pages[3].addWidget(self.backup_now_button)
         self.pages[3].addWidget(self.button("打开备份文件夹", self.open_backups, maintenance=True, configured=True))
-        self.settings = QLabel()
-        self.settings.setWordWrap(True)
-        self.settings.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.pages[4].addWidget(self.settings)
-        permissions = QLabel("安装、控制服务、备份和设置自启请以管理员身份运行。普通查看取决于 Windows 已授予的读取权限。")
-        permissions.setWordWrap(True)
-        self.pages[4].addWidget(permissions)
-        self.pages[4].addWidget(self.button("首次安装 / 修改运行配置", self.setup, "primary", maintenance=True))
+        settings_panel = QWidget()
+        settings_layout = QVBoxLayout(settings_panel)
+        settings_layout.setContentsMargins(0, 0, 8, 0)
+        self.pages[4].addWidget(self.scroll_panel(settings_panel))
+        identity = section_card(settings_layout, "安装信息")
+        self.settings = note()
+        identity.addWidget(self.settings)
+        folders = QHBoxLayout()
+        folders.addWidget(self.button("打开程序目录", lambda: self.open_folder(self.manager.home)))
+        folders.addWidget(self.button("打开数据目录", lambda: self.open_folder(self.current.data_root), configured=True))
+        identity.addLayout(folders)
+        runtime = section_card(settings_layout, "运行设置")
+        self.autostart_state = note("开机自启 · 未确认")
+        runtime.addWidget(self.autostart_state)
+        self.settings_autostart = self.button("设置为自动延迟启动", lambda: self.action("autostart"), maintenance=True, configured=True)
+        runtime.addWidget(self.settings_autostart)
+        runtime.addWidget(self.button("修改网络运行配置", self.open_network, configured=True))
+        self.settings_install = self.button("首次安装", self.setup, "primary", maintenance=True)
+        runtime.addWidget(self.settings_install)
+        repair = section_card(settings_layout, "维护与修复")
         self.retry_button = self.button("接续已初始化的安装并启动", lambda: self.action("retry_startup"),
                                         maintenance=True, configured=True)
-        self.pages[4].addWidget(self.retry_button)
+        repair.addWidget(self.retry_button)
         self.recheck_button = self.button("重新检查网页就绪", self.recheck_deployment, maintenance=True, configured=True)
-        self.pages[4].addWidget(self.recheck_button)
+        repair.addWidget(self.recheck_button)
         self.repair_acl_button = self.button("修复当前用户的数据访问权限", lambda: self.action("repair_data_permissions"),
                                              maintenance=True, configured=True)
-        self.pages[4].addWidget(self.repair_acl_button)
+        repair.addWidget(self.repair_acl_button)
+        repair.addWidget(self.button("检查运行环境", lambda: self.action("preflight"), maintenance=True, configured=True))
+        uninstall = section_card(settings_layout, "卸载管理")
+        uninstall.addWidget(note("卸载会停止后台服务。数据库、成果和备份保留，程序目录内的数据按原流程归档。"))
         self.uninstall_button = self.button("卸载后台服务并保留数据", lambda: self.action("uninstall"), "danger",
                                             maintenance=True, configured=True)
-        self.pages[4].addWidget(self.uninstall_button)
+        uninstall.addWidget(self.uninstall_button)
         self.retry_archive_button = self.button("重试归档", lambda: self.action("retry_archive"),
                                                 maintenance=True, configured=True)
-        self.pages[4].addWidget(self.retry_archive_button)
-        self.pages[4].addStretch()
+        uninstall.addWidget(self.retry_archive_button)
+        settings_layout.addStretch()
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.nav.currentRowChanged.connect(lambda row: self.scan_network() if row == 2 else None)
         self.nav.setCurrentRow(0)
+
+    @staticmethod
+    def scroll_panel(panel):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(panel)
+        return scroll
 
     def _tray(self):
         self.tray = QSystemTrayIcon(icon(), self)
@@ -386,6 +429,19 @@ class ServerConsole(QMainWindow):
     def finished(self, name, result):
         if self.closing:
             return
+        if name in {"network_scan", "setup_network"}:
+            self.network_inventory = result["adapters"]
+            self.network.render(result)
+            if self.pending_network_mode:
+                self.network.editor.mode.setCurrentIndex(self.network.editor.mode.findData(self.pending_network_mode))
+                self.pending_network_mode = None
+            self.active_task = None
+            self.update_controls()
+            if name == "setup_network":
+                QTimer.singleShot(0, self.setup)
+            else:
+                self.statusBar().showMessage("网络检查完成")
+            return
         if name == "status":
             self.status_pending = False
             if not self.active_task and not self.wizard_open:
@@ -418,6 +474,10 @@ class ServerConsole(QMainWindow):
         self.update_controls()
         if retry_archive:
             self.action("retry_archive")
+        elif name.startswith("network_"):
+            QMessageBox.information(self, "网络操作完成", str(result))
+            QTimer.singleShot(0, self.scan_network)
+            QTimer.singleShot(0, self.refresh)
         elif name not in {"preflight", "logs"} and not self.data_archived:
             QTimer.singleShot(0, self.refresh)
 
@@ -473,7 +533,9 @@ class ServerConsole(QMainWindow):
             self.web_card.set_state("尚未安装", "正式 Windows 后台服务")
             self.database_card.set_state("等待配置", "使用本机 PostgreSQL 17")
             self.backup_card.set_state("暂无备份", "完成安装后可立即备份")
-            self.network.setPlainText("尚未配置网站。检测到本机内网 IPv4：\n" + "\n".join(self.addresses))
+            self.url_label.setText("完成安装后显示访问地址")
+            self.url_hint.setText("尚未配置网络")
+            self.autostart_state.setText("开机自启 · 未确认")
             self.settings.setText(f"版本：{CONSOLE_VERSION}\n程序目录：{self.manager.home}\n\n请使用完整交付包。旧版数据接续需由维护人员先制定离线备份方案，本向导不会自动搬迁真实业务数据。")
             self.backup_details.setPlainText("尚未完成安装。完整备份包含 PostgreSQL 数据库和全部调查成果文件。")
         else:
@@ -484,7 +546,7 @@ class ServerConsole(QMainWindow):
             if self.archive_pending:
                 self.banner.setText(f"服务已移除，数据仍在原处。\n{config.data_root}\n可在“安装与设置”重试归档。")
             else:
-                self.banner.setText(result["readiness"])
+                self.banner.setText("上次网络变更尚待恢复。请打开网络访问查看当前状态。" if result.get("network_recovery") else result["readiness"])
             service_label = self.service_label(state)
             probes = [describe_probe(probe) for probe in result.get("probes", [])]
             web, db = probes or ("未执行", "未执行")
@@ -500,13 +562,18 @@ class ServerConsole(QMainWindow):
             self.database_card.set_state("连接正常" if connected else "未连接", f"{config.db_host}:{config.db_port}\n结构：" + ("当前版本" if revision and revision == database.get("head") else "未确认") , connected)
             backup = result["backup"]
             self.backup_card.set_state("历史备份待核对" if backup.get("legacy") else "已有完整备份" if backup else "暂无完整备份", backup.get("created_at", "建议在使用前创建第一份备份"), bool(backup) and not backup.get("legacy"))
-            urls = result["urls"]
-            self.url_label.setText(urls[0] if urls else config.local_url)
-            self.url_hint.setText("局域网候选地址 · 需其他电脑实测" if urls else "仅本机地址或尚无匹配的局域网地址")
+            addresses = access_addresses(config, self.addresses)
+            self.url_label.setText("\n".join(f"{LABELS[key]} · {address.splitlines()[0]}" for key, address in addresses.items()))
+            self.url_hint.setText("当前模式 · " + active_mode(config) +
+                                  (" · 外机可达性见网络检查" if "office" in addresses else ""))
             self.overview_detail.setText(f"版本 {CONSOLE_VERSION}   /   数据盘剩余 {result['disk']}   /   PostgreSQL 服务：{result['postgres_service']}\n环境检查：" + ("通过" if result["preflight"].get("ok") else "尚未执行或需处理"))
-            self.network.setPlainText(f"本机诊断\n{config.local_url}\n\n办公室候选地址（未证明其他电脑可达）\n" + ("\n".join(urls) or "暂无") + f"\n\n已有 HTTPS 地址\n{config.public_base_url or '未配置'} · {result['public']}\n\n控制台不改路由器和防火墙，不开放数据库端口。\n访问失败时，请维护人员核对 Web 端口与办公室网络隔离。\n办公室 HTTP 不加密，不得映射到公网。")
             self.backup_details.setPlainText(("最近完整备份\n" + backup["created_at"] + "\n" + backup["path"] if backup else "暂无经完成标识确认的完整备份。") + f"\n\n备份位置\n{config.data_root / 'backups'}\n\n立即备份会短暂停止本系统 Web 写入，完成后恢复原有运行状态。\n数据库备份与全部成果文件一起保存；失败不会显示为完成。\n恢复界面不在本轮范围内。")
-            self.settings.setText(f"{CONSOLE_VERSION}\n程序：{config.install_root}\n成果与备份：{config.data_root}\n运行配置：{config.config_file}\n服务账户：{state.get('account', '尚未确认')}\n\n修改配置前请先停止服务。数据库管理密码仅在创建新库时临时使用，不保存。")
+            self.settings.setText(f"{CONSOLE_VERSION}\n程序：{config.install_root}\n数据：{config.data_root}\n"
+                                  f"服务：{service_label} · {state.get('account', '账户未确认')}")
+            autostart = "未确认或未启用"
+            if state.get("automatic") and state.get("owned"):
+                autostart = "自动延迟启动" if state.get("delayed") else "自动启动"
+            self.autostart_state.setText("开机自启 · " + autostart)
             self.show_checks(result["preflight"])
         self.update_controls()
 
@@ -527,11 +594,21 @@ class ServerConsole(QMainWindow):
                     card.set_state("无法检查", message)
                 self.url_label.setText("访问地址未确认")
                 self.url_hint.clear()
-                self.network.setPlainText(message)
+                self.network.render({})
                 self.backup_details.setPlainText(message)
                 self.settings.setText(message)
                 self.overview_detail.clear()
                 self.update_controls()
+            return
+        if name in {"network_scan", "setup_network"}:
+            self.active_task = None
+            self.network.render({})
+            self.network.current.setText("无法检查当前网络。" + message)
+            self.update_controls()
+            if name == "setup_network":
+                self.network_inventory = []
+                QMessageBox.warning(self, "无法读取网卡", "仍可选择仅本机安装。" + message)
+                QTimer.singleShot(0, self.setup)
             return
         self.statusBar().showMessage(message)
         self.log_view.setPlainText(message)
@@ -552,6 +629,8 @@ class ServerConsole(QMainWindow):
             QMessageBox.warning(self, "操作未完成", message)
         self.active_task = None
         self.update_controls()
+        if name.startswith("network_"):
+            QTimer.singleShot(0, self.scan_network)
         QTimer.singleShot(0, self.refresh)
 
     def copy_url(self, checked=False, *, local=False, lan=False):
@@ -561,7 +640,8 @@ class ServerConsole(QMainWindow):
             elif lan:
                 value = "\n".join(self.last_status.get("urls", []))
             else:
-                value = self.url_label.text()
+                addresses = access_addresses(self.current, self.addresses)
+                value = next((addresses[key].splitlines()[0] for key in ("cross", "office", "local") if key in addresses), "")
             if value:
                 QApplication.clipboard().setText(value)
 
@@ -572,6 +652,58 @@ class ServerConsole(QMainWindow):
     def open_backups(self):
         if self.current:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.current.data_root / "backups")))
+
+    @staticmethod
+    def open_folder(path):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def open_network(self, mode=None):
+        if mode:
+            self.pending_network_mode = mode
+            self.network.editor.mode.setCurrentIndex(self.network.editor.mode.findData(mode))
+        if self.nav.currentRow() != 2:
+            self.nav.setCurrentRow(2)
+        elif mode:
+            self.scan_network()
+
+    def scan_network(self):
+        self.submit("network_scan", self.manager.network_status)
+
+    def apply_network(self, checked=False, *, repair=False):
+        config = self.network.snapshot.get("config")
+        if not config:
+            return
+        expected = network_snapshot(config)
+        try:
+            values = expected if repair else self.network.editor.values()
+        except ValueError as exc:
+            QMessageBox.warning(self, "请检查网络配置", str(exc))
+            return
+        message = (f"当前监听 {', '.join(config.listen_addresses)}:{config.web_port}\n"
+                   f"新配置 {'127.0.0.1' + (', ' + values['office_ip'] if values['office_ip'] else '')}:{values['web_port']}\n"
+                   f"允许 Host {values['allowed_hosts']}\n")
+        if values["router_wan"]:
+            message += f"跨办公室 {values['router_wan']}:{values['external_port']} · 授权网段 {values['upstream_subnet']}\n"
+        if values["network_firewall"]:
+            message += (f"专属规则 Windows {values['network_profile']} · 端口 TCP {values['web_port']} · "
+                        f"来源 {values['office_subnet']} {values['forward_source']}\n")
+        elif config.network_firewall or (repair and self.network.snapshot.get("rule_present")):
+            message += "将移除本安装的专属防火墙规则。\n"
+        message += "运行中的服务会短暂停止并重新验证就绪，其他网页用户将暂时断开。"
+        if QMessageBox.question(self, "确认网络变更", message, QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.No) == QMessageBox.Yes:
+            self.submit("network_apply", lambda: self.manager.apply_network(values, expected, repair=repair))
+
+    def recover_network(self):
+        if QMessageBox.question(self, "恢复网络设置", "恢复上次变更前的网络配置、专属防火墙规则及服务状态？",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.submit("network_recover", self.manager.recover_network)
+
+    def record_network(self, key):
+        args = self.network.verify_args(key)
+        if QMessageBox.question(self, "记录其他电脑验证", f"确认已在{LABELS[key]}的另一台电脑访问 {args[1]} 并打开工作页面？",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.submit("network_record", lambda: self.manager.record_network(*args))
 
     def action(self, name):
         if name == "open":
@@ -596,10 +728,13 @@ class ServerConsole(QMainWindow):
         if self.status_error:
             QMessageBox.warning(self, "无法读取安装配置", self.status_error)
             return
+        if self.network_inventory is None and isinstance(self.manager, ServerManager):
+            self.submit("setup_network", self.manager.network_status)
+            return
         self.wizard_open = True
         self.update_controls()
         self.timer.stop()
-        wizard = SetupWizard(self.manager.home, self.current, self.addresses, self)
+        wizard = SetupWizard(self.manager.home, self.current, self.network_inventory or (), self)
         accepted = wizard.exec() == QDialog.DialogCode.Accepted
         self.wizard_open = False
         if accepted:

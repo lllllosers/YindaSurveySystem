@@ -11,7 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from deployment.config import DeploymentConfig
 from deployment import installer
 from deployment.installer import DeploymentError, STEPS
-from server_setup import SetupWizard, network_values
+from server_setup import SetupWizard
+from deployment.network import Adapter, network_values
+
+
+OFFICE = Adapter("7e99934d-8f71-408e-a858-cd2a5c65b924", "办公室网卡", "192.168.1.20", 24,
+                 "192.168.1.1", "Dhcp", "Private", "物理网卡")
 
 
 def test_postgres_tools_without_registered_service_do_not_create_dependency(tmp_path, monkeypatch):
@@ -34,15 +39,15 @@ def test_default_wizard_hides_technical_fields_and_uses_flat_data(config, monkey
     app = QApplication.instance() or QApplication([])
     import server_setup
     monkeypatch.setattr(server_setup, "installation_status", lambda *a: {"installed": True, "pg_bin": "", "detail": "test PG17"})
-    wizard = SetupWizard(config.install_root, None, ["192.168.1.20"])
+    wizard = SetupWizard(config.install_root, None, [OFFICE])
     try:
         assert wizard.inputs["data_root"].text() == str(config.install_root / "data")
         assert wizard.inputs["db_name"].text() == "yinda_web_center"
         assert wizard.inputs["db_user"].text() == "yinda_web_user"
         assert len(wizard.inputs["db_password"].text()) >= 32
         assert all(not toggle.isChecked() and group.isHidden() for toggle, group in wizard.advanced_sections)
-        assert wizard.network_buttons["lan"].isChecked()
-        assert not wizard.network_buttons["public"].isEnabled()
+        assert wizard.network.mode.currentData() == "lan"
+        assert wizard.network.adapter.currentData() == OFFICE
         wizard.inputs["db_admin_password"].setText("temporary-manager-secret")
         wizard.inputs["admin_password"].setText("Pass1234")
         wizard.inputs["repeat_password"].setText("Pass1234")
@@ -61,10 +66,11 @@ def test_default_wizard_hides_technical_fields_and_uses_flat_data(config, monkey
 
 
 def test_network_modes_are_production_http_without_public_exposure():
-    assert network_values("local", ["192.168.1.20"]) == {"listen_host": "127.0.0.1", "allowed_hosts": "127.0.0.1,localhost"}
-    assert network_values("lan", ["192.168.1.20"])["listen_host"] == "0.0.0.0"
+    local = network_values("local", 8000)
+    assert local["listen_host"] == "127.0.0.1" and local["allowed_hosts"] == "127.0.0.1,localhost"
+    assert network_values("lan", 8000, OFFICE)["listen_host"] == "0.0.0.0"
     with pytest.raises(ValueError, match="HTTPS"):
-        network_values("public", [])
+        network_values("public", 8000)
 
 
 @pytest.mark.parametrize("layout", ["", "DATA_LAYOUT=legacy\n"])

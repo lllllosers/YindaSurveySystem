@@ -4,28 +4,23 @@ import secrets
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog,
     QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar,
-    QPushButton, QRadioButton, QScrollArea, QTextEdit, QVBoxLayout, QWidget, QWizard, QWizardPage)
+    QPushButton, QScrollArea, QTextEdit, QVBoxLayout, QWidget, QWizard, QWizardPage)
 
 from branding import PRODUCT_NAME, asset
 from deployment.config import DeploymentConfig, safe_error, validate_admin
 from deployment.installer import STEPS
 from deployment.postgres import installation_status
 from deployment.service import LEGACY_TASK_NOTICE
-
-
-def network_values(mode, addresses):
-    if mode == "public":
-        raise ValueError("公网访问需要先配置 HTTPS 入口，本安装向导不直接开放公网 HTTP。")
-    return {"listen_host": "127.0.0.1" if mode == "local" else "0.0.0.0",
-            "allowed_hosts": ",".join(dict.fromkeys(["127.0.0.1", "localhost", *(addresses if mode == "lan" else [])]))}
+from deployment.network import network_snapshot
+from console_network import NetworkEditor
 
 
 class SetupWizard(QWizard):
-    def __init__(self, home, current, addresses, parent=None):
+    def __init__(self, home, current, adapters, parent=None):
         super().__init__(parent)
-        self.current, self.addresses = current, addresses
+        self.current = current
         self.setWindowTitle(PRODUCT_NAME + " · 安装 Web Center")
         self.setWindowIcon(QIcon(str(asset("YindaWebCenter.ico"))))
         self.setWizardStyle(QWizard.ModernStyle)
@@ -117,7 +112,7 @@ class SetupWizard(QWizard):
         download = QPushButton("安装 PostgreSQL 17：打开官方下载页")
         download.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://www.postgresql.org/download/windows/")))
         form.addRow(download)
-        note(form, "尚未安装时，先运行 PostgreSQL 17 安装程序，记下安装时设置的管理密码，再返回此处。\n发现同名数据库或账号会停止安装，不覆盖或修改原密码。可选择接续，或请维护人员另建部署。")
+        note(form, "若提示数据库或账号重名，请保留原对象。确认是本系统已有安装时，从原程序目录接续。确需新建时使用未绑定的新程序和数据目录，并在高级设置填写未使用的专用名称。")
         inner = advanced(form)
         defaults = {"db_host": "127.0.0.1", "db_port": 5432, "db_name": "yinda_web_center", "db_user": "yinda_web_user",
                     "db_password": secrets.token_urlsafe(32), "pg_bin": detected.get("pg_bin", ""), "postgres_service_name": detected.get("service_name", "")}
@@ -126,23 +121,12 @@ class SetupWizard(QWizard):
             text(inner, key, label, getattr(current, key) if current else defaults[key], secret=key == "db_password", folder=key == "pg_bin")
         text(inner, "db_admin_username", "PostgreSQL 管理账号", "postgres")
         form = page("3 / 4   选择访问方式", "默认供办公室电脑使用，不修改路由器，也不会开放数据库端口。")
-        self.network_group = QButtonGroup(self)
-        self.network_buttons = {}
-        for label, value in (("仅本机访问", "local"), ("局域网访问（推荐）", "lan"), ("公网访问（需配置 HTTPS 后启用）", "public")):
-            radio = QRadioButton(label)
-            self.network_group.addButton(radio)
-            self.network_buttons[value] = radio
-            form.addRow(radio)
-        self.network_buttons["public"].setEnabled(False)
-        self.network_buttons["local" if current and current.listen_host == "127.0.0.1" else "lan"].setChecked(True)
-        note(form, "局域网模式会自动使用当前活动网卡地址，网站端口默认为 8000。\n办公室 HTTP 传输不加密，不能直接映射到公网。其他电脑能否访问仍需现场确认。")
-        inner = advanced(form)
-        text(inner, "web_port", "网站端口", current.web_port if current else 8000)
-        self.manual_network = QCheckBox("手动指定网络参数")
-        inner.addRow(self.manual_network)
-        values = network_values("lan", addresses)
-        for key, label in (("listen_host", "监听地址"), ("allowed_hosts", "允许的服务器地址"), ("public_base_url", "已有合法 HTTPS 地址（仅检查）")):
-            text(inner, key, label, getattr(current, key) if current else values.get(key, ""))
+        self.network = NetworkEditor(current, adapters)
+        form.addRow(self.network)
+        if current:
+            self.network.setEnabled(False)
+            note(form, "接续安装沿用当前网络配置。若需变更，完成接续后使用控制台“网络访问”。")
+        note(form, "其他电脑是否可达须现场验证。办公室 HTTP 仅在授权内网使用。")
         form = page("4 / 4   创建系统管理员", "这是登录 Web Center 的账号，与 PostgreSQL 的数据库账号完全不同。")
         text(form, "username", "创建系统管理员账号", "admin")
         text(form, "admin_password", "设置系统管理员密码", "", secret=True)
@@ -165,12 +149,12 @@ class SetupWizard(QWizard):
                 if not admin_password:
                     raise ValueError("请填写 PostgreSQL 安装时设置的管理密码。")
                 self.database_admin = {"username": admin_user, "password": admin_password, "create_dedicated": True}
-            if not self.manual_network.isChecked():
-                mode = "local" if self.network_buttons["local"].isChecked() else "lan"
-                values.update(network_values(mode, self.addresses))
+            values.update(network_snapshot(self.current) if self.current else self.network.values())
+            if self.current:
+                values["public_base_url"] = self.current.public_base_url
             for key in ("install_root", "data_root"):
                 values[key] = Path(values[key])
-            for key in ("db_port", "web_port"):
+            for key in ("db_port",):
                 values[key] = int(values[key])
             self.config = DeploymentConfig(**values)
             self.config.validate()

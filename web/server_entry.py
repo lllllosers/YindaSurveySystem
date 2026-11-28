@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 import ctypes
@@ -10,6 +10,7 @@ from ctypes import wintypes
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import threading
 
@@ -57,7 +58,7 @@ def serve(config) -> int:
         preflight(config)
         if not (settings.frontend_dist / "index.html").is_file():
             raise RuntimeError("缺少正式 Vue 页面。")
-        if not port_available(config.listen_host, config.web_port):
+        if not all(port_available(host, config.web_port) for host in config.listen_addresses):
             raise RuntimeError("监听端口已被其他程序占用。")
         class SecurityAttributes(ctypes.Structure):
             _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
@@ -78,6 +79,9 @@ def serve(config) -> int:
         if not stop:
             raise RuntimeError(f"无法创建服务停止事件，Windows 错误 {event_error}。")
         from app.main import app
+        if config.network_mode == "lan":
+            from deployment.network import OfficeSourceFilter
+            app = OfficeSourceFilter(app, config)
         logging_config = deepcopy(uvicorn.config.LOGGING_CONFIG)
         for formatter in logging_config["formatters"].values():
             formatter["fmt"] = "%(asctime)s " + formatter["fmt"]
@@ -92,7 +96,18 @@ def serve(config) -> int:
         watcher = threading.Thread(target=watch, daemon=True)
         watcher.start()
         try:
-            server.run()
+            with ExitStack() as sockets_stack:
+                sockets = None
+                if config.network_mode == "lan":
+                    sockets = []
+                    for host in config.listen_addresses:
+                        listener = sockets_stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                        if sys.platform == "win32":
+                            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                        listener.bind((host, config.web_port))
+                        listener.listen(2048)
+                        sockets.append(listener)
+                server.run(sockets=sockets)
         finally:
             finished.set()
             watcher.join(2)

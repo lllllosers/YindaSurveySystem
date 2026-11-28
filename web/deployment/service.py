@@ -316,7 +316,7 @@ class ServiceManager:
 
     def check_port(self):
         cfg = self.config
-        if not port_available(cfg.listen_host, cfg.web_port):
+        if not all(port_available(host, cfg.web_port) for host in cfg.listen_addresses):
             owner = self.port_owners()
             raise RuntimeError(f"Web 监听端口 {cfg.web_port} 已被占用或无法绑定。{owner}请在高级设置更换端口，或联系占用程序的管理员。")
 
@@ -352,10 +352,17 @@ class ServiceManager:
         wrapper = psutil.Process(state["pid"])
         if Path(wrapper.exe()) != self.wrapper:
             return None
-        addresses = {"0.0.0.0", "127.0.0.1" if self.config.listen_host == "0.0.0.0" else self.config.listen_host}
-        pids = {item.pid for item in psutil.net_connections(kind="tcp4")
-                if item.status == psutil.CONN_LISTEN and item.laddr.port == self.config.web_port
-                and item.laddr.ip in addresses}
+        addresses = set(self.config.listen_addresses)
+        if not self.config.network_mode:
+            addresses.add("0.0.0.0")
+            if self.config.listen_host == "0.0.0.0":
+                addresses.add("127.0.0.1")
+        listeners = [(item.laddr.ip, item.pid) for item in psutil.net_connections(kind="tcp4")
+                     if item.status == psutil.CONN_LISTEN and item.laddr.port == self.config.web_port
+                     and item.laddr.ip in addresses | {"0.0.0.0"}]
+        if self.config.network_mode and {ip for ip, _ in listeners} != addresses:
+            return None
+        pids = {pid for _, pid in listeners}
         if len(pids) != 1 or None in pids:
             return None
         listener = psutil.Process(pids.pop())
@@ -426,6 +433,12 @@ class ServiceManager:
                 time.sleep(0.5)
             else:
                 raise RuntimeError("SCM 尚未移除服务注册。请关闭 Windows 服务管理器后重试。")
+        if self.config.network_mode:
+            from deployment.windows_network import Firewall
+            try:
+                Firewall(self.config, self.server).write(None)
+            except (OSError, ValueError, RuntimeError):
+                raise RuntimeError("服务已移除，专属防火墙规则清理未确认。数据保留原处，请重新执行卸载。") from None
         return self._archive_data()
 
     def retry_archive(self):
@@ -514,6 +527,10 @@ class ServiceManager:
                 image = winreg.QueryValueEx(key, "ImagePath")[0].strip()
                 account = winreg.QueryValueEx(key, "ObjectName")[0]
                 startup = winreg.QueryValueEx(key, "Start")[0]
+                try:
+                    delayed = winreg.QueryValueEx(key, "DelayedAutostart")[0] == 1
+                except FileNotFoundError:
+                    delayed = False
         except FileNotFoundError:
             return {"state": "absent", "owned": False}
         # Only our exact registered wrapper may be controlled. No PID killing.
@@ -522,6 +539,7 @@ class ServiceManager:
         # queryex returns state, Win32 exit, service exit, checkpoint, wait hint and PID in that order.
         numbers = re.findall(r"^[^:\r\n]+:[ \t]*(0x[\da-fA-F]+|\d+)(?=\s|$)", result.stdout, re.MULTILINE)
         status = {"state": "unknown", "owned": owned, "account": account, "automatic": startup == 2,
+                  "delayed": startup == 2 and delayed,
                   "query_exit": result.returncode}
         if not result.returncode and len(numbers) >= 7:
             _, state, win32, service, _, _, pid = (int(value, 16 if value.startswith("0x") else 10)
@@ -636,7 +654,7 @@ class ServiceManager:
                 if action == "stop":
                     self.recover_residual()
                     for _ in range(10):
-                        if port_available(self.config.listen_host, self.config.web_port):
+                        if all(port_available(host, self.config.web_port) for host in self.config.listen_addresses):
                             return "服务已停止，监听端口已释放。"
                         time.sleep(0.5)
                     return f"本安装服务与后台进程已停止，端口 {self.config.web_port} 仍无法绑定。{self.port_owners()}"

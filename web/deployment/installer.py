@@ -131,6 +131,8 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
                 progress(stage, "notice", "安装日志未能写入，请核对数据目录权限。")
     try:
         emit(stage, "running")
+        if config.config_file.with_name("network-change.json").is_file():
+            raise RuntimeError("上次网络变更尚未恢复，请先到“网络访问”恢复原设置。")
         existing = config.prepare_save()
         if database_admin is not None and mode != "new":
             raise ValueError("接续已有部署时不能创建新库。")
@@ -139,6 +141,12 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
             validated = True
             raise RuntimeError("安装后台服务需要 Windows 管理员权限；请右键根目录主程序，选择“以管理员身份运行”后重试。")
         manager = ServiceManager(config)
+        adapters = []
+        if config.network_mode == "lan":
+            from deployment.network import validate_active
+            from deployment.windows_network import network_adapters
+            adapters = network_adapters()
+            validate_active(config, adapters)
         state = manager.status()
         if state["state"] not in {"absent", "stopped"}:
             raise RuntimeError("请先停止已有 Web 服务，再调整安装配置。")
@@ -155,11 +163,29 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
         config.save()
         write_state = True
         emit(stage, "complete", "程序位置与运行配置已确认。")
+        def install_service():
+            message = manager.install()
+            if config.network_firewall:
+                from deployment.windows_network import Firewall, rule_spec, same_rule
+                firewall = Firewall(config, manager.server)
+                previous = firewall.read()
+                specification = rule_spec(config, adapters)
+                if not same_rule(previous, specification):
+                    try:
+                        if not firewall.write(specification).get("active"):
+                            raise RuntimeError("Windows 未确认专属防火墙规则生效。")
+                    except Exception:
+                        firewall.write(previous)
+                        raise
+                elif not previous.get("active"):
+                    raise RuntimeError("专属防火墙规则未生效，请检查本机策略。")
+            return message
+
         operations = (
             ("postgres", lambda: manager.server_action("--postgres-check", payload=database_admin)),
             ("database", lambda: manager.server_action("--provision", payload=database_admin) if database_admin is not None else "使用指定的现有数据库，不创建或重置账号。"),
             ("initialize", lambda: manager.server_action("--initialize", payload={"mode": mode, "username": username, "password": password})),
-            ("install", manager.install), ("start", lambda: manager.control("start", verify=False)),
+            ("install", install_service), ("start", lambda: manager.control("start", verify=False)),
         )
         for stage, operation in operations:
             emit(stage, "running")

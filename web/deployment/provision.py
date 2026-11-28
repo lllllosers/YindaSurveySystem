@@ -58,7 +58,9 @@ def create_dedicated_database(config, credentials: dict) -> str:
                     return "本次部署的专用数据库已创建，未更改账号或已有内容。"
                 raise RuntimeError("上次创建未完成或名称不匹配。已保留进度，请维护人员核对；不会自动删除或覆盖任何对象。")
             if database or role:
-                raise RuntimeError("数据库或账号名称已存在，未作任何修改。请选择新的专用名称，或使用接续已有部署。")
+                conflicts = [name for exists, name in ((database, f"数据库 {config.db_name}"), (role, f"运行账号 {config.db_user}")) if exists]
+                raise RuntimeError("名称已存在：" + "、".join(conflicts) + "。原对象已保留。已有 Web 中心请从其原程序目录接续；"
+                                   "另建部署请使用未绑定的新程序和数据目录，并在高级设置指定新的专用库和账号。")
             progress = {"identity": identity, "phase": "creating"}
             atomic_write(progress_file, json.dumps(progress, ensure_ascii=False, indent=2))
             connection.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD {}").format(sql.Identifier(config.db_user), sql.Literal(config.db_password)))

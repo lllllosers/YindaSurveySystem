@@ -57,6 +57,16 @@ class DeploymentConfig:
     pg_bin: str = ""
     postgres_service_name: str = ""
     public_base_url: str = ""
+    network_mode: str = ""
+    network_adapter: str = ""
+    office_ip: str = ""
+    office_subnet: str = ""
+    router_wan: str = ""
+    external_port: int = 0
+    upstream_subnet: str = ""
+    forward_source: str = ""
+    network_firewall: str = ""
+    network_profile: str = ""
     data_layout: str = "flat"
     installation_id: str = ""
 
@@ -76,6 +86,10 @@ class DeploymentConfig:
     def local_url(self) -> str:
         host = "127.0.0.1" if self.listen_host == "0.0.0.0" else self.listen_host
         return f"http://{host}:{self.web_port}"
+
+    @property
+    def listen_addresses(self) -> tuple[str, ...]:
+        return ("127.0.0.1", self.office_ip) if self.network_mode == "lan" else (self.listen_host,)
 
     def validate(self) -> None:
         if not self.install_root.is_absolute() or not self.data_root.is_absolute():
@@ -118,6 +132,8 @@ class DeploymentConfig:
         hosts = {h.strip().lower() for h in self.allowed_hosts.split(",")}
         if "127.0.0.1" not in hosts or (self.listen_host != "0.0.0.0" and self.listen_host not in hosts):
             raise ValueError("允许的主机必须包含 127.0.0.1 及实际监听地址。")
+        from deployment.network import validate_network
+        validate_network(self)
 
     def require_installation_id(self) -> str:
         try:
@@ -182,8 +198,9 @@ class DeploymentConfig:
         kwargs = {k: values[k.upper()] for k in cls.__dataclass_fields__ if k.upper() in values}
         kwargs["install_root"] = Path(kwargs["install_root"])
         kwargs["data_root"] = Path(kwargs["data_root"])
-        for key in ("db_port", "web_port"):
-            kwargs[key] = int(kwargs[key])
+        for key in ("db_port", "web_port", "external_port"):
+            if key in kwargs:
+                kwargs[key] = int(kwargs[key])
         result = cls(**kwargs)
         result.validate()
         result.require_installation_id()

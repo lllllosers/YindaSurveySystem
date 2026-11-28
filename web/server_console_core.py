@@ -8,7 +8,7 @@ import shutil
 import sys
 
 from deployment.config import DeploymentConfig, atomic_write, safe_error
-from deployment.service import ServiceManager, lan_ipv4, probe_health, run
+from deployment.service import ServiceManager, lan_ipv4, probe_health, probe_installation_health, run
 from deployment.windows_lock import exclusive_maintenance
 from branding import product_version
 
@@ -46,6 +46,13 @@ class ServerManager:
             raise RuntimeError("请先完成首次安装。")
         return config
 
+    def stable_config(self) -> DeploymentConfig:
+        from deployment.network_change import journal_path
+        config = self.require_config()
+        if journal_path(config).is_file():
+            raise RuntimeError("上次网络变更尚未恢复，请先到“网络访问”恢复原设置。")
+        return config
+
     def _log(self, message: str, name: str = "operations") -> None:
         config = self.config
         if config:
@@ -57,7 +64,8 @@ class ServerManager:
     @exclusive_maintenance
     def _control(self, action: str) -> str:
         try:
-            message = ServiceManager(self.require_config()).control(action)
+            config = self.require_config() if action == "stop" else self.stable_config()
+            message = ServiceManager(config).control(action)
             self._log(message)
             return message
         except Exception as exc:
@@ -79,7 +87,7 @@ class ServerManager:
     @exclusive_maintenance
     def install(self):
         try:
-            return ServiceManager(self.require_config()).install()
+            return ServiceManager(self.stable_config()).install()
         except Exception as exc:
             try:
                 self._log(safe_error(exc))
@@ -89,15 +97,15 @@ class ServerManager:
 
     @exclusive_maintenance
     def uninstall(self):
-        return ServiceManager(self.require_config()).uninstall()
+        return ServiceManager(self.stable_config()).uninstall()
 
     @exclusive_maintenance
     def retry_archive(self):
-        return ServiceManager(self.require_config()).retry_archive()
+        return ServiceManager(self.stable_config()).retry_archive()
 
     @exclusive_maintenance
     def repair_data_permissions(self):
-        manager = ServiceManager(self.require_config())
+        manager = ServiceManager(self.stable_config())
         state = manager.status()
         if state["state"] != "absent" and not state["owned"]:
             raise RuntimeError("当前服务属于其他安装目录，请从对应目录运行控制台。")
@@ -110,7 +118,7 @@ class ServerManager:
 
     @exclusive_maintenance
     def retry_startup(self):
-        manager = ServiceManager(self.require_config())
+        manager = ServiceManager(self.stable_config())
         try:
             status = manager.status()
             if status["state"] == "running" and status["owned"]:
@@ -130,7 +138,7 @@ class ServerManager:
 
     @exclusive_maintenance
     def install_autostart(self):
-        message = ServiceManager(self.require_config()).install_autostart()
+        message = ServiceManager(self.stable_config()).install_autostart()
         self._log(message)
         return message
 
@@ -146,7 +154,7 @@ class ServerManager:
     @exclusive_maintenance
     def backup(self) -> str:
         """Quiesce Web writes while dumping DB and copying its referenced files."""
-        config = self.require_config()
+        config = self.stable_config()
         manager = ServiceManager(config)
         state = manager.status()
         if not state["owned"] or state["state"] not in {"running", "stopped"}:
@@ -211,6 +219,7 @@ class ServerManager:
         result.update(service=readiness["service"], web=readiness["ready"], readiness=readiness["reason"],
             probes=readiness.get("probes", []),
             backup=self.backup_status(config), urls=self.access_urls(config, result["addresses"]))
+        result["network_recovery"] = config.config_file.with_name("network-change.json").is_file()
         try:
             result["database"] = json.loads(manager.server_action("--status"))
         except Exception as exc:
@@ -232,8 +241,8 @@ class ServerManager:
 
     @staticmethod
     def access_urls(config, addresses):
-        hosts = {h.strip() for h in config.allowed_hosts.split(",")}
-        return [f"http://{ip}:{config.web_port}" for ip in addresses if ip in hosts and config.listen_host in {"0.0.0.0", ip}]
+        from deployment.network import access_addresses
+        return access_addresses(config, addresses).get("office", "").splitlines()
 
     def logs(self, name: str) -> str:
         root = self.require_config().data_root / "logs"
@@ -241,3 +250,76 @@ class ServerManager:
             return tail(root / f"{name}.log")
         files = sorted((p for p in root.glob("*.log") if p.stem not in {"operations", "preflight", "backup", "install", "startup-probes"}), key=lambda p: p.stat().st_mtime, reverse=True)[:3]
         return "\n\n".join(p.name + "\n" + tail(p) for p in files) or "暂无服务日志。"
+
+    def network_status(self):
+        from deployment.network import access_addresses, matching_adapter, verification_key
+        from deployment.network_change import journal_path
+        from deployment.windows_network import Firewall, network_adapters, rule_spec, same_rule
+        import psutil
+
+        adapters = network_adapters()
+        config = self.config
+        result = {"adapters": adapters, "config": config}
+        if not config:
+            return result
+        manager = ServiceManager(config)
+        result.update(addresses=access_addresses(config, [adapter.address for adapter in adapters]),
+                      stale=config.network_mode == "lan" and not matching_adapter(config, adapters),
+                      recovery=journal_path(config).is_file())
+        try:
+            result["sockets"] = sorted({f"{item.laddr.ip}:{item.laddr.port}" for item in psutil.net_connections(kind="tcp4")
+                                        if item.status == psutil.CONN_LISTEN and item.laddr.port == config.web_port})
+        except (OSError, psutil.Error):
+            result["sockets"] = None
+        health = manager.check_readiness()
+        result["service"] = health["service"]
+        result["local_ok"] = all(probe["ok"] for probe in (health["probes"] or probe_installation_health(config)))
+        try:
+            actual = Firewall(config, manager.server).read()
+            expected = rule_spec(config, adapters) if config.network_firewall else None
+            result["firewall"] = (("发现未启用配置的本安装专属规则" if actual else "未配置本安装专属规则") if not config.network_firewall else
+                                  "专属规则已匹配且在 Windows 活动策略中" if same_rule(actual, expected) and actual.get("active") else
+                                  "专属规则缺失、范围不符或 Windows 未确认生效")
+            result["rule_present"] = actual is not None
+        except (OSError, ValueError, RuntimeError) as exc:
+            result["firewall"] = "无法确认专属规则。" + safe_error(exc)
+        result["verification"] = {}
+        record_path = config.config_file.with_name("network-verification.json")
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            if record.get("key") == verification_key(config, adapters):
+                result["verification"] = record.get("checks", {})
+        except (OSError, ValueError, AttributeError):
+            pass  # An unreadable optional verification record does not establish access.
+        return result
+
+    @exclusive_maintenance
+    def apply_network(self, values, expected, *, repair=False):
+        from deployment.network_change import apply_network
+        return apply_network(self.require_config(), values, expected, repair=repair)
+
+    @exclusive_maintenance
+    def recover_network(self):
+        from deployment.network_change import restore_network
+        return restore_network(self.require_config())
+
+    @exclusive_maintenance
+    def record_network(self, kind, address, expected_key):
+        from deployment.network import access_addresses, verification_key
+        from deployment.network_change import journal_path
+        from deployment.windows_network import network_adapters
+        config = self.require_config()
+        if journal_path(config).is_file():
+            raise RuntimeError("网络配置尚待恢复，暂不能记录外机可达性。")
+        adapters = network_adapters()
+        key = verification_key(config, adapters)
+        addresses = access_addresses(config, [adapter.address for adapter in adapters])
+        if kind not in {"office", "cross"} or addresses.get(kind) != address or "\n" in address or key != expected_key:
+            raise ValueError("网络配置或网卡已变化，请刷新后重新在其他电脑验证。")
+        path = config.config_file.with_name("network-verification.json")
+        record = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if record.get("key") != key:
+            record = {"key": key, "checks": {}}
+        record["checks"][kind] = {"address": address, "time": datetime.now().astimezone().isoformat()}
+        atomic_write(path, json.dumps(record, ensure_ascii=False))
+        return "已保存人工验证记录。"
