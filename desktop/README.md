@@ -23,6 +23,8 @@ desktop\.venv\Scripts\python.exe run_tests.py shared
 
 ## 构建与维护
 
+构建体系整理已完成，R05–R08 已通过独立复审。在真实 Windows 隔离环境完成了完整包构建与启动，以及 V1.2.1 → V1.2.2 验证升级。本次未执行正式发布模式或真实生产升级。Desktop 后续按实际生产缺陷和兼容需求维护。 [独立复审基线](https://github.com/lllllosers/YindaSurveySystem/commit/e382cffba2cc1bce719cf54774073f8c286ed705)
+
 使用桌面端 Windows x64 Python 3.12 虚拟环境。从仓库根执行以下示例，验证目录每次取新路径：
 
 ```powershell
