@@ -1,5 +1,22 @@
 # Web Windows 候选包验收记录
 
+## 2026-11-28 03-A 正式验收
+
+负责人认可 03-A-R1 的独立源码复审结论 **PASS**。R05、R06、R07 已关闭，本地工程卫生验收通过。五个拒绝访问的历史 pytest 目录保留原位，作为非阻断本地遗留项。
+
+已复审并用于构建的源码提交为 `e635babe519979fadae99f5537040cc9c8c8e114`。本地 Windows x64 工程验证包为 `web/release/web-center-windows/20261128-142218-345022/YindaWebCenter-Windows-x64-03A-R1-verification-e635bab.zip`，大小 87,667,184 字节。SHA-256 为 `40babf696b7d984a6359abf4e28aebb43e6b6696216497e2320b1954c0a85091`。同目录留存 `build-manifest.json` 和 `SHA256SUMS.txt`。
+
+| 检查 | 03-A-R1 验证结果 |
+| --- | --- |
+| 源码回归 | Web 全量 148 项、定向回归 26 项、Shared 56 项、前端 28 项通过。开发预检和前端构建通过。隔离 PostgreSQL 17 从空库迁移至 `20261024_0214`。 |
+| 冻结资源 | 两个 EXE 内置烟测通过，逐项校验 967 个 manifest 文件。正式附表合同版本为 `2026-09-v1.2.0`，原始文件 SHA-256 为 `135ba6d386f8d4c5c39d1ad6cc92caa89d6f360cf1d6a4c50c83e50e2c5f008f`。隔离副本缺少合同资源时，后台 EXE 烟测按预期失败。 |
+| 冻结运行 | 隔离运行 16 项通过，含新任务下发及下载、Desktop SQLite 历史任务重建及下载、Shared 读取两个 `.ydtask` 并核验协议 3.0 和 14 类附表、14 类 Excel 原表导出。后台 EXE 在缺少正式数据根、flat 布局或安装 UUID 时拒绝运行。 |
+| 源码控制台 | Windows 上经实际 BAT 启动退出成功。缺少 Python 解释器或 PySide6 时显示提示并返回失败。 |
+
+本机运行证据保存在 `.test-runtime/03-a-r1-validation/`，包括全量与定向回归日志、构建日志、ZIP 校验记录、`acceptance.json` 和两份合成任务包。
+
+R01 基础实现已通过源码审查，真实 SCM、LocalService、注销、重启自启及其他电脑访问在 04 阶段验收。R02 备份停写和恢复就绪、R03 访问权限、R04 卸载和归档仍属后续运维阶段。Web 生产发布等待负责人另行放行。[Windows 实机验收步骤](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md)
+
 ## 2026-11-20 源码控制台刷新与归档复测
 
 候选包 20261120-202349-561947 的 manifest 对应 b51983b，登记 979 个文件，ZIP SHA-256 为 cdcb12dc88aae0d12d899d5563b52d5f6cd26dad76a7756837d232e479a2576d。回归原始日志为 .test-runtime/nov20-frozen-mcilr9xa/console-nov20-tests.log，冻结窗口事件位于 .test-runtime/nov20-frozen-mcilr9xa/refresh-events.jsonl。

@@ -18,6 +18,6 @@
 
 Desktop 构建体系已完成整理和独立复审，V1.2.2 继续作为当前正式生产版本。Desktop 转入日常生产维护，按实际缺陷和兼容需求安排改动。
 
-Web 的 03-A 工作在 `refactor/web-deployment-foundation` 收敛 Windows 部署入口、flat 数据布局和 R01 安装实例就绪检查。独立源码审查与 04 阶段 Windows 实机验收按 [Web 后续工作](web/README.md#后续工作)推进。
+Web 的 03-A 已正式验收，收敛了 Windows 部署入口、flat 数据布局和安装实例就绪检查。R05–R07 已关闭，R01 基础实现通过源码审查，Windows 实机验证列入 04 阶段。下一项开发计划为 03-B，等待授权。[Web 后续工作](web/README.md#后续工作)
 
 构建输入、交付物、测试环境和临时文件的保留口径见[构建输入与产物管理](docs/architecture/BUILD_INPUTS.md)。
