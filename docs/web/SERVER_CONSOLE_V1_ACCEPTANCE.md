@@ -2,7 +2,16 @@
 
 ## 03-B 控制台完善与可用部署
 
-试用 ZIP 的 manifest 记录 `channel=trial`、源码提交和文件哈希。开发机隔离验证以冻结运行记录、控制台实际截图和浏览器操作证据为准。03-C 由负责人按 [实机验收步骤](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md) 安装和试用，核实真实 SCM、LocalService、停止及重启、关闭控制台后继续运行、注销、开机自启和办公室客户端访问。开发机的独立后端进程及 SCM 测试替身仅用于隔离验证。
+2026-11-28 试用 ZIP 的构建源码为 `13f4a83de5aa29a0099733bd418b97276180f2a2`。本地 ZIP 为 `web/release/web-center-windows/20261128-150339-093080/YindaWebCenter-Windows-x64-trial-13f4a83d.zip`，大小 87,669,457 字节，SHA-256 为 `98f25c82658d9639aa7118d8f1a5b46ba01004c58a04e87e076c769bd9e4e31c`。同目录保留 `build-manifest.json` 和 `SHA256SUMS.txt`。
+
+| 检查 | 开发机验证结果 |
+| --- | --- |
+| 源码及构建 | Web 后端全量 150 项、Shared 56 项、前端 28 项通过。前端正式构建、Windows x64 冻结构建和两 EXE 内置烟测通过。逐项校验 967 个 manifest 文件。 |
+| 冻结运行 | 隔离 PostgreSQL 17 上 18 项通过。空库初始化、迁移、健康检查、新任务下发和下载、合成 Desktop 历史 SQLite 重建、Shared 核验两份协议 3.0 任务包及 14 类附表、14 类 Excel 原表导出均有运行记录。验证了配置缺失拒绝运行、重复启动拒绝、独立后端停启及数据保留。后台运行期间拒绝备份，停止后备份包含项目表和两份哈希一致的任务文件。 |
+| 原生控制台 | Windows Qt 首页、首次安装向导及已配置安装状态已截图。监听地址选择覆盖仅本机及本机检测到的局域网地址。开发机无管理员权限，状态截图未注册 Web Windows 服务。 |
+| 浏览器 | Chrome 登录后打开工作首页和其余九个业务页，核对页面 API 响应。通过界面创建合成项目和调查批次并退出登录。停止冻结后端后本机 HTTP 无法连接，重启后重新登录仍能看到该项目和批次。 |
+
+本机验收证据位于 `.test-runtime/03-b-validation/evidence/`。03-C 由负责人按实机验收步骤安装和试用，核实 SCM 注册、LocalService、停止及重启、备份后恢复服务、关闭控制台后继续运行、注销、开机自启和其他电脑的局域网访问。开发机的独立后端进程及 SCM 测试替身仅用于隔离验证。[Windows 实机验收步骤](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md)
 
 ## 2026-11-28 03-A 正式验收
 
