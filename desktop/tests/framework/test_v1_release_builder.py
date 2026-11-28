@@ -1,6 +1,7 @@
 
 from pathlib import Path
 import runpy
+import subprocess
 import zipfile
 
 import pytest
@@ -65,15 +66,59 @@ def test_source_identity_and_working_tree_guards(builder, monkeypatch):
         builder.check_git_state(head[:7], "verification")
 
 
-def test_release_requires_authorization_and_cannot_reproduce_an_existing_tag(builder, monkeypatch):
+def test_release_requires_authorization(builder):
     info = {"version": "12.4.0", "stage": "正式版"}
-    monkeypatch.setattr(builder, "git", lambda *args: "v12.4.0")
     with pytest.raises(RuntimeError, match="authorization"):
         builder.check_build_authorization("release", info, False, None, False)
     with pytest.raises(RuntimeError, match="fresh tests"):
         builder.check_build_authorization("release", info, True, DESKTOP / "README.md", True)
-    with pytest.raises(RuntimeError, match="already exists"):
+
+
+@pytest.mark.parametrize("tag", ["v12.4.0", "desktop-v12.4.0"])
+@pytest.mark.parametrize("location", ["local", "remote"])
+def test_release_rejects_both_formal_tag_names(builder, monkeypatch, tag, location):
+    def fake_git(*args):
+        if args[0] == "tag":
+            assert args == ("tag", "--list", "v12.4.0", "desktop-v12.4.0")
+            return tag if location == "local" else ""
+        assert location == "remote"
+        assert args[:5] == ("ls-remote", "--exit-code", "--refs", "--tags", "origin")
+        assert set(args[5:]) == {"refs/tags/v12.4.0", "refs/tags/desktop-v12.4.0"}
+        return f"{'a' * 40}\trefs/tags/{tag}"
+
+    monkeypatch.setattr(builder, "git", fake_git)
+    info = {"version": "12.4.0", "stage": "正式版"}
+    with pytest.raises(RuntimeError, match=f"exists {('locally' if location == 'local' else 'on origin')}"):
         builder.check_build_authorization("release", info, True, DESKTOP / "README.md", False)
+
+
+@pytest.mark.parametrize("error", [
+    subprocess.CalledProcessError(128, "git"),
+    subprocess.CalledProcessError(2, "git", stderr="remote rejected the query"),
+    subprocess.TimeoutExpired("git", 30),
+])
+def test_formal_tag_check_fails_closed_without_remote_confirmation(builder, monkeypatch, error):
+    def fake_git(*args):
+        if args[0] == "tag":
+            return ""
+        raise error
+
+    monkeypatch.setattr(builder, "git", fake_git)
+    info = {"version": "12.4.0", "stage": "正式版"}
+    with pytest.raises(RuntimeError, match="Unable to confirm"):
+        builder.check_build_authorization("release", info, True, DESKTOP / "README.md", False)
+    for kind in ("verification", "candidate"):
+        assert builder.check_build_authorization(kind, info, False, None, False) is None
+
+
+def test_formal_tag_check_distinguishes_confirmed_absence(builder, monkeypatch):
+    def fake_git(*args):
+        if args[0] == "tag":
+            return ""
+        raise subprocess.CalledProcessError(2, "git", output="", stderr="")
+
+    monkeypatch.setattr(builder, "git", fake_git)
+    builder.check_formal_release_identity("12.4.0")
 
 
 def test_zip_and_output_conflict_protect_originals(builder, tmp_path):

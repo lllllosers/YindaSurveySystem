@@ -35,6 +35,6 @@ desktop\build_update_package.bat --from-version 1.2.1 --to-version 1.2.2 --sourc
 
 `src/version.py` 定义目标程序版本。完整包校验指定的完整 Git 提交、工作区、依赖和模板，写入构建类别、完整提交和 EXE SHA-256。默认执行 Desktop 和 Shared 回归。验证和候选构建可用 `--reuse-tests` 复用同提交的完整回归证据。仅验证构建允许排除未暂存的编辑器设置，候选和交付构建要求干净工作区。
 
-`verification` 用于隔离验证，`candidate` 用于验收，`release` 只用于已获授权的新版本打包。后者要求 `--authorize-release`、干净源码、当次完整回归及 `--release-notes` 指定的已提交 Markdown 交付说明。说明须标明版本、适用升级路径、兼容性与验收依据。已存在同版正式 Tag 时拒绝重做交付包。授权参数记录操作者选择，发布仍需独立审查和负责人放行。各类构建输出均使用新目录，正式旧版本从 GitHub Release 获取。
+`verification` 用于隔离验证，`candidate` 用于验收，`release` 只用于已获授权的新版本打包。后者要求 `--authorize-release`、干净源码、当次完整回归及 `--release-notes` 指定的已提交 Markdown 交付说明。说明须标明版本、适用升级路径、兼容性与验收依据。正式打包会核对本地和 origin 的 `vX.Y.Z`、`desktop-vX.Y.Z`。任一同版正式 Tag 已存在，或 origin 不能确认时停止。授权参数记录操作者选择，发布仍需独立审查和负责人放行。各类构建输出均使用新目录，正式旧版本从 GitHub Release 获取。
 
-升级包校验完整包身份并绑定单一来源/目标版本。执行前应退出所有 Desktop 进程，在安装目录外解压并核对 SHA-256。升级器校验 payload 和完整 local_data 备份后替换程序。程序回滚与已迁移 SQLite 的恢复分别验证，后者按目标版本说明执行。构建环境、正式产物及证据按[产物管理](../docs/architecture/BUILD_INPUTS.md)保留。
+升级包使用完整包原 ZIP 中的 `FULL_MANIFEST.sha256` 校验解压目录的全部文件，再绑定单一来源/目标版本。构建升级包时，将原始完整 ZIP 和 `.sha256.txt` 保留在解压目录旁。两份文件须来自同一次可信构建。执行升级前退出所有 Desktop 进程，在安装目录外解压并核对升级 ZIP 的 SHA-256。升级器复核目标安装身份，并对照备份前的快照验证 `local_data` 源目录及备份的完整文件集合和内容，再替换程序。升级期间不得启动 Desktop。升级锁只协调升级器，旧版应用仍可启动，停写检查和前后快照不能排除所有瞬时并发。程序回滚与已迁移 SQLite 的恢复分别验证，后者按目标版本说明执行。构建环境、正式产物及证据按[产物管理](../docs/architecture/BUILD_INPUTS.md)保留。

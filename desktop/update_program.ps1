@@ -7,11 +7,14 @@ $TargetVersion = '@TARGET_VERSION@'
 $PackageKind = '@PACKAGE_KIND@'
 $ExpectedCommit = '@TARGET_COMMIT@'
 $ExpectedExe = '@TARGET_EXE_SHA256@'
+$ManifestName = '@MANIFEST_NAME@'
+$ExpectedManifest = '@MANIFEST_SHA256@'
+$RequiredPackageFiles = @(@REQUIRED_FILES@)
 $VersionPair = "V{0}_to_V{1}" -f $SourceVersion, $TargetVersion
 $PackageRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PayloadDir = Join-Path $PackageRoot "update_payload"
-$ManifestPath = Join-Path $PackageRoot "UPDATE_MANIFEST.sha256"
-$ProgramEntries = @("YindaSurveySystem.exe", "RELEASE_INFO.txt", "_internal", "templates", "README.md", "RELEASE_NOTES.md")
+$ManifestPath = Join-Path $PayloadDir $ManifestName
+$ProgramEntries = @(@PROGRAM_ENTRIES@)
 $RuntimeNames = @("local_data", "data", "backup", "backups", "upgrade_backups", "storage")
 $Lock = $null
 
@@ -91,24 +94,25 @@ function Assert-PayloadFiles {
 function Read-PayloadManifest {
     Write-Step "校验升级包完整性"
     Assert-NoLinks $ManifestPath
+    if ((Get-FileHash -LiteralPath $ManifestPath -Algorithm SHA256).Hash -ne $ExpectedManifest) {
+        throw "升级包清单与原始完整包不一致。"
+    }
     $manifest = @{}
     foreach ($line in Get-Content -LiteralPath $ManifestPath -Encoding UTF8) {
         $parts = $line -split "\x09", 2
-        if ($parts.Count -ne 2 -or $parts[0] -notmatch '^[a-f0-9]{64}$' -or $parts[1] -notmatch '^update_payload/(.+)$') {
+        if ($parts.Count -ne 2 -or $parts[0] -cnotmatch '^[a-f0-9]{64}$') {
             throw "升级包校验清单格式无效。"
         }
-        $relative = $Matches[1]
+        $relative = $parts[1]
         $components = $relative -split '/'
         if (@($components | Where-Object { $_ -eq "" -or $_ -in @(".", "..") -or $_ -match '[. ]$|[\x00-\x1f\\:*?"<>|]' }).Count -gt 0) {
             throw ("升级包路径非法：" + $relative)
         }
         $manifest.Add($relative, $parts[0])
     }
-    foreach ($required in @("YindaSurveySystem.exe", "RELEASE_INFO.txt", "README.md", "_internal/sqlite3.dll")) {
+    $manifest.Add($ManifestName, $ExpectedManifest)
+    foreach ($required in $RequiredPackageFiles) {
         if (-not $manifest.ContainsKey($required)) { throw ("升级包缺少必要文件：" + $required) }
-    }
-    if (@($manifest.Keys | Where-Object { $_ -like 'templates/excel/*.xlsx' }).Count -eq 0) {
-        throw "升级包缺少正式 Excel 模板。"
     }
     Assert-PayloadFiles $PayloadDir $manifest $true
     if (
@@ -141,23 +145,70 @@ function Assert-ProgramStopped {
     }
 }
 
-function Assert-DataBackup {
-    param([string]$Source, [string]$Backup)
-    $original = Get-Tree $Source $false
-    Copy-Item -LiteralPath $Source -Destination $Backup -Recurse -Force
-    $copied = Get-Tree $Backup $false
-    if ($copied.Count -ne $original.Count) { throw "local_data 备份不完整，升级已停止。" }
-    foreach ($name in $original.Keys) {
-        if (-not $copied.ContainsKey($name) -or $original[$name].PSIsContainer -ne $copied[$name].PSIsContainer) {
-            throw ("local_data 备份缺项：" + $name)
-        }
-        if (-not $original[$name].PSIsContainer) {
-            $hash = (Get-FileHash -LiteralPath $original[$name].FullName -Algorithm SHA256).Hash
-            if ($hash -ne (Get-FileHash -LiteralPath $copied[$name].FullName -Algorithm SHA256).Hash) {
-                throw ("local_data 备份校验失败：" + $name)
-            }
+function Get-InstallIdentity {
+    param([string]$Directory)
+    Assert-NoLinks $Directory
+    $exe = Join-Path $Directory "YindaSurveySystem.exe"
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        throw "所选目录不是有效的引大调查系统安装目录。"
+    }
+    Assert-NoLinks $exe
+    $currentVersion = Get-ReleaseValue $Directory "Version"
+    if ($currentVersion -cne "V$SourceVersion") {
+        throw "本升级包仅支持 V$SourceVersion -> V$TargetVersion。当前目录识别版本：$currentVersion"
+    }
+    $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+    $declaredHash = Get-ReleaseValue $Directory "ExecutableSHA256"
+    if ($null -ne $declaredHash -and $declaredHash -ne $exeHash) {
+        throw "现有安装的 EXE 与其发布身份不一致。"
+    }
+    $info = Join-Path $Directory "RELEASE_INFO.txt"
+    $infoHash = (Get-FileHash -LiteralPath $info -Algorithm SHA256).Hash
+    return "$currentVersion|$infoHash|$exeHash"
+}
+
+function Get-DataSnapshot {
+    param([string]$Root)
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
+        throw "local_data 不是目录或已消失，升级已停止。"
+    }
+    $tree = Get-Tree $Root $false
+    $snapshot = @{}
+    foreach ($name in $tree.Keys) {
+        $item = $tree[$name]
+        $snapshot.Add($name, $(if ($item.PSIsContainer) { "directory" } else {
+            (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+        }))
+    }
+    return $snapshot
+}
+
+function Assert-DataSnapshot {
+    param([hashtable]$Before, [hashtable]$After, [string]$Label)
+    if ($Before.Count -ne $After.Count) {
+        throw "$Label 文件集合变化，升级已停止。"
+    }
+    foreach ($name in $Before.Keys) {
+        if (-not $After.ContainsKey($name) -or $Before[$name] -ne $After[$name]) {
+            throw ("$Label 内容变化，升级已停止：" + $name)
         }
     }
+}
+
+function Backup-Data {
+    param([string]$Source, [string]$Backup)
+    Assert-ProgramStopped
+    $hadData = Test-Path -LiteralPath $Source
+    if ($hadData) {
+        $before = Get-DataSnapshot $Source
+        Copy-Item -LiteralPath $Source -Destination $Backup -Recurse -Force
+        Assert-DataSnapshot $before (Get-DataSnapshot $Backup) "local_data 备份"
+        Assert-DataSnapshot $before (Get-DataSnapshot $Source) "local_data 源目录"
+    }
+    elseif (Test-Path -LiteralPath $Source) {
+        throw "local_data 在备份期间出现，升级已停止。"
+    }
+    Assert-ProgramStopped
 }
 
 function Restore-ProgramFiles {
@@ -168,6 +219,7 @@ function Restore-ProgramFiles {
         try {
             $destination = Join-Path $InstallDir $name
             if (Test-Path -LiteralPath $destination) {
+                Assert-NoLinks $destination
                 Remove-Item -LiteralPath $destination -Recurse -Force
             }
         }
@@ -189,6 +241,7 @@ function Restore-ProgramFiles {
 
 try {
     Write-Host "引大调查系统 V$SourceVersion -> V$TargetVersion 安全升级程序 ($PackageKind)"
+    Write-Host "升级期间请勿启动 Desktop。升级锁只协调升级器，不能阻止旧版 Desktop 启动。"
     $manifest = Read-PayloadManifest
     Assert-ProgramStopped
     if ([string]::IsNullOrWhiteSpace($TargetDir)) { $TargetDir = Select-InstallDirectory }
@@ -198,18 +251,15 @@ try {
         $TargetDir.StartsWith($PackageRoot + '\', [StringComparison]::OrdinalIgnoreCase) -or
         $PackageRoot.StartsWith($TargetDir + '\', [StringComparison]::OrdinalIgnoreCase)
     ) { throw "请将升级包解压到安装目录之外的独立文件夹。" }
-    Assert-NoLinks $TargetDir
-    if (-not (Test-Path -LiteralPath (Join-Path $TargetDir "YindaSurveySystem.exe") -PathType Leaf)) {
-        throw "所选目录不是有效的引大调查系统安装目录。"
-    }
-    $currentVersion = Get-ReleaseValue $TargetDir "Version"
-    if ($currentVersion -cne "V$SourceVersion") {
-        throw "本升级包仅支持 V$SourceVersion -> V$TargetVersion。当前目录识别版本：$currentVersion"
-    }
+    $installIdentity = Get-InstallIdentity $TargetDir
     $Lock = New-Object System.IO.FileStream(
         (Join-Path $TargetDir ".yinda-update.lock"), [IO.FileMode]::CreateNew,
         [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose
     )
+    if ((Get-InstallIdentity $TargetDir) -cne $installIdentity) {
+        throw "取得升级锁后发现目标安装身份变化，升级已停止。"
+    }
+    Assert-ProgramStopped
     $payloadItems = @(Get-ChildItem -LiteralPath $PayloadDir -Force)
     foreach ($item in $payloadItems) {
         $destination = Join-Path $TargetDir $item.Name
@@ -229,10 +279,10 @@ try {
     New-Item -ItemType Directory -Path $backupRoot | Out-Null
     $localData = Join-Path $TargetDir "local_data"
     $dataBackup = Join-Path $backupRoot "local_data"
-    if (Test-Path -LiteralPath $localData) {
-        if (-not (Test-Path -LiteralPath $localData -PathType Container)) { throw "local_data 不是目录，升级已停止。" }
-        Write-Step "备份并校验 local_data"
-        Assert-DataBackup $localData $dataBackup
+    Write-Step "备份并校验 local_data"
+    Backup-Data $localData $dataBackup
+    if ((Get-InstallIdentity $TargetDir) -cne $installIdentity) {
+        throw "备份期间目标安装身份变化，升级已停止。"
     }
     Copy-Item -LiteralPath (Join-Path $TargetDir "RELEASE_INFO.txt") -Destination (Join-Path $backupRoot "RELEASE_INFO_V$SourceVersion.txt")
     $rollbackDir = Join-Path $backupRoot "program_rollback"
@@ -264,7 +314,8 @@ try {
             ("LocalDataBackup=" + $dataBackup)
             ("GitCommit=" + $ExpectedCommit)
             "程序文件替换已通过校验。首次启动和数据库迁移须按本版本交付说明另行验证。"
-        ) | Set-Content -LiteralPath (Join-Path $backupRoot "UPDATE_COMPLETED.txt") -Encoding UTF8
+        ) | Set-Content -LiteralPath (Join-Path $backupRoot "UPDATE_COMPLETED.pending") -Encoding UTF8
+        Move-Item -LiteralPath (Join-Path $backupRoot "UPDATE_COMPLETED.pending") -Destination (Join-Path $backupRoot "UPDATE_COMPLETED.txt")
     }
     catch {
         Restore-ProgramFiles $TargetDir $rollbackDir $movedNames $attemptedNames
