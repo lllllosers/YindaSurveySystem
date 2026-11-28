@@ -167,6 +167,17 @@ def test_slow_source_console_refresh_keeps_clicks_and_queues_maintenance_once(tm
             QTest.qWait(10)
         assert operations == ["start"]
         assert start.isEnabled()
+        window.show_status({**snapshot, "service": {"state": "running", "owned": True},
+                            "web": True, "database": {"connected": True}, "urls": ["http://192.168.1.5:8000"]})
+        assert not start.isEnabled() and window.operation_buttons["stop"].isEnabled()
+        window.copy_url(local=True)
+        assert app.clipboard().text() == config.local_url
+        window.copy_url(lan=True)
+        assert app.clipboard().text() == "http://192.168.1.5:8000"
+        window.failed("status", "访问被拒绝")
+        assert window.current is None and not open_web.isEnabled()
+        assert not window.operation_buttons["stop"].isEnabled()
+        assert window.web_card.value.text() == "无法检查"
     finally:
         window.timer.stop()
         release.set()

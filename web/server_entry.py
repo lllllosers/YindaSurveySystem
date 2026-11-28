@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 import ctypes
@@ -17,17 +18,14 @@ sys.path.insert(0, str(WEB))
 sys.path.insert(0, str(WEB / "backend"))
 
 
-def serve(config) -> int:
-    from deployment.database import preflight
-    from deployment.service import event_name, port_available
-    import uvicorn
-    from app.core.config import settings
+@contextmanager
+def exclusive_instance(config):
+    """Keep writes and file backup mutually exclusive for this installation."""
+    from deployment.service import event_name
+
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     kernel.CreateMutexW.restype = wintypes.HANDLE
-    kernel.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
-    kernel.CreateEventW.restype = wintypes.HANDLE
-    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     mutex = kernel.CreateMutexW(None, False, event_name(config, "instance"))
     mutex_error = ctypes.get_last_error()
@@ -35,8 +33,25 @@ def serve(config) -> int:
         if mutex:
             kernel.CloseHandle(mutex)
         if mutex_error == 183:
-            raise RuntimeError("此部署已有运行实例。")
+            raise RuntimeError("本安装的后台服务或备份正在运行，请等待其退出。")
         raise RuntimeError(f"无法创建部署互斥锁，Windows 错误 {mutex_error}。")
+    try:
+        yield
+    finally:
+        kernel.CloseHandle(mutex)
+
+
+def serve(config) -> int:
+    from deployment.database import preflight
+    from deployment.service import event_name, port_available
+    import uvicorn
+    from app.core.config import settings
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.CreateEventW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     stop = None
     try:
         preflight(config)
@@ -85,7 +100,6 @@ def serve(config) -> int:
     finally:
         if stop:
             kernel.CloseHandle(stop)
-        kernel.CloseHandle(mutex)
 
 
 def stop_server(config) -> int:
@@ -179,9 +193,11 @@ def main() -> int:
             from deployment.diagnostics import diagnose
             print(json.dumps(diagnose(config), ensure_ascii=False))
         elif args.backup:
-            preflight(config)
             from app.cli.backup_web_center import create_backup
-            print(f"备份完成：{create_backup()}")
+
+            with exclusive_instance(config):
+                preflight(config)
+                print(f"备份完成：{create_backup()}")
         elif args.provision:
             from deployment.provision import create_dedicated_database
             print(create_dedicated_database(config, json.loads(sys.stdin.read(16384))))
@@ -193,7 +209,8 @@ def main() -> int:
             payload = json.loads(sys.stdin.read(16384))
             print(initialize(config, payload["mode"], payload["username"], payload["password"]))
         else:
-            return serve(config)
+            with exclusive_instance(config):
+                return serve(config)
         return 0
     except Exception as exc:
         print(safe_error(exc))

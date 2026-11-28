@@ -64,10 +64,25 @@ def test_backup_never_controls_foreign_service(manager, monkeypatch):
 
 
 def test_stopped_service_backup_does_not_start_it(manager, monkeypatch):
+    calls = []
     monkeypatch.setattr(core.ServiceManager, "status", lambda self: {"owned": True, "state": "stopped"})
     monkeypatch.setattr(core.ServiceManager, "control", lambda *a: pytest.fail("must retain stopped state"))
-    monkeypatch.setattr(core.ServiceManager, "server_action", lambda *a: "备份完成：test")
+    monkeypatch.setattr(core.ServiceManager, "recover_residual", lambda self: calls.append("quiescent"))
+    monkeypatch.setattr(core.ServiceManager, "server_action", lambda _, name: calls.append(name) or "备份完成：test")
     manager.backup()
+    assert calls == ["quiescent", "--backup"]
+
+
+def test_stopped_service_backup_refuses_unconfirmed_process_exit(manager, monkeypatch):
+    monkeypatch.setattr(core.ServiceManager, "status", lambda self: {"owned": True, "state": "stopped"})
+
+    def cannot_confirm(self):
+        raise RuntimeError("后台进程未确认退出")
+
+    monkeypatch.setattr(core.ServiceManager, "recover_residual", cannot_confirm)
+    monkeypatch.setattr(core.ServiceManager, "server_action", lambda *a: pytest.fail("must not back up active data"))
+    with pytest.raises(RuntimeError, match="未确认退出"):
+        manager.backup()
 
 
 def test_failed_resume_is_explicit_even_after_successful_backup(manager, monkeypatch):

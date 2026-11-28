@@ -278,10 +278,20 @@ def main():
         assert duplicate.returncode != 0
         assert httpx.get(config.local_url + "/api/v1/health", trust_env=False).status_code == 200
         checks.append("duplicate_instance_rejected_original_survives")
+        active_backup = call("--backup")
+        assert active_backup.returncode != 0 and "正在运行" in active_backup.stdout, active_backup.stdout
+        assert not list((config.data_root / "backups").iterdir())
+        checks.append("backup_refused_while_web_can_write")
         sentinel = config.storage_dir / "runtime-retention.bin"
         sentinel.write_bytes(b"must-survive-restart")
         assert call("--stop").returncode == 0
         assert process.wait(timeout=40) == 0
+        try:
+            httpx.get(config.local_url + "/api/v1/health", trust_env=False, timeout=2)
+        except httpx.ConnectError:
+            pass
+        else:
+            raise AssertionError("Web listener remained reachable after stopping the independent process.")
         checks.append("windows_named_event_graceful_stop")
         backup = call("--backup")
         assert backup.returncode == 0, backup.stdout + backup.stderr

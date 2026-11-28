@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import re
+import subprocess
 
 
 def installed_bin() -> str:
@@ -42,7 +43,11 @@ def installation_status(configured: str = "", service_name: str = "") -> dict:
     except Exception:
         return {"installed": False, "detail": "需要先安装 PostgreSQL 17，或在高级设置中选择其工具目录。", "pg_bin": configured}
     name = service_name or "postgresql-x64-17"
-    result = run(["sc.exe", "query", name], timeout=10) if os.name == "nt" else None
-    running = bool(result and result.returncode == 0 and "RUNNING" in result.stdout)
-    return {"installed": True, "pg_bin": str(binary.parent), "service_name": name,
-            "running": running, "detail": "已检测到 PostgreSQL 17，系统服务运行中。" if running else "已检测到 PostgreSQL 17；实际连接将在部署时检查。"}
+    try:
+        result = run(["sc.exe", "query", name], timeout=5) if os.name == "nt" else None
+    except (OSError, subprocess.TimeoutExpired):
+        result = None
+    registered = bool(result and result.returncode == 0)
+    running = registered and "RUNNING" in result.stdout
+    return {"installed": True, "pg_bin": str(binary.parent), "service_name": name if registered else "",
+            "running": running, "detail": "已检测到 PostgreSQL 17，系统服务运行中。" if running else "已找到 PostgreSQL 17 工具。数据库连接将在部署时核实。"}

@@ -2,9 +2,15 @@
 
 正式交付为完整 Web Center，包含业务后端、Vue 正式页面、Shared 协议和资料、Alembic、14 类正式 Excel 模板、Windows 服务及统一控制台。正常使用无需 Python、Node、Git 或 pgAdmin。PostgreSQL 17 仍需独立安装。
 
+## 03-B 试用安装
+
+使用 `YindaWebCenter-Windows-x64-trial-<源码短 SHA>.zip` 和随包校验值。试用包须解压到新目录，选择独立程序目录、数据根和专用数据库。04 阶段完成升级维护前，试用更新须先受控备份与独立验证，禁止以新包覆盖在用程序或数据目录。
+
+首次安装、启停、备份及设置自启请以管理员身份运行统一控制台。普通查看取决于已授予的读取权限，权限不足时控制台显示未确认状态。部署和日常使用按下文操作。由负责人在 03-C 使用 [Windows 实机验收步骤](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md) 核对服务账户、启停、开机自启及办公室电脑访问。
+
 ## 第一次使用
 
-1. 解压完整 `YindaWebCenter-Windows-x64.zip`，将 `YindaWebCenter` 文件夹放在固定位置。不要只复制主 EXE。
+1. 解压完整 Windows x64 ZIP，将 `YindaWebCenter` 文件夹放在固定位置。不要只复制主 EXE。
 2. 从 [PostgreSQL 官方 Windows 安装入口](https://www.postgresql.org/download/windows/) 安装 **17 x64**。记住安装时设置的管理密码；无需用 pgAdmin 手动建库。
 3. 双击根目录带引大调查图标的 `引大调查Web中心.exe`。首次安装后台服务时，退出后右键同一 EXE，选择“以管理员身份运行”。后续服务维护也需要相应 Windows 权限。
 4. 点击“首次安装 / 运行配置”。确认“程序安装目录”和“数据存储目录”，默认数据文件夹为 `data`。
@@ -65,7 +71,7 @@ PostgreSQL 自己管理数据库物理目录。Windows 部署使用唯一 flat �
 
 默认生产内网 HTTP 保留会话、Argon2、CSRF、权限、精确 Host、安全头；生产 API 文档关闭，没有开发 CORS。内网 HTTP 不加密，不得映射到公网。控制台保留已有合法 HTTPS 地址检查，不提供证书或反向代理管理。控制台不更改路由器或防火墙，也不开放数据库端口。
 
-立即备份按当前实现请求停止本安装 Web 服务，转储数据库并复制成果文件，再尝试恢复原运行状态。确认停写和恢复后实际就绪仍需完成 R02 验证。只有 dump、成果及完成标识齐全才显示完整备份；原服务停止则保持停止。旧备份无完成标识时显示待核对。恢复界面、定时备份及在线升级尚未开发。
+立即备份先确认本安装 Web 后台已停写。备份与后台运行共用实例互斥保护，转储数据库及复制成果完成后才登记完整备份。原服务运行时会尝试恢复并检查 Web 与数据库实际就绪，原先已停止则保持停止。旧备份无完成标识时显示待核对。真实 SCM 的停写、失败恢复及就绪仍需现场验证。完整恢复、升级和回退安排在 04 阶段。
 
 ## 开发机构建
 
@@ -75,6 +81,8 @@ PostgreSQL 自己管理数据库物理目录。Windows 部署使用唯一 flat �
 web/build/console-native-venv/Scripts/python.exe web/prepare_branding.py
 web/build/console-native-venv/Scripts/python.exe web/build_formal_windows.py --winsw web/build/winsw-readiness-input/WinSW-x64.exe
 ```
+
+构建可安装试用包时，在同一命令末尾加 `--trial`。试用包包含源提交、试用标识及文件清单。
 
 每次输出独立 `web/release/web-center-windows/<时间戳>/YindaWebCenter/` 和 `YindaWebCenter-Windows-x64.zip`，不覆盖历史包。唯一构建实现为 `build_formal_windows.py`，唯一 GUI 源码为 `launcher.py`，运维门面为 `server_console_core.py`。`server_setup.py` 是同一 GUI 内的向导，`server_entry.py` 是后台维护程序。manifest 登记入口与文件哈希。后台 EXE 的构建烟测实际读取正式任务附表 JSON，核对 14 类附表身份、合同版本及原始文件 SHA-256。隔离冻结验收还通过 HTTP 下发和下载新任务，重建 Desktop SQLite 历史任务，并使用 Shared 读取器核对两个任务包。
 

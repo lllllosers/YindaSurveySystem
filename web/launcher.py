@@ -106,6 +106,7 @@ class ServerConsole(QMainWindow):
         self.bridge.progress.connect(self.show_progress)
         self.maintenance_controls = []
         self.config_controls = []
+        self.tray_operations = {}
         self.setWindowTitle(PRODUCT_NAME + " · Web Center")
         self.setWindowIcon(icon())
         self.resize(1280, 850)
@@ -135,6 +136,16 @@ class ServerConsole(QMainWindow):
             control.setEnabled(available and (configured if needs_config else self.status_checked and not self.status_error))
         for control in self.config_controls:
             control.setEnabled(configured)
+        self.copy_lan_button.setEnabled(configured and bool(self.last_status.get("urls")))
+        service = self.last_status.get("service", {})
+        owned = configured and service.get("owned")
+        running = owned and service["state"] == "running"
+        stopped = owned and service["state"] == "stopped"
+        for action, enabled in (("start", stopped), ("stop", running), ("restart", running),
+                                ("backup", running or stopped)):
+            self.operation_buttons[action].setEnabled(bool(available and enabled))
+            self.tray_operations[action].setEnabled(bool(available and enabled))
+        self.backup_now_button.setEnabled(bool(available and (running or stopped)))
         self.hide_button.setEnabled(self.tray.isVisible())
         self.retry_archive_button.setVisible(self.archive_pending)
         self.setup_button.setVisible(not configured and not self.status_error and not self.data_archived)
@@ -226,7 +237,7 @@ class ServerConsole(QMainWindow):
         actions = QGridLayout()
         self.operation_buttons = {}
         for index, (label, action, kind) in enumerate((("启动服务", "start", "primary"), ("停止服务", "stop", "danger"), ("重启服务", "restart", ""),
-                ("打开管理端", "open", ""), ("检查运行环境", "preflight", ""), ("立即备份", "backup", ""))):
+                ("打开工作页面", "open", ""), ("检查运行环境", "preflight", ""), ("立即备份", "backup", ""))):
             button = self.button(label, lambda checked=False, name=action: self.action(name), kind,
                                  maintenance=action != "open", configured=True)
             self.operation_buttons[action] = button
@@ -266,18 +277,24 @@ class ServerConsole(QMainWindow):
         self.network = QPlainTextEdit()
         self.network.setReadOnly(True)
         self.pages[2].addWidget(self.network)
-        self.pages[2].addWidget(self.button("复制局域网候选地址", self.copy_url, configured=True))
+        self.pages[2].addWidget(self.button("复制本机地址", lambda: self.copy_url(local=True), configured=True))
+        self.copy_lan_button = self.button("复制局域网候选地址", lambda: self.copy_url(lan=True), configured=True)
+        self.pages[2].addWidget(self.copy_lan_button)
         self.pages[2].addWidget(self.button("打开本机管理页面", lambda: self.open_web(local=True), configured=True))
         self.backup_details = QPlainTextEdit()
         self.backup_details.setReadOnly(True)
         self.pages[3].addWidget(self.backup_details)
-        self.pages[3].addWidget(self.button("立即备份数据库与成果文件", lambda: self.action("backup"), "primary",
-                                           maintenance=True, configured=True))
+        self.backup_now_button = self.button("立即备份数据库与成果文件", lambda: self.action("backup"), "primary",
+                                             maintenance=True, configured=True)
+        self.pages[3].addWidget(self.backup_now_button)
         self.pages[3].addWidget(self.button("打开备份文件夹", self.open_backups, maintenance=True, configured=True))
         self.settings = QLabel()
         self.settings.setWordWrap(True)
         self.settings.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.pages[4].addWidget(self.settings)
+        permissions = QLabel("安装、控制服务、备份和设置自启请以管理员身份运行。普通查看取决于 Windows 已授予的读取权限。")
+        permissions.setWordWrap(True)
+        self.pages[4].addWidget(permissions)
         self.pages[4].addWidget(self.button("首次安装 / 修改运行配置", self.setup, "primary", maintenance=True))
         self.retry_button = self.button("接续已初始化的安装并启动", lambda: self.action("retry_startup"),
                                         maintenance=True, configured=True)
@@ -306,14 +323,16 @@ class ServerConsole(QMainWindow):
         self.tray = QSystemTrayIcon(icon(), self)
         self.tray.setToolTip("引大服务器控制台")
         menu = QMenu()
-        for label, handler in (("打开控制台", self.show_console), ("打开管理端", self.open_web), ("启动", lambda: self.action("start")),
-                ("停止", lambda: self.action("stop")), ("重启", lambda: self.action("restart")), ("立即备份", lambda: self.action("backup")), ("退出控制台", self.exit_console)):
+        for label, handler, operation in (("打开控制台", self.show_console, None), ("打开工作页面", self.open_web, None),
+                ("启动", lambda: self.action("start"), "start"), ("停止", lambda: self.action("stop"), "stop"),
+                ("重启", lambda: self.action("restart"), "restart"), ("立即备份", lambda: self.action("backup"), "backup"),
+                ("退出控制台", self.exit_console, None)):
             item = QAction(label, menu)
             item.triggered.connect(handler)
             menu.addAction(item)
-            if label in {"启动", "停止", "重启", "立即备份"}:
-                self.maintenance_controls.append((item, True))
-            elif label == "打开管理端":
+            if operation:
+                self.tray_operations[operation] = item
+            elif label == "打开工作页面":
                 self.config_controls.append(item)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda reason: self.show_console() if reason == QSystemTrayIcon.DoubleClick else None)
@@ -435,7 +454,9 @@ class ServerConsole(QMainWindow):
             else:
                 self.banner.setText("后台服务和数据库检查通过。局域网可达性仍需其他电脑确认。" if result["web"] and connected else "部分项目尚未验证通过。可先检查运行环境，查看具体原因。")
             names = {"absent": "未安装", "running": "运行中", "stopped": "已停止", "starting": "启动中", "stopping": "停止中"}
-            service_label = "服务归属不符" if state["state"] != "absent" and not state["owned"] else names.get(state["state"], "未确认")
+            service_label = names.get(state["state"], "未确认")
+            if state["state"] in {"running", "stopped", "starting", "stopping"} and not state["owned"]:
+                service_label = "服务归属不符"
             self.web_card.set_state("运行正常" if result["web"] else service_label,
                                     result["readiness"] + "\n开机自启：" + ("已配置" if state.get("automatic") else "未确认"),
                                     result["web"])
@@ -463,11 +484,17 @@ class ServerConsole(QMainWindow):
                 self.status_checked = True
                 self.statusBar().showMessage("状态检查未完成")
                 self.banner.setText("状态检查未完成：" + message)
-                if not self.last_status:
-                    self.status_error = message
-                    for card in (self.web_card, self.database_card, self.backup_card):
-                        card.set_state("无法检查", message)
-                    self.url_label.setText("访问地址未确认")
+                self.status_error = message
+                self.current = None
+                self.last_status = {}
+                for card in (self.web_card, self.database_card, self.backup_card):
+                    card.set_state("无法检查", message)
+                self.url_label.setText("访问地址未确认")
+                self.url_hint.clear()
+                self.network.setPlainText(message)
+                self.backup_details.setPlainText(message)
+                self.settings.setText(message)
+                self.overview_detail.clear()
                 self.update_controls()
             return
         self.statusBar().showMessage(message)
@@ -488,8 +515,16 @@ class ServerConsole(QMainWindow):
         self.update_controls()
         QTimer.singleShot(0, self.refresh)
 
-    def copy_url(self):
-        QApplication.clipboard().setText("\n".join(self.last_status.get("urls", [])) or (self.current.local_url if self.current else ""))
+    def copy_url(self, checked=False, *, local=False, lan=False):
+        if self.current:
+            if local:
+                value = self.current.local_url
+            elif lan:
+                value = "\n".join(self.last_status.get("urls", []))
+            else:
+                value = self.url_label.text()
+            if value:
+                QApplication.clipboard().setText(value)
 
     def open_web(self, checked=False, *, local=False):
         if self.current:

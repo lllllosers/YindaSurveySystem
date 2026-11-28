@@ -43,6 +43,7 @@ def validate_package_files(files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--winsw", type=Path, required=True, help="Official WinSW v2.12.0 x64 executable")
+    parser.add_argument("--trial", action="store_true", help="Build a Windows x64 trial package")
     args = parser.parse_args()
     if sys.platform != "win32" or sys.maxsize <= 2**32:
         raise SystemExit("请在 Windows x64 构建。")
@@ -61,7 +62,7 @@ def main():
     stage.mkdir(parents=True, exist_ok=False)
     package.mkdir(parents=True, exist_ok=False)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    version = "Web Center · " + stamp[:8] + " · " + commit[:8]
+    version = "Web Center · " + ("试用版 · " if args.trial else "") + stamp[:8] + " · " + commit[:8]
     gui_assets = stage / "gui-assets"
     shutil.copytree(WEB / "assets", gui_assets)
     (gui_assets / "build-info.json").write_text(json.dumps({"version": version, "source_commit": commit}, ensure_ascii=False), encoding="utf-8")
@@ -109,6 +110,8 @@ def main():
     manifest = {"product_name": PRODUCT_NAME + " Web Center", "version": version, "source_commit": commit, "layout": 2,
                 "gui_entry": "launcher.py", "gui_executable": PRODUCT_EXE, "operations_entry": "server_console_core.py", "winsw": "2.12.0", "winsw_sha256": WINSW_SHA256,
                 "files": {}}
+    if args.trial:
+        manifest["channel"] = "trial"
     for path in sorted(package.rglob("*")):
         if path.is_file():
             with path.open("rb") as stream:
@@ -118,7 +121,7 @@ def main():
     subprocess.run([str(service / "YindaWebServer" / "YindaWebServer.exe"), "--smoke-test",
                     "--expected-form-contract-sha256", form_contract_sha256], env=env, check=True, timeout=60)
     subprocess.run([str(package / PRODUCT_EXE), "--smoke-test"], env=env, check=True, timeout=60)
-    archive = output / PACKAGE_NAME
+    archive = output / (f"YindaWebCenter-Windows-x64-trial-{commit[:8]}.zip" if args.trial else PACKAGE_NAME)
     with ZipFile(archive, "w", ZIP_DEFLATED) as zipped:
         for path in package.rglob("*"):
             if path.is_file():

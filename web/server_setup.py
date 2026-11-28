@@ -88,7 +88,7 @@ class SetupWizard(QWizard):
             toggle.toggled.connect(group.setVisible)
             self.advanced_sections.append((toggle, group))
             return inner
-        form = page("1 / 4   选择安装位置", "程序与业务数据分开保存，更新程序时不会覆盖调查成果。")
+        form = page("1 / 4   选择安装位置", "程序与业务数据分开保存。安装试用版本请先选用独立目录。")
         text(form, "install_root", "程序安装目录", current.install_root if current else home, folder=True)
         text(form, "data_root", "数据存储目录", current.data_root if current else home / "data", folder=True)
         note(form, "数据存储目录统一保存成果文件、备份、日志及运行配置。建议保留默认位置。\n首次安装后台服务需要 Windows 管理员权限。")

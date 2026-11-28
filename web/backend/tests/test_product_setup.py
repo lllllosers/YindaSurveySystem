@@ -14,6 +14,17 @@ from deployment.installer import DeploymentError, STEPS
 from server_setup import SetupWizard, network_values
 
 
+def test_postgres_tools_without_registered_service_do_not_create_dependency(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from deployment import postgres, service
+
+    monkeypatch.setattr(postgres, "dump_executable", lambda *_: tmp_path / "pg_dump.exe")
+    monkeypatch.setattr(service, "run", lambda *a, **k: SimpleNamespace(returncode=1060, stdout=""))
+    result = postgres.installation_status()
+    assert result["installed"] and result["pg_bin"] == str(tmp_path)
+    assert result["service_name"] == "" and not result["running"]
+
+
 @pytest.fixture
 def config(tmp_path):
     return DeploymentConfig(tmp_path / "program", tmp_path / "data", db_password="unique-generated-test-secret")

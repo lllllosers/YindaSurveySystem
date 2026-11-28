@@ -53,14 +53,16 @@ def create_backup(*, database_only: bool = False, output: Path | None = None) ->
         if result.returncode:
             raise RuntimeError(f"数据库备份失败（pg_dump 退出码 {result.returncode}），请检查数据库连接与备份工具版本。")
         storage = settings.storage_dir
-        if not database_only and storage.exists():
+        storage_included = False
+        if not database_only and (settings.data_root or storage.exists()):
             shutil.copytree(storage, target / "storage")
+            storage_included = True
         (target / "manifest.json").write_text(
             json.dumps({
                 "created_at": datetime.now().astimezone().isoformat(),
                 "database": settings.db_name,
                 "database_only": database_only,
-                "storage_included": not database_only and storage.exists(),
+                "storage_included": storage_included,
                 "complete": True,
             }, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",

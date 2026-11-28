@@ -143,17 +143,21 @@ class ServerManager:
         resume = state["state"] == "running"
         if resume:
             manager.control("stop")
+        else:
+            manager.recover_residual()
         message = ""
         failure = None
         try:
             message = manager.server_action("--backup")
             if not message.startswith("备份完成："):
                 raise RuntimeError("备份未返回完成标识，请检查备份日志。")
-            self._log(message, "backup")
         except Exception as exc:
             failure = exc
-            self._log(safe_error(exc), "backup")
         finally:
+            try:
+                self._log(safe_error(failure) if failure else message, "backup")
+            except (OSError, ValueError, KeyError):
+                pass
             if resume:
                 try:
                     manager.control("start")

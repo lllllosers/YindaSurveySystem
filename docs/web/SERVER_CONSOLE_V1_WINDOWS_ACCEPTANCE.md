@@ -1,11 +1,11 @@
 # Windows Service 人工验收步骤
 
-适用范围：引大调查数据采集系统 · Web Center 完整 Windows 包。稳定服务 ID 为 `YindaWebCenterService`，显示名 `Yinda Web Center`。本文件是待执行步骤，不是验收已通过的证明。结果填写在随附的 `SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE_RECORD.md`。
+适用范围为 03-C 试用及后续 Windows 实机验收。稳定服务 ID 为 `YindaWebCenterService`，显示名 `Yinda Web Center`。执行后将结果填写在随附的 `SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE_RECORD.md`。
 
 ## 1. 由测试环境管理员准备
 
 1. 使用授权的 Windows 11 x64 测试电脑，安排可注销和重启的测试时段。不能在有甲方真实业务实例的电脑上照本流程初始化、删任务或重启。无管理员令牌时停止服务级验收，交给有权限的测试人员；不绕过 UAC 或 Windows 权限。
-2. 取得本轮完整交付 ZIP，记录 SHA256，解压到新的固定目录，例如 `C:\YindaWeb-Acceptance`。不要覆盖 b40c83d 的旧包或在旧安装目录里改 XML。
+2. 取得本轮完整试用 ZIP，记录 SHA-256，解压到新的固定目录，例如 `C:\YindaWeb-Acceptance`。04 阶段完成前，更新试用版须先受控备份和独立验证，禁止覆盖在用程序与数据。
 3. 使用独立 PostgreSQL 17 **测试集群**及其 Windows 服务，确认其开机自动启动。本轮向导可选择自动创建专用数据库与账号，无需 pgAdmin。测试时把名称明确设为未使用过的 `yinda_console_service_acceptance_日期` 及对应专用账号，管理凭据只临时输入。也可选择维护人员已准备的专用空测试库。记录实际主机、端口、库名和集群目录；不连接正式实例，不复用正式账号、密码或数据库。临时 pg_ctl 进程不能代替开机自动启动的 PostgreSQL 测试服务。
 4. 为程序、数据存储目录、PostgreSQL 数据和取证文件分别确定测试路径，数据存储目录例如 `C:\YindaWeb-Acceptance\data`，新布局成果为 `data\storage`。确认旧数据不在这些目录。服务验收期间不要清空任何目录或数据库。
 5. 在“服务”检查稳定 ID、早期草案 ID `YindaWebCenterV1` 是否已注册。发现同名服务时先核对完整 EXE 路径、归属和配置；不是本次测试的服务就停止操作。若是自己的旧草案服务，先留存配置和 `sc qc` 结果，由管理员使用**原配置与原 wrapper**停服并卸载，确认旧项消失后再从新目录安装。不能用新 XML 操作旧注册项，不自动迁移或删服务。
