@@ -6,7 +6,11 @@
 
 开发机从原 ZIP 解压后运行原 GUI 烟测，退出码为 0。原 GUI 的本机就绪路径要求先确认真实 SCM 归属，开发机缺少对应注册。另从原 EXE 的 PYZ 提取原探测和原 `urllib.request`，在开发解释器中向环回测试 HTTP 服务请求，两路均返回 200。这个实验未复现现场错误，故障文件、异常调用位置和触发环境仍未确定。候选 GUI 使用直接标准库 HTTP 调用，分阶段记录本机两路探测，仅输出路由、状态码、错误类别、模块文件名与行号、系统错误码。SCM、进程树和 UUID 综合判定继续独立保留。
 
-管理员 UAC 同意及拒绝、真实 WinSW/LocalService 综合就绪、跨 Windows 会话重复打开须在隔离实机验证。完整 Web 业务验收暂缓。现场复测使用新的测试安装，保留首轮原包和业务数据。[Windows 实机验收步骤](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md)
+开发验证候选构建对应 `d8abf45081f2ca1607f1b606db6ce72a3f9b0114`，位于 `web/release/web-center-windows/20261128-211542-599674/YindaWebCenter-Windows-x64-trial-d8abf450.zip`，87,085,924 字节，SHA-256 `be5d7d789dc6390d706a9c2a499287c14b45bd5111a50a25d809351bf4c27e6e`。两个 EXE 烟测及 962 项清单校验通过。全量 Web 回归 160 项通过，原生 Windows Qt 窗口专项另跑 6 项通过。首轮候选冻结烟测出现 `_ctypes` 加载失败，改用独立 CPython 构建后通过。
+
+隔离 PG17 冻结运行 20 项通过。冻结控制台 EXE 实际请求两个健康接口，两路 200 且 UUID 匹配，SCM 未注册时综合就绪仍为否。独立后端停止后，两路记录 `connect`、空 HTTP 状态码和 `socket.py` 调用位置。运行证据保存在 `.test-runtime/03-c1-validation/evidence/`。窗口专项覆盖最小化、隐藏后由第二进程激活、退出及异常退出后重新取得实例。关闭三种分支、停服失败和维护中关闭使用隔离替身。UAC 接受与拒绝的入口分支通过替身测试。
+
+管理员 UAC 实际同意及拒绝、真实 WinSW/LocalService 综合就绪和安装第七步、真实停服退出与备份后恢复、不同 Windows 会话的重复打开须在隔离实机验证。完整 Web 业务验收暂缓。现场复测使用新的测试安装，保留首轮原包和业务数据。[Windows 实机验收步骤](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md)
 
 ## 03-B 控制台完善与可用部署
 

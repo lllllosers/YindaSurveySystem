@@ -135,6 +135,22 @@ else:
         instance.release(instance.handles)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows launcher path")
+@pytest.mark.parametrize("accepted", [True, False])
+def test_frozen_launcher_requests_uac_once_before_creating_window(tmp_path, monkeypatch, accepted):
+    calls = []
+    notices = []
+    monkeypatch.setattr(launcher.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(launcher.sys, "argv", ["console.exe", "--home", str(tmp_path)])
+    monkeypatch.setattr(launcher.ctypes.windll.shell32, "IsUserAnAdmin", lambda: False)
+    monkeypatch.setattr(launcher.ctypes.windll.user32, "MessageBoxW", lambda *args: notices.append(args))
+    monkeypatch.setattr(launcher, "request_elevation", lambda path: calls.append(path) or accepted)
+    monkeypatch.setattr(launcher, "QApplication", lambda *_: pytest.fail("non-elevated maintenance window opened"))
+    assert launcher.main() == (0 if accepted else 1)
+    assert calls == [tmp_path.resolve()]
+    assert len(notices) == int(not accepted)
+
+
 def test_accepted_wizard_submits_deployment_and_shows_result(tmp_path, monkeypatch):
     """Exercise setup() itself, including the acceptance enum and task handoff."""
     app = QApplication.instance() or QApplication([])
