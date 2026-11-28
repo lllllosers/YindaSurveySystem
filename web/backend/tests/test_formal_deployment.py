@@ -427,6 +427,7 @@ def test_formal_bundle_rejects_runtime_and_secret_paths():
     from build_formal_windows import validate_package_files
 
     validate_package_files(["service/YindaWebServer/_internal/alembic.ini", "WinSW-LICENSE.txt"])
-    for name in ("data/config/runtime.env", "data/storage/probe.bin", "service/.env", "data/backups/database.dump"):
+    for name in ("data/config/runtime.env", "data/storage/probe.bin", "service/.ENV.local",
+                 "data/backups/database.dump", "config/deployment.json"):
         with pytest.raises(RuntimeError, match="交付包包含"):
             validate_package_files([name])

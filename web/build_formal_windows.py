@@ -33,8 +33,10 @@ def clean_build_environment() -> dict[str, str]:
 
 def validate_package_files(files):
     for name in files:
-        parts = Path(name).parts
-        if set(parts) & {".env", ".venv", ".runtime", ".git", "node_modules", "storage", "backups", "runtime.env"}:
+        parts = set(Path(name.lower()).parts)
+        if (parts & {".env", ".venv", ".runtime", ".git", "node_modules", "storage", "backups", "runtime.env",
+                     "deployment.json", "deployment-state.json", "database-creation.json"}
+                or any(part.startswith(".env.") or part.endswith(".dump") for part in parts)):
             raise RuntimeError(f"交付包包含运行数据或本机配置：{name}")
 
 

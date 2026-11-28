@@ -8,7 +8,7 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 
 - 从仓库根运行 `web\run_dev.bat --check-only` 预检环境，再运行 `web\run_dev.bat` 启动。也可分别运行 `web\backend\run_backend.bat` 和 `web\frontend\run_frontend.bat`。
 - `web\启动Web管理中心.bat` 启动源码控制台，用于开发和界面验证。`web\重置Web管理员密码.bat` 读取后端本机配置，用于获准的开发库账号维护。执行前核对数据库目标。
-- 后端回归从仓库根使用 `web/backend/.venv/Scripts/python.exe run_tests.py web`。按测试要求显式配置隔离 PostgreSQL，禁止指向生产库。前端在 `web/frontend` 执行 `npm test` 和 `npm run build`。
+- 后端回归从仓库根执行 `run_tests.py web`。全量回归包含 Qt 控制台测试，使用同时安装后端测试和控制台依赖的解释器，例如现有 `web/build/console-native-venv/Scripts/python.exe`。显式配置隔离 PostgreSQL。前端在 `web/frontend` 执行 `npm test` 和 `npm run build`。
 - 源码依赖 `shared/` 和 `templates/excel/`。任务和成果仍按双端兼容协议交换，保留 Desktop 历史任务与成果接续。
 
 ## Windows 候选包和运维
@@ -16,6 +16,8 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 唯一正式部署路线是长期运行的 Windows 电脑、独立 PostgreSQL 17、以 LocalService 运行的 WinSW 后台服务和统一图形控制台。使用冻结包根目录的 `引大调查Web中心.exe` 管理。正式持久化目录直接包含 `config/`、`storage/`、`backups/`、`logs/` 和 `packages/`。候选包使用独立 Windows x64 Python 3.12 构建环境、官方 WinSW 2.12.0 x64 及许可证。生成前端 `dist` 后执行唯一构建入口 `web/build_formal_windows.py --winsw <WinSW-x64.exe>`。源码交付、便携构建及旧控制台兼容构建命令已退役。[部署操作说明](../docs/web/SERVER_CONSOLE_V1.md)
 
 当前支持安装、启停、立即备份和日志诊断。恢复与本地版本升级仍待落实。业务验收见 [Web 业务验收](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/ACCEPTANCE.md)。构建输入及候选包保留口径见[产物管理](../docs/architecture/BUILD_INPUTS.md)。技术证据见[候选包验收记录](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md)，管理员安装、服务账户、注销、重启和外机访问见 [Windows 实机验收步骤](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md)。
+
+正式环境检查使用控制台「运行与诊断」。原源码交付的生产预检已由该入口取代。
 
 ## 后续工作
 

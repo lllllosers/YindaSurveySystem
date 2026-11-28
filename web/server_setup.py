@@ -12,7 +12,7 @@ from branding import PRODUCT_NAME, asset
 from deployment.config import DeploymentConfig, safe_error, validate_admin
 from deployment.installer import STEPS
 from deployment.postgres import installation_status
-from server_console_core import LEGACY_TASK_NOTICE
+from deployment.service import LEGACY_TASK_NOTICE
 
 
 def network_values(mode, addresses):
