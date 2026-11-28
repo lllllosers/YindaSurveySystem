@@ -16,6 +16,8 @@
 
 两份 Windows 稀疏检出分别用于 Desktop 与 Web，使用各自的 Python 环境。Desktop 通过 `desktop\启动引大调查系统.bat` 启动，Web 在 `develop/web` 用 `web\run_dev.bat --check-only` 预检，再运行 `web\run_dev.bat`。在仓库根用对应解释器执行 `run_tests.py desktop`、`run_tests.py shared` 或 `run_tests.py web`。Web 后端测试须使用独立测试 PostgreSQL。环境、构建和运维命令以对应的产品 README 为准。
 
-后续优先整理 Desktop 构建体系，保持生产兼容。Web 在开发线上处理 [R01–R04、恢复、升级及 Windows 实机验收](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/web/README.md#后续工作)。产品源代码以对应长期分支为准。稀疏检出缺少另一产品文档时，通过上表分支入口查看。
+Desktop 构建体系已完成整理和独立复审，V1.2.2 继续作为当前正式生产版本。Desktop 转入日常生产维护，按实际缺陷和兼容需求安排改动。
+
+项目下一项主要工作是 Web 架构与工程整理，在开发线上处理 [R01–R04、恢复、升级及 Windows 实机验收](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/web/README.md#后续工作)。跨产品资料可从上表进入对应长期分支。
 
 构建输入、交付物、测试环境和临时文件的保留口径见[构建输入与产物管理](docs/architecture/BUILD_INPUTS.md)。
