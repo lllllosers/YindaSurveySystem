@@ -72,8 +72,12 @@ class Settings(BaseSettings):
             raise ValueError("旧版 data/storage 目录需要人工核对。")
         if self.app_env != "production":
             return self
-        if self.data_root is not None and (self.data_layout != "flat" or not self.installation_id):
-            raise ValueError("正式数据目录需要 DATA_LAYOUT=flat 和安装实例标识。")
+        if self.data_root is None:
+            raise ValueError("Production requires an absolute DATA_ROOT.")
+        if self.data_layout != "flat":
+            raise ValueError("Production requires DATA_LAYOUT=flat.")
+        if not self.installation_id:
+            raise ValueError("Production requires INSTALLATION_ID.")
         if not self.session_cookie_secure and self.transport_mode != "lan_http":
             raise ValueError("Production requires SESSION_COOKIE_SECURE=true.")
         if self.transport_mode == "lan_http" and (self.session_cookie_secure or self.enable_hsts):
@@ -110,7 +114,7 @@ class Settings(BaseSettings):
 
     @property
     def backups_dir(self) -> Path:
-        return self.data_root / "backups" if self.data_root else BACKEND_DIR / "backups"
+        return self.file_base / "backups"
 
     @property
     def frontend_dist(self) -> Path:

@@ -109,12 +109,29 @@ def stop_server(config) -> int:
         kernel.CloseHandle(handle)
 
 
+def check_task_form_contract(expected_sha256: str | None) -> None:
+    from app.services.survey_task_service import load_form_contract
+    from shared.forms.engineering.registry import get_engineering_form_definitions
+
+    items, version, digest = load_form_contract()
+    identity_fields = ("form_code", "form_number", "form_name", "asset_type")
+    actual = [tuple(item[field] for field in identity_fields) for item in items]
+    definitions = get_engineering_form_definitions()
+    expected = [tuple(getattr(form, field) for field in identity_fields) for form in definitions]
+    if len(actual) != 14 or actual != expected or version != "2026-09-v1.2.0":
+        raise RuntimeError("Task form contract identities or version do not match the formal registry.")
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise RuntimeError("Task form contract SHA-256 does not match the build input.")
+    print(f"Task form contract: {len(items)} forms, {version}, SHA-256 {digest}")
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--expected-form-contract-sha256")
     group = parser.add_mutually_exclusive_group(required=True)
     for action in ("serve", "stop", "check", "initialize", "smoke-test", "diagnose", "status", "backup", "provision", "postgres-check"):
         group.add_argument("--" + action, action="store_true")
@@ -130,10 +147,9 @@ def main() -> int:
         from alembic.script import ScriptDirectory
         from app.services.master_data_service import load_contract
         from app.services.original_form_export import REPOSITORY_ROOT
-        from shared.forms.engineering.registry import get_engineering_form_definitions
         assert (settings.frontend_dist / "index.html").is_file()
         assert len(list((REPOSITORY_ROOT / "templates" / "excel").glob("form_2_*_V1.xlsx"))) == 14
-        assert len(get_engineering_form_definitions()) == 14
+        check_task_form_contract(args.expected_form_contract_sha256)
         assert load_contract()[0]["departments"]
         assert ScriptDirectory.from_config(migration_config()).get_current_head()
         print("Web Server binary/resources smoke test passed.")

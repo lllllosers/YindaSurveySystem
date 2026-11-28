@@ -20,39 +20,58 @@ from sqlalchemy import select
 from tests.auth_helpers import cleanup_test_user, create_test_user
 
 
-def config(*, production: bool = False, **values) -> Settings:
+def config(**values) -> Settings:
     return Settings(
         _env_file=None,
-        db_password="test-only-password",
-        app_env="production" if production else "development",
-        session_cookie_secure=production,
-        allowed_hosts="testserver,accept.example,127.0.0.1" if production else "",
-        **({"data_root": None, **values} if production else values),
+        **({"db_password": "test-only-password", "app_env": "development"} | values),
     )
 
 
-def test_production_config_fails_closed() -> None:
-    with pytest.raises(ValidationError, match="SESSION_COOKIE_SECURE"):
-        Settings(_env_file=None, db_password="good-password", app_env="production", data_root=None, allowed_hosts="accept.example")
-    with pytest.raises(ValidationError, match="DB_PASSWORD"):
-        Settings(_env_file=None, db_password="replace-with-local-password", app_env="production", data_root=None, session_cookie_secure=True, allowed_hosts="accept.example")
-    with pytest.raises(ValidationError, match="ALLOWED_HOSTS"):
-        Settings(_env_file=None, db_password="good-password", app_env="production", data_root=None, session_cookie_secure=True, allowed_hosts="*")
-    with pytest.raises(ValidationError, match="ALLOWED_HOSTS"):
-        Settings(_env_file=None, db_password="good-password", app_env="production", data_root=None, session_cookie_secure=True, allowed_hosts="<public-host>")
-    assert config(production=True).effective_registration_mode == "invite_only"
+@pytest.fixture
+def production_config(tmp_path):
+    defaults = dict(app_env="production", session_cookie_secure=True,
+                    allowed_hosts="testserver,accept.example,127.0.0.1",
+                    data_root=tmp_path, data_layout="flat", installation_id=uuid4().hex)
+    return lambda **overrides: config(**(defaults | overrides))
+
+
+@pytest.mark.parametrize(("overrides", "error"), [
+    ({"session_cookie_secure": False}, "SESSION_COOKIE_SECURE"),
+    ({"db_password": "replace-with-local-password"}, "DB_PASSWORD"),
+    ({"allowed_hosts": "*"}, "ALLOWED_HOSTS"),
+    ({"allowed_hosts": "<public-host>"}, "ALLOWED_HOSTS"),
+    ({"data_root": None}, "DATA_ROOT"),
+    ({"data_root": "relative"}, "DATA_ROOT"),
+    ({"data_layout": None}, "DATA_LAYOUT"),
+    ({"data_layout": "legacy"}, "data_layout"),
+    ({"installation_id": ""}, "INSTALLATION_ID"),
+    ({"installation_id": "invalid-uuid"}, "installation_id"),
+])
+def test_production_config_fails_closed(production_config, overrides, error) -> None:
+    with pytest.raises(ValidationError, match=error):
+        production_config(**overrides)
+
+
+def test_production_uses_only_flat_persistent_root(production_config, tmp_path) -> None:
+    settings = production_config()
+    assert settings.effective_registration_mode == "invite_only"
+    assert settings.storage_dir == tmp_path / "storage"
+    assert settings.backups_dir == tmp_path / "backups"
     assert config().effective_registration_mode == "open"
+    (tmp_path / "data/storage").mkdir(parents=True)
+    with pytest.raises(ValidationError, match="旧版 data/storage"):
+        production_config()
 
 
-def test_docs_hosts_headers_and_health(tmp_path) -> None:
+def test_docs_hosts_headers_and_health(production_config) -> None:
     development = TestClient(create_app(config()))
     assert development.get("/docs").status_code == 200
     assert development.get("/openapi.json").status_code == 200
     assert development.get("/api/v1/health", headers={"Origin": "http://localhost:8848"}).headers["access-control-allow-origin"] == "http://localhost:8848"
 
-    installation_id = uuid4().hex
-    production = TestClient(create_app(config(production=True, data_root=tmp_path,
-        data_layout="flat", installation_id=installation_id)))
+    settings = production_config()
+    installation_id = settings.installation_id
+    production = TestClient(create_app(settings))
     for path in ("/docs", "/redoc", "/openapi.json"):
         assert production.get(path).status_code == 404
     assert production.get("/api/v1/health", headers={"host": "other.example"}).status_code == 400
@@ -72,12 +91,12 @@ def test_docs_hosts_headers_and_health(tmp_path) -> None:
     assert static.status_code == 200
     assert "cache-control" not in static.headers
     assert "strict-transport-security" not in static.headers
-    hsts = TestClient(create_app(config(production=True, enable_hsts=True)))
+    hsts = TestClient(create_app(production_config(enable_hsts=True)))
     assert hsts.get("/api/v1/health").headers["strict-transport-security"] == "max-age=31536000"
 
 
-def test_declared_body_limit_by_route() -> None:
-    settings = config(production=True, max_api_request_bytes=16, max_media_upload_bytes=32, max_result_upload_bytes=64,
+def test_declared_body_limit_by_route(production_config) -> None:
+    settings = production_config(max_api_request_bytes=16, max_media_upload_bytes=32, max_result_upload_bytes=64,
                       max_task_upload_bytes=48, max_desktop_database_upload_bytes=96)
     client = TestClient(create_app(settings))
     for path, size in (
@@ -142,7 +161,7 @@ def test_chunked_multipart_is_rejected_before_route_parsing() -> None:
     assert response.status_code == 413, response.text
 
 
-def test_disk_reserve_rejects_oversized_upload(monkeypatch, tmp_path: Path) -> None:
+def test_disk_reserve_rejects_oversized_upload(monkeypatch, tmp_path: Path, production_config) -> None:
     from app.services import disk_space
     from app.middleware import request_limits
 
@@ -152,7 +171,7 @@ def test_disk_reserve_rejects_oversized_upload(monkeypatch, tmp_path: Path) -> N
     with pytest.raises(disk_space.InsufficientStorageError):
         disk_space.require_free_space(tmp_path, 21)
     monkeypatch.setattr(request_limits.shutil, "disk_usage", lambda path: SimpleNamespace(free=100))
-    limited = TestClient(create_app(config(production=True, min_free_disk_bytes=80)))
+    limited = TestClient(create_app(production_config(min_free_disk_bytes=80)))
     response = limited.post("/api/v1/result-submissions/upload", content=b"x" * 21)
     assert response.status_code == 507
 

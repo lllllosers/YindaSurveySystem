@@ -7,7 +7,7 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 在仓库根目录准备 `web/backend/.venv`，依赖入口为 `web/backend/requirements-dev.txt`。使用独立开发 PostgreSQL，从 `web/backend/.env.example` 创建本机忽略文件 `web/backend/.env`。在 `web/frontend` 用 `npm ci` 安装前端依赖。
 
 - 从仓库根运行 `web\run_dev.bat --check-only` 预检环境，再运行 `web\run_dev.bat` 启动。也可分别运行 `web\backend\run_backend.bat` 和 `web\frontend\run_frontend.bat`。
-- `web\启动Web管理中心.bat` 启动源码控制台，用于开发和界面验证。`web\重置Web管理员密码.bat` 读取后端本机配置，用于获准的开发库账号维护。执行前核对数据库目标。
+- `web\启动Web管理中心.bat` 使用 `web/build/console-native-venv/Scripts/python.exe` 启动源码控制台。可通过 `YINDA_WEB_CONSOLE_PYTHON` 指定现有解释器的绝对路径或相对于 `web/` 的路径。入口会检查 Python 和 PySide6 QtWidgets。`web\重置Web管理员密码.bat` 读取后端本机配置，用于获准的开发库账号维护。执行前核对数据库目标。
 - 后端回归从仓库根执行 `run_tests.py web`。全量回归包含 Qt 控制台测试，使用同时安装后端测试和控制台依赖的解释器，例如现有 `web/build/console-native-venv/Scripts/python.exe`。显式配置隔离 PostgreSQL。前端在 `web/frontend` 执行 `npm test` 和 `npm run build`。
 - 源码依赖 `shared/` 和 `templates/excel/`。任务和成果仍按双端兼容协议交换，保留 Desktop 历史任务与成果接续。
 
@@ -21,7 +21,7 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 
 ## 后续工作
 
-03-A 的源码变更需独立审查。后续按阶段开展恢复、升级及正式实机验收。
+03-A-R1 补齐冻结任务附表合同，验证实际下发、下载及 Desktop SQLite 历史任务重建，收紧正式配置并修复源码控制台入口。变更需独立复审。后续按阶段开展恢复、升级及正式实机验收。
 
 | 待办 | 后续验证方向 |
 | --- | --- |

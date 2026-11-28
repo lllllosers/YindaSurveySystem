@@ -79,11 +79,14 @@ def main():
         "--collect-submodules", "alembic",
         "--hidden-import", "sqlalchemy.dialects.postgresql.psycopg", "--collect-all", "psycopg_binary"]
     # Alembic paths match BACKEND_DIR in the frozen app module (_internal).
+    form_contract = ROOT / "shared" / "forms" / "engineering_form_contract.json"
+    form_contract_sha256 = hashlib.sha256(form_contract.read_bytes()).hexdigest()
     server += [
         "--add-data", f"{WEB / 'backend' / 'alembic'}{os.pathsep}alembic",
         "--add-data", f"{WEB / 'backend' / 'alembic.ini'}{os.pathsep}.",
         "--add-data", f"{WEB / 'frontend' / 'dist'}{os.pathsep}frontend",
         "--add-data", f"{ROOT / 'shared' / 'master_data' / 'official_master_contract.json'}{os.pathsep}shared/master_data",
+        "--add-data", f"{form_contract}{os.pathsep}shared/forms",
         "--add-data", f"{ROOT / 'templates' / 'excel'}{os.pathsep}templates/excel", str(WEB / "server_entry.py")]
     subprocess.run(server, cwd=WEB, env=env, check=True)
     console_name = PRODUCT_EXE.removesuffix(".exe")
@@ -112,7 +115,8 @@ def main():
                 manifest["files"][path.relative_to(package).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
     validate_package_files(manifest["files"])
     (package / "build-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    subprocess.run([str(service / "YindaWebServer" / "YindaWebServer.exe"), "--smoke-test"], env=env, check=True, timeout=60)
+    subprocess.run([str(service / "YindaWebServer" / "YindaWebServer.exe"), "--smoke-test",
+                    "--expected-form-contract-sha256", form_contract_sha256], env=env, check=True, timeout=60)
     subprocess.run([str(package / PRODUCT_EXE), "--smoke-test"], env=env, check=True, timeout=60)
     archive = output / PACKAGE_NAME
     with ZipFile(archive, "w", ZIP_DEFLATED) as zipped:

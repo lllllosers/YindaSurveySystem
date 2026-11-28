@@ -5,6 +5,7 @@
 - Desktop 的 Windows Python 3.12、PySide6、SQLite 及 PyInstaller 环境按 [Desktop README](../../desktop/README.md) 准备。保留可用的产品 venv、正式图标、Shared 合同及根目录 Excel 模板。
 - Web 在独立 Windows x64 Python 3.12 环境构建。按 [Web README](../../web/README.md) 准备依赖和生成前端产物，使用唯一入口 `web/build_formal_windows.py`。定向验证包应与候选原件区分，并留存源码提交及哈希。独立 PostgreSQL 17 为部署前提。
 - Web 正式构建接收官方 WinSW 2.12.0 x64 和同目录的 `LICENSE.txt`。当前开发检出的已校验输入位于 `web/build/winsw-readiness-input/WinSW-x64.exe` 及旁边的许可证。该路径与活跃构建 venv 需从中间产物清理范围中排除。WinSW SHA-256 为 `05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da`，构建以脚本内校验为准。
+- Web 构建结束后清理 PyInstaller staging，`web/build/` 用于有效构建环境和外部构建输入。按 Web 验收记录保留必要的开发机日志和运行验证证据。
 
 ## 保留与清理
 

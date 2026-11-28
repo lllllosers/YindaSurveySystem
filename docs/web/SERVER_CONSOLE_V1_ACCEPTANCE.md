@@ -2,7 +2,7 @@
 
 ## 2026-11-20 源码控制台刷新与归档复测
 
-候选包 20261120-202349-561947 的 manifest 对应 b51983b，登记 979 个文件，ZIP SHA-256 为 cdcb12dc88aae0d12d899d5563b52d5f6cd26dad76a7756837d232e479a2576d。回归原始日志为 web/build/console-nov20-tests.log，冻结窗口事件位于 .test-runtime/nov20-frozen-mcilr9xa/refresh-events.jsonl。
+候选包 20261120-202349-561947 的 manifest 对应 b51983b，登记 979 个文件，ZIP SHA-256 为 cdcb12dc88aae0d12d899d5563b52d5f6cd26dad76a7756837d232e479a2576d。回归原始日志为 .test-runtime/nov20-frozen-mcilr9xa/console-nov20-tests.log，冻结窗口事件位于 .test-runtime/nov20-frozen-mcilr9xa/refresh-events.jsonl。
 
 | 检查 | 本机结果 |
 |---|---|
@@ -28,8 +28,8 @@
 
 | 类别 | 结果 |
 |---|---|
-| 独立运行的冻结程序 | 14 项通过。隔离 PG17 首次创建、迁移、登录、项目持久化、备份、重启、14 类正式原表及冻结 GUI 烟测。记录 `web/build/readiness-frozen.log` |
-| 冻结后端延迟就绪与接续 | 测试替身只提供 SCM running 状态。实际冻结进程尚未运行时，13:17:56 的本机 Web 探测返回 `TimeoutError`。重新检查后实际 Web 和数据库接口都返回 HTTP 200，前六步沿用，第七步完成。实际 Uvicorn 有时间戳。记录 `web/build/readiness-probe.log` |
+| 独立运行的冻结程序 | 14 项通过。隔离 PG17 首次创建、迁移、登录、项目持久化、备份、重启、14 类正式原表及冻结 GUI 烟测。记录 `.test-runtime/readiness-frozen-20261117/readiness-frozen.log` |
+| 冻结后端延迟就绪与接续 | 测试替身只提供 SCM running 状态。实际冻结进程尚未运行时，13:17:56 的本机 Web 探测返回 `TimeoutError`。重新检查后实际 Web 和数据库接口都返回 HTTP 200，前六步沿用，第七步完成。实际 Uvicorn 有时间戳。记录 `.test-runtime/readiness-frozen-20261117/readiness-probe.log` |
 | 冻结后端真实启动失败 | 测试端口被占用时退出码 1，已有监听仍接受新连接。另有模拟 SCM 启动失败验证第六步标记失败，与第七步待确认区分 |
 | 运维回归 | 61 项通过，含真实 HTTP 503、重新检查、前六步进度保留、错误只显示一次。普通 Windows 令牌实测保护的测试文件拒绝读取，之后还原测试 ACL 并核对文件内容 |
 | 管理员实机待验 | 当前开发机管理员令牌为 0。全新管理员向导自行完成七步并打开网页、常用账号窗口中 `data` 和 `logs` 无盾牌、现有安装修复后原记录和文件可查且真实服务继续运行，均需在隔离现场机确认 |
@@ -48,11 +48,11 @@
 
 | 结果 | 验证内容 |
 |---|---|
-| 已实测，同一版冻结包 | 首次创建独立测试库、迁移、启动独立后端、HTTP 登录、备份和业务文件重启保留。完整冻结脚本 14 项通过，含全部 14 类 Excel 原表实际导出。保留与原 `field-frozen.log` 逐字节一致的 `web/build/readiness-frozen.log`。 |
+| 已实测，同一版冻结包 | 首次创建独立测试库、迁移、启动独立后端、HTTP 登录、备份和业务文件重启保留。完整冻结脚本 14 项通过，含全部 14 类 Excel 原表实际导出。保留与原 `field-frozen.log` 逐字节一致的 `.test-runtime/readiness-frozen-20261117/readiness-frozen.log`。 |
 | 已实测，同一版冻结包 | 系统「－」最小化与恢复；设置中收起到托盘后窗口隐藏且控制台 PID 保留；「×」后控制台 PID 消失，测试 HTTP 继续正常。托盘图标双击恢复待现场确认 |
 | 已实测，同一版冻结包 | 临时拒绝测试 GUI 读取 `runtime.env` 后，三张卡片变为「无法检查」，首页提示管理员运行及权限核对。验证后移除了临时测试 ACL |
 | 已实测，同一版冻结包 | 冻结后端发现实际端口被占用，退出码 1，原监听者仍接受连接。核对本安装独立后端的进程路径、运行配置和监听归属后，发出停止事件并确认进程退出、端口释放 |
-| 自动回归通过 | Windows 部署回归 57 项。含在拷贝、建库和注册前阻断实际占用端口并报告 PID。模拟 SCM 停止和注销，实际移动测试目录并核对归档中的成果与备份。日志 `web/build/field-unit-04.log` |
+| 自动回归通过 | Windows 部署回归 57 项。含在拷贝、建库和注册前阻断实际占用端口并报告 PID。模拟 SCM 停止和注销，实际移动测试目录并核对归档中的成果与备份。日志 `.test-runtime/field-frozen-20261117/field-unit-04.log` |
 | 人工待验 | 管理员向导七步成功、SCM 注册和 LocalService、服务停止和重启、SCM 安装中途失败后接续和卸载、真实卸载后的程序目录移除、Windows 注销存活及重启自启、其他电脑访问 |
 
 最短实机复测：

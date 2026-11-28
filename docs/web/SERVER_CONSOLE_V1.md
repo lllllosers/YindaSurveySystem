@@ -76,6 +76,6 @@ web/build/console-native-venv/Scripts/python.exe web/prepare_branding.py
 web/build/console-native-venv/Scripts/python.exe web/build_formal_windows.py --winsw web/build/winsw-readiness-input/WinSW-x64.exe
 ```
 
-每次输出独立 `web/release/web-center-windows/<时间戳>/YindaWebCenter/` 和 `YindaWebCenter-Windows-x64.zip`，不覆盖历史包。唯一构建实现为 `build_formal_windows.py`，唯一 GUI 源码 `launcher.py`，运维门面 `server_console_core.py`；`server_setup.py` 是同一 GUI 内的向导，`server_entry.py` 是后台维护程序，没有第二套 GUI 或临时启动器。manifest 登记入口与文件哈希。
+每次输出独立 `web/release/web-center-windows/<时间戳>/YindaWebCenter/` 和 `YindaWebCenter-Windows-x64.zip`，不覆盖历史包。唯一构建实现为 `build_formal_windows.py`，唯一 GUI 源码为 `launcher.py`，运维门面为 `server_console_core.py`。`server_setup.py` 是同一 GUI 内的向导，`server_entry.py` 是后台维护程序。manifest 登记入口与文件哈希。后台 EXE 的构建烟测实际读取正式任务附表 JSON，核对 14 类附表身份、合同版本及原始文件 SHA-256。隔离冻结验收还通过 HTTP 下发和下载新任务，重建 Desktop SQLite 历史任务，并使用 Shared 读取器核对两个任务包。
 
 实际结果见 [验收记录](SERVER_CONSOLE_V1_ACCEPTANCE.md)。非开发电脑需要按 [人工步骤](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md) 完成管理员服务、注销、重启和其他电脑 LAN 验收，并填写 [空白记录模板](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE_RECORD.md)。自动测试或独立进程运行不代表真实 Windows Service 已通过。

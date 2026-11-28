@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import sys
 from types import SimpleNamespace
+from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -65,13 +66,14 @@ def test_all_business_paths_share_one_base(config):
     assert settings.file_base / "storage/tasks/x.ydtask" == settings.storage_dir / "tasks/x.ydtask"
 
 
-def production(**kwargs):
+def production(data_root, **kwargs):
     return Settings(_env_file=None, db_password="test-only-password", app_env="production",
-        allowed_hosts="testserver,127.0.0.1", **{"data_root": None, **kwargs})
+        allowed_hosts="testserver,127.0.0.1", data_root=data_root,
+        data_layout="flat", installation_id=uuid4().hex, **kwargs)
 
 
-def test_lan_http_keeps_production_guards():
-    settings = production(transport_mode="lan_http", session_cookie_secure=False)
+def test_lan_http_keeps_production_guards(tmp_path):
+    settings = production(tmp_path, transport_mode="lan_http", session_cookie_secure=False)
     assert settings.effective_registration_mode == "invite_only"
     app = create_app(settings)
     assert app.docs_url is None and app.openapi_url is None
@@ -84,9 +86,9 @@ def test_lan_http_keeps_production_guards():
 
 @pytest.mark.parametrize("kwargs", [{}, {"transport_mode": "lan_http", "session_cookie_secure": True},
     {"transport_mode": "lan_http", "enable_hsts": True}])
-def test_http_requires_explicit_transport_and_valid_cookie_pair(kwargs):
-    with pytest.raises(ValidationError):
-        production(**kwargs)
+def test_http_requires_explicit_transport_and_valid_cookie_pair(tmp_path, kwargs):
+    with pytest.raises(ValidationError, match="SESSION_COOKIE_SECURE"):
+        production(tmp_path, **kwargs)
 
 
 def test_new_deployment_cannot_overwrite_any_table_or_file(config):
@@ -440,3 +442,24 @@ def test_formal_bundle_rejects_runtime_and_secret_paths():
                  "data/backups/database.dump", "config/deployment.json"):
         with pytest.raises(RuntimeError, match="交付包包含"):
             validate_package_files([name])
+
+
+def test_server_smoke_fails_when_task_contract_is_missing_or_differs(monkeypatch, tmp_path):
+    from hashlib import sha256
+    from app.services import survey_task_service
+    from server_entry import check_task_form_contract
+
+    original = survey_task_service.FORM_CONTRACT_PATH.read_bytes()
+    digest = sha256(original).hexdigest()
+    check_task_form_contract(digest)
+    resource = tmp_path / "engineering_form_contract.json"
+    monkeypatch.setattr(survey_task_service, "FORM_CONTRACT_PATH", resource)
+    survey_task_service.load_form_contract.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="正式附表契约读取失败"):
+            check_task_form_contract(digest)
+        resource.write_bytes(original + b"\n")
+        with pytest.raises(RuntimeError, match="SHA-256"):
+            check_task_form_contract(digest)
+    finally:
+        survey_task_service.load_form_contract.cache_clear()
