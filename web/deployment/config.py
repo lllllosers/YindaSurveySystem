@@ -144,7 +144,7 @@ class DeploymentConfig:
 
     def save(self) -> None:
         existing = self.prepare_save()
-        if not self.installation_id:
+        if existing is None:
             self.installation_id = uuid4().hex
         values = {key.upper(): str(value) for key, value in asdict(self).items()}
         values.update(APP_ENV="production", SESSION_COOKIE_SECURE="false", ENABLE_HSTS="false",

@@ -88,6 +88,10 @@ def test_config_update_preserves_identity_and_rejects_rebinding(config):
     with pytest.raises(ValueError, match="原程序目录"):
         replace(updated, install_root=config.install_root.with_name("other")).save()
     assert DeploymentConfig.load(config.install_root) == updated
+    independent = replace(updated, install_root=config.install_root.with_name("other"),
+                          data_root=config.data_root.with_name("other-data"))
+    independent.save()
+    assert independent.installation_id != updated.installation_id
 
 
 def test_unidentified_flat_candidate_is_preserved(config):
