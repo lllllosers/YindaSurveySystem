@@ -1,5 +1,6 @@
 """Regression coverage for the original console's capabilities on the formal core."""
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -11,7 +12,10 @@ from deployment.config import DeploymentConfig
 
 
 @pytest.fixture
-def manager(tmp_path):
+def manager(tmp_path, monkeypatch):
+    if os.name == "nt":
+        import ctypes
+        monkeypatch.setattr(ctypes.windll.shell32, "IsUserAnAdmin", lambda: True)
     config = DeploymentConfig(tmp_path / "program", tmp_path / "persistent", db_password="test-only-password")
     config.ensure_directories()
     config.save()

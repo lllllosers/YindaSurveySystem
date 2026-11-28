@@ -9,6 +9,7 @@ import sys
 
 from deployment.config import DeploymentConfig, atomic_write, safe_error
 from deployment.service import ServiceManager, lan_ipv4, probe_health, run
+from deployment.windows_lock import exclusive_maintenance
 from branding import product_version
 
 CONSOLE_VERSION = product_version()
@@ -53,6 +54,7 @@ class ServerManager:
             with (folder / f"{name}.log").open("a", encoding="utf-8") as output:
                 output.write(datetime.now().astimezone().isoformat() + " " + message + "\n")
 
+    @exclusive_maintenance
     def _control(self, action: str) -> str:
         try:
             message = ServiceManager(self.require_config()).control(action)
@@ -74,6 +76,7 @@ class ServerManager:
     def restart(self):
         return self._control("restart")
 
+    @exclusive_maintenance
     def install(self):
         try:
             return ServiceManager(self.require_config()).install()
@@ -84,12 +87,15 @@ class ServerManager:
                 pass
             raise
 
+    @exclusive_maintenance
     def uninstall(self):
         return ServiceManager(self.require_config()).uninstall()
 
+    @exclusive_maintenance
     def retry_archive(self):
         return ServiceManager(self.require_config()).retry_archive()
 
+    @exclusive_maintenance
     def repair_data_permissions(self):
         manager = ServiceManager(self.require_config())
         state = manager.status()
@@ -97,10 +103,12 @@ class ServerManager:
             raise RuntimeError("当前服务属于其他安装目录，请从对应目录运行控制台。")
         return manager.repair_data_permissions()
 
+    @exclusive_maintenance
     def recheck(self, *, progress=None):
         from deployment.installer import recheck
         return recheck(self.require_config(), progress)
 
+    @exclusive_maintenance
     def retry_startup(self):
         manager = ServiceManager(self.require_config())
         try:
@@ -120,11 +128,13 @@ class ServerManager:
                 pass
             raise
 
+    @exclusive_maintenance
     def install_autostart(self):
         message = ServiceManager(self.require_config()).install_autostart()
         self._log(message)
         return message
 
+    @exclusive_maintenance
     def preflight(self) -> dict:
         config = self.require_config()
         result = json.loads(ServiceManager(config).server_action("--diagnose"))
@@ -133,6 +143,7 @@ class ServerManager:
         self._log("\n".join(f"{row['level']}: {row['name']} · {row['detail']}" for row in result["checks"]), "preflight")
         return result
 
+    @exclusive_maintenance
     def backup(self) -> str:
         """Quiesce Web writes while dumping DB and copying its referenced files."""
         config = self.require_config()
@@ -167,6 +178,7 @@ class ServerManager:
             raise failure
         return message + ("\nWeb 服务已恢复运行。" if resume else "")
 
+    @exclusive_maintenance
     def deploy(self, config, mode, username, password, database_admin=None, *, progress=None):
         from deployment.installer import deploy
         try:
@@ -197,6 +209,7 @@ class ServerManager:
         manager = ServiceManager(config)
         readiness = manager.check_readiness()
         result.update(service=readiness["service"], web=readiness["ready"], readiness=readiness["reason"],
+            probes=readiness.get("probes", []),
             backup=self.backup_status(config), urls=self.access_urls(config, result["addresses"]))
         try:
             result["database"] = json.loads(manager.server_action("--status"))
@@ -224,7 +237,7 @@ class ServerManager:
 
     def logs(self, name: str) -> str:
         root = self.require_config().data_root / "logs"
-        if name in {"operations", "preflight", "backup"}:
+        if name in {"operations", "preflight", "backup", "install", "startup-probes"}:
             return tail(root / f"{name}.log")
-        files = sorted((p for p in root.glob("*.log") if p.stem not in {"operations", "preflight", "backup"}), key=lambda p: p.stat().st_mtime, reverse=True)[:3]
+        files = sorted((p for p in root.glob("*.log") if p.stem not in {"operations", "preflight", "backup", "install", "startup-probes"}), key=lambda p: p.stat().st_mtime, reverse=True)[:3]
         return "\n\n".join(p.name + "\n" + tail(p) for p in files) or "暂无服务日志。"

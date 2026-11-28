@@ -377,21 +377,27 @@ def test_r01_checks_service_tree_and_both_health_endpoints(config, monkeypatch, 
             raise psutil.NoSuchProcess(400)
         return None if scenario == "unconfirmed_listener" else next(identities)
 
-    def open_request(_, url, timeout):
-        requests.append(url)
+    def open_request(route):
+        requests.append(config.local_url + route)
         payload = {"status": "ok", "installation_id": config.installation_id}
-        code = 503 if scenario == "db_down" and url.endswith("/database") else 200
+        code = 503 if scenario == "db_down" and route.endswith("/database") else 200
         if scenario == "generic_http":
             payload.pop("installation_id")
         elif scenario == "other_installation":
             payload["installation_id"] = uuid4().hex
-        return SimpleNamespace(status=code, read=lambda size: json.dumps(payload).encode())
+        return SimpleNamespace(status=code, length=0, read=lambda size: json.dumps(payload).encode())
 
     from contextlib import nullcontext
     monkeypatch.setattr(manager, "status", status)
     monkeypatch.setattr(manager, "listener_identity", listener)
-    monkeypatch.setattr(service, "build_opener", lambda *_: SimpleNamespace(
-        open=lambda url, timeout: nullcontext(open_request(None, url, timeout))))
+    class Connection:
+        def __init__(self, *args, **kwargs): pass
+        def connect(self): pass
+        def close(self): pass
+        def request(self, method, route, *, headers): self.response = open_request(route)
+        def getresponse(self): return nullcontext(self.response)
+
+    monkeypatch.setattr(service, "HTTPConnection", Connection)
     result = manager.check_readiness()
     assert result["ready"] is (scenario == "healthy")
     assert reason in result["reason"]

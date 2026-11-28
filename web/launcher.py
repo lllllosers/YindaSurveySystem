@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import json
 from pathlib import Path
 import sys
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
     QPushButton, QStackedWidget, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -16,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "backend"))
 from server_console_core import CONSOLE_VERSION, ServerManager, safe_error
 from server_setup import SetupWizard, DeploymentProgress
 from branding import PRODUCT_NAME, asset
+from console_windows import ConsoleAlreadyOpen, ConsoleInstance, request_elevation
+from deployment.service import ServiceManager, describe_probe, probe_installation_health
 
 STYLE = """
 QWidget { color:#243b59; font-family:'Microsoft YaHei UI'; font-size:14px; }
@@ -84,9 +88,12 @@ class StatusCard(QFrame):
 
 
 class ServerConsole(QMainWindow):
-    def __init__(self, manager=None):
+    def __init__(self, manager=None, *, instance=None, smoke=False):
         super().__init__()
         self.manager = manager or ServerManager()
+        self.instance = instance
+        self.install_claims = []
+        self.install_target = None
         self.current = None
         self.addresses = []
         self.last_status = {}
@@ -94,6 +101,7 @@ class ServerConsole(QMainWindow):
         self.status_checked = False
         self.active_task = None
         self.closing = False
+        self.close_prompt_open = False
         self.data_archived = False
         self.archive_pending = False
         self.wizard_open = False
@@ -115,9 +123,10 @@ class ServerConsole(QMainWindow):
         self._tray()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
-        self.timer.start(15000)
         self.update_controls()
-        self.refresh()
+        if not smoke:
+            self.timer.start(15000)
+            self.refresh()
 
     def button(self, text, action, kind="", *, maintenance=False, configured=False):
         button = QPushButton(text)
@@ -146,7 +155,10 @@ class ServerConsole(QMainWindow):
             self.operation_buttons[action].setEnabled(bool(available and enabled))
             self.tray_operations[action].setEnabled(bool(available and enabled))
         self.backup_now_button.setEnabled(bool(available and (running or stopped)))
-        self.hide_button.setEnabled(self.tray.isVisible())
+        self.tray_status.setText("后台服务 · " + self.service_label(service))
+        self.tray.setToolTip(self.tray_status.text())
+        self.tray_operations["stop_exit"].setEnabled(bool(available and running))
+        self.tray_exit.setEnabled(not self.active_task and not self.wizard_open)
         self.retry_archive_button.setVisible(self.archive_pending)
         self.setup_button.setVisible(not configured and not self.status_error and not self.data_archived)
 
@@ -254,6 +266,10 @@ class ServerConsole(QMainWindow):
             toolbar.addWidget(self.button(label, lambda checked=False, a=name: self.action(a),
                                           maintenance=True, configured=True))
         diagnostic_layout.addLayout(toolbar)
+        self.current_checks = QLabel("正在检查本次运行状态…")
+        self.current_checks.setWordWrap(True)
+        self.current_checks.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        diagnostic_layout.addWidget(self.current_checks)
         self.checks = QTreeWidget()
         self.checks.setHeaderLabels(["检查项目", "结果", "说明"])
         self.checks.setColumnWidth(0, 135)
@@ -265,7 +281,8 @@ class ServerConsole(QMainWindow):
         log_label.setObjectName("section")
         log_toolbar.addWidget(log_label)
         self.log_choice = QComboBox()
-        for label, value in (("Web 服务", "server"), ("控制台操作", "operations"), ("环境检查", "preflight"), ("备份", "backup")):
+        for label, value in (("服务输出", "server"), ("控制台操作", "operations"), ("安装步骤", "install"),
+                             ("健康探测", "startup-probes"), ("环境检查", "preflight"), ("备份", "backup")):
             self.log_choice.addItem(label, value)
         log_toolbar.addWidget(self.log_choice)
         log_toolbar.addWidget(self.button("读取日志", self.read_logs, maintenance=True, configured=True))
@@ -310,38 +327,38 @@ class ServerConsole(QMainWindow):
         self.retry_archive_button = self.button("重试归档", lambda: self.action("retry_archive"),
                                                 maintenance=True, configured=True)
         self.pages[4].addWidget(self.retry_archive_button)
-        self.minimize_button = self.button("最小化到任务栏", self.showMinimized)
-        self.pages[4].addWidget(self.minimize_button)
-        self.hide_button = self.button("收起到托盘", self.hide)
-        self.pages[4].addWidget(self.hide_button)
-        self.pages[4].addWidget(self.button("退出控制台（不停止后台服务）", self.exit_console))
         self.pages[4].addStretch()
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.nav.setCurrentRow(0)
 
     def _tray(self):
         self.tray = QSystemTrayIcon(icon(), self)
-        self.tray.setToolTip("引大服务器控制台")
-        menu = QMenu()
-        for label, handler, operation in (("打开控制台", self.show_console, None), ("打开工作页面", self.open_web, None),
-                ("启动", lambda: self.action("start"), "start"), ("停止", lambda: self.action("stop"), "stop"),
-                ("重启", lambda: self.action("restart"), "restart"), ("立即备份", lambda: self.action("backup"), "backup"),
-                ("退出控制台", self.exit_console, None)):
-            item = QAction(label, menu)
-            item.triggered.connect(handler)
-            menu.addAction(item)
-            if operation:
-                self.tray_operations[operation] = item
-            elif label == "打开工作页面":
-                self.config_controls.append(item)
+        menu = QMenu(self)
+        self.tray_status = menu.addAction("后台服务 · 未确认")
+        self.tray_status.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction("打开控制台", self.show_console)
+        self.config_controls.append(menu.addAction("打开工作页面", self.open_web))
+        self.config_controls.append(menu.addAction("复制访问地址", self.copy_url))
+        menu.addSeparator()
+        for label, operation in (("启动服务", "start"), ("停止服务", "stop"),
+                                 ("重启服务", "restart"), ("立即备份", "backup")):
+            self.tray_operations[operation] = menu.addAction(label, lambda checked=False, op=operation: self.action(op))
+        menu.addSeparator()
+        self.tray_exit = menu.addAction("退出控制台", self.exit_console)
+        self.tray_operations["stop_exit"] = menu.addAction("停止服务并退出", self.stop_and_exit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda reason: self.show_console() if reason == QSystemTrayIcon.DoubleClick else None)
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.show()
 
     def show_console(self):
-        self.showNormal()
-        self.activateWindow()
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        active = QApplication.activeModalWidget() or self
+        active.raise_()
+        active.activateWindow()
 
     def submit(self, name, function):
         if self.active_task or self.wizard_open or self.closing or self.data_archived:
@@ -376,6 +393,7 @@ class ServerConsole(QMainWindow):
             return
         retry_archive = False
         if name == "deploy":
+            self.finish_install_claim()
             if self.deployment_dialog:
                 self.deployment_dialog.finish(result if isinstance(result, dict) else {"message": str(result)})
             self.timer.start(15000)
@@ -383,6 +401,10 @@ class ServerConsole(QMainWindow):
             self.show_checks(result)
             self.nav.setCurrentRow(1)
             self.statusBar().showMessage("环境检查通过。" if result["ok"] else "环境检查发现问题，请查看详细说明。")
+        elif name == "stop_exit":
+            self.active_task = None
+            self.exit_console()
+            return
         elif name == "logs":
             self.log_view.setPlainText(str(result))
         elif name in {"uninstall", "retry_archive"}:
@@ -428,6 +450,15 @@ class ServerConsole(QMainWindow):
             item.setForeground(1, QColor("#a65247" if row["level"] == "error" else "#256a50"))
             self.checks.addTopLevelItem(item)
 
+    @staticmethod
+    def service_label(state):
+        names = {"absent": "未安装", "running": "运行中", "stopped": "已停止", "starting": "启动中", "stopping": "停止中"}
+        status = state.get("state")
+        label = names.get(status, "未确认")
+        if status in names and status != "absent" and not state.get("owned"):
+            label += "（归属不符）"
+        return label
+
     def show_status(self, result):
         self.status_checked = True
         self.status_error = ""
@@ -436,6 +467,7 @@ class ServerConsole(QMainWindow):
         self.addresses = result["addresses"]
         self.statusBar().showMessage("最近检查 " + result["checked_at"])
         if not self.current:
+            self.current_checks.setText("尚无本安装的运行配置。")
             self.archive_pending = False
             self.banner.setText("尚未完成首次安装。请到“安装与设置”开始，控制台会引导创建本系统专用数据库。")
             self.web_card.set_state("尚未安装", "正式 Windows 后台服务")
@@ -452,11 +484,14 @@ class ServerConsole(QMainWindow):
             if self.archive_pending:
                 self.banner.setText(f"服务已移除，数据仍在原处。\n{config.data_root}\n可在“安装与设置”重试归档。")
             else:
-                self.banner.setText("后台服务和数据库检查通过。局域网可达性仍需其他电脑确认。" if result["web"] and connected else "部分项目尚未验证通过。可先检查运行环境，查看具体原因。")
-            names = {"absent": "未安装", "running": "运行中", "stopped": "已停止", "starting": "启动中", "stopping": "停止中"}
-            service_label = names.get(state["state"], "未确认")
-            if state["state"] in {"running", "stopped", "starting", "stopping"} and not state["owned"]:
-                service_label = "服务归属不符"
+                self.banner.setText(result["readiness"])
+            service_label = self.service_label(state)
+            probes = [describe_probe(probe) for probe in result.get("probes", [])]
+            web, db = probes or ("未执行", "未执行")
+            owner = "属于本安装" if state["owned"] else "未确认属于本安装"
+            connection = "已连接" if connected else "未确认连接"
+            self.current_checks.setText(f"Windows 服务 {service_label} · {owner}\nWeb 探测 {web}\n"
+                                        f"数据库 {connection} · 健康探测 {db}\n综合就绪 {result['readiness']}")
             self.web_card.set_state("运行正常" if result["web"] else service_label,
                                     result["readiness"] + "\n开机自启：" + ("已配置" if state.get("automatic") else "未确认"),
                                     result["web"])
@@ -485,6 +520,7 @@ class ServerConsole(QMainWindow):
                 self.statusBar().showMessage("状态检查未完成")
                 self.banner.setText("状态检查未完成：" + message)
                 self.status_error = message
+                self.current_checks.setText("本次检查无法完成：" + message)
                 self.current = None
                 self.last_status = {}
                 for card in (self.web_card, self.database_card, self.backup_card):
@@ -500,6 +536,7 @@ class ServerConsole(QMainWindow):
         self.statusBar().showMessage(message)
         self.log_view.setPlainText(message)
         if name == "deploy":
+            self.finish_install_claim()
             if self.deployment_dialog:
                 try:
                     config = self.manager.config
@@ -510,6 +547,8 @@ class ServerConsole(QMainWindow):
                 self.deployment_dialog.finish(error=message, can_uninstall=config is not None)
             self.timer.start(15000)
         else:
+            if name == "stop_exit":
+                self.show_console()
             QMessageBox.warning(self, "操作未完成", message)
         self.active_task = None
         self.update_controls()
@@ -566,15 +605,41 @@ class ServerConsole(QMainWindow):
         if accepted:
             args = (wizard.config, wizard.deploy_mode, wizard.username, wizard.password, wizard.database_admin)
             wizard.clear_secrets()
+            if self.instance:
+                try:
+                    self.install_target = wizard.config.install_root.resolve()
+                    self.install_claims = self.instance.claim(self.install_target)
+                except (ConsoleAlreadyOpen, OSError) as exc:
+                    self.install_target = None
+                    self.timer.start(15000)
+                    self.update_controls()
+                    QMessageBox.warning(self, "安装目录不可用", str(exc) or "该目录已有控制台打开。")
+                    return
             self.open_deployment_progress()
             submitted = self.submit("deploy", lambda: self.manager.deploy(*args, progress=self.bridge.progress.emit))
             if not submitted:
+                self.finish_install_claim()
                 self.deployment_dialog.finish(error="当前另一个维护操作正在执行，请等待其完成后重试；安装未被提交。")
         else:
             wizard.clear_secrets()
             self.timer.start(15000)
             self.update_controls()
             self.refresh()
+
+    def finish_install_claim(self):
+        if not self.instance or self.install_target is None:
+            return
+        try:
+            if self.manager.home.resolve() != self.install_target:
+                self.instance.release(self.install_claims)
+            else:
+                self.instance.claim(self.manager.home)  # Add the persisted installation UUID after first save.
+        except (OSError, ConsoleAlreadyOpen) as exc:
+            QMessageBox.warning(self, "无法确认控制台实例身份", str(exc) or "此安装已在其他控制台打开。")
+            QTimer.singleShot(0, self.exit_console)
+        finally:
+            self.install_target = None
+            self.install_claims = []
 
     def open_deployment_progress(self):
         self.deployment_dialog = DeploymentProgress(self)
@@ -616,38 +681,116 @@ class ServerConsole(QMainWindow):
             self.submit("logs", lambda: self.manager.logs(name))
 
     def exit_console(self):
+        if self.active_task or self.wizard_open:
+            self.statusBar().showMessage("请等待当前操作完成后再退出控制台。")
+            return
+        self.closing = True
         self.close()
 
+    def stop_and_exit(self):
+        if not self.tray_operations["stop_exit"].isEnabled():
+            return
+        if QMessageBox.question(self, "确认停止后台服务",
+                "停止服务会中断其他用户的网页访问。确认停止本安装的服务并退出控制台？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.submit("stop_exit", self.manager.stop)
+
     def closeEvent(self, event):
-        if self.active_task:
-            event.ignore()
-        else:
-            self.closing = True
+        if self.closing:
             self.timer.stop()
             self.tray.hide()
             self.pool.shutdown(wait=False)
             event.accept()
+            return
+        event.ignore()
+        if self.active_task or self.wizard_open or self.close_prompt_open:
+            self.statusBar().showMessage("请等待当前操作完成后再关闭控制台。")
+            return
+        choices = QMessageBox(QMessageBox.Question, "关闭 Web Center 控制台", "请选择关闭方式。", parent=self)
+        tray = choices.addButton("收起到系统托盘，后台继续运行", QMessageBox.ActionRole)
+        tray.setEnabled(self.tray.isVisible())
+        leave = choices.addButton("退出控制台，后台继续运行", QMessageBox.ActionRole)
+        stop = choices.addButton("停止服务并退出控制台", QMessageBox.DestructiveRole)
+        stop.setEnabled(self.tray_operations["stop_exit"].isEnabled())
+        cancel = choices.addButton(QMessageBox.Cancel)
+        choices.setDefaultButton(tray if tray.isEnabled() else leave)
+        choices.setEscapeButton(cancel)
+        self.close_prompt_open = True
+        try:
+            choices.exec()
+        finally:
+            self.close_prompt_open = False
+        if choices.clickedButton() == tray and tray.isEnabled():
+            self.hide()
+        elif choices.clickedButton() == leave:
+            QTimer.singleShot(0, self.exit_console)
+        elif choices.clickedButton() == stop:
+            self.stop_and_exit()
+
+
+def diagnose_health(manager, output):
+    # This entry point only reads settings, SCM/ownership and the two local HTTP endpoints.
+    try:
+        config = manager.require_config()
+        readiness = ServiceManager(config).check_readiness()
+        state = readiness["service"]
+        result = {"source": "frozen" if getattr(sys, "frozen", False) else "source", "version": CONSOLE_VERSION,
+                  "service": {key: state.get(key) for key in ("state", "owned", "pid")},
+                  "ready": readiness["ready"], "reason": readiness["reason"],
+                  "probes": readiness["probes"] or probe_installation_health(config)}
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        result = {"error": type(exc).__name__, "phase": "configuration"}
+    with output.open("x", encoding="utf-8") as handle:
+        json.dump(result, handle, ensure_ascii=False, indent=2)
+    return 1 if "error" in result else 0
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--home", type=Path)
-    parser.add_argument("--smoke-test", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--smoke-test", action="store_true")
+    modes.add_argument("--probe-health", type=Path, metavar="NEW_JSON")
     args = parser.parse_args()
+    manager = ServerManager(args.home)
+    if args.probe_health:
+        return diagnose_health(manager, args.probe_health)
+    frozen = getattr(sys, "frozen", False)
     if sys.platform == "win32":
-        import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("YindaSurvey.WebCenter")
+        if frozen and not args.smoke_test and not ctypes.windll.shell32.IsUserAnAdmin():
+            if request_elevation(manager.home):
+                return 0
+            ctypes.windll.user32.MessageBoxW(None, "未取得管理员权限，控制台未打开。请重新双击程序并允许 UAC 请求。",
+                                             "Web Center", 0x30)
+            return 1
     app = QApplication(sys.argv)
     app.setApplicationName(PRODUCT_NAME + " Web Center")
     app.setWindowIcon(icon())
     app.setStyleSheet(STYLE)
-    window = ServerConsole(ServerManager(args.home))
-    window.show()
-    if args.smoke_test:
-        timer = QTimer(window)
-        timer.timeout.connect(window.exit_console)
-        timer.start(1200)
-    return app.exec()
+    instance = ConsoleInstance(source=not frozen) if sys.platform == "win32" and not args.smoke_test else None
+    try:
+        if instance:
+            instance.claim(manager.home)
+        window = ServerConsole(manager, instance=instance, smoke=args.smoke_test)
+        window.show()
+        if instance:
+            activation = QTimer(window)
+            activation.timeout.connect(lambda: instance.activation_requested() and window.show_console())
+            activation.start(150)
+        if args.smoke_test:
+            QTimer.singleShot(1200, window.exit_console)
+        return app.exec()
+    except ConsoleAlreadyOpen as exc:
+        if str(exc):
+            QMessageBox.information(None, "控制台已运行", str(exc))
+        return 0
+    except OSError as exc:
+        QMessageBox.warning(None, "无法取得控制台运行权限", safe_error(exc))
+        return 1
+    finally:
+        if instance:
+            instance.release(instance.handles)
 
 
 if __name__ == "__main__":

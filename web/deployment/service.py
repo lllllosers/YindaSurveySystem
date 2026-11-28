@@ -6,7 +6,7 @@ import csv
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPSConnection, HTTPException, IncompleteRead
 import ipaddress
 import json
 import os
@@ -16,8 +16,7 @@ import socket
 import subprocess
 import sys
 import time
-from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
-from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 from deployment.config import DeploymentConfig
@@ -106,28 +105,66 @@ def lan_ipv4() -> list[str]:
     return sorted(set(addresses))
 
 
-class NoHealthRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def probe_health(url: str, route: str, installation_id: str) -> dict:
-    result = {"time": datetime.now().astimezone().isoformat(), "url": url + route, "http_status": None, "ok": False}
+    result = {"time": datetime.now().astimezone().isoformat(), "route": route, "http_status": None,
+              "ok": False, "phase": "request_build"}
+    connection = None
     try:
-        with build_opener(ProxyHandler({}), NoHealthRedirect()).open(result["url"], timeout=2) as response:
+        target = urlsplit(url)
+        if (target.scheme not in {"http", "https"} or not target.hostname or target.username is not None
+                or target.path not in {"", "/"} or target.query or target.fragment):
+            raise ValueError("Invalid health endpoint")
+        transport = HTTPSConnection if target.scheme == "https" else HTTPConnection
+        connection = transport(target.hostname, target.port, timeout=2)
+        result["phase"] = "connect"
+        connection.connect()
+        result["phase"] = "request_send"
+        connection.request("GET", route, headers={"Accept": "application/json", "Connection": "close"})
+        result["phase"] = "response_headers"
+        with connection.getresponse() as response:
             result["http_status"] = response.status
-            payload = json.loads(response.read(4096))
-            result["ok"] = response.status == 200 and isinstance(payload, dict) and payload.get("status") == "ok"
-            if not result["ok"]:
-                result["error"] = "UnexpectedHealthResponse"
-            elif payload.get("installation_id") != installation_id:
-                result.update(ok=False, error="InstallationIdentityMismatch")
-    except HTTPError as exc:
-        result.update(http_status=exc.code, error="HTTPError")
-        exc.close()
-    except (OSError, ValueError, HTTPException) as exc:
-        result["error"] = type(getattr(exc, "reason", exc)).__name__
+            if response.status != 200:
+                return dict(result, error="HTTPError")
+            result["phase"] = "read"
+            body = response.read(4097)
+            if len(body) <= 4096 and response.length:
+                raise IncompleteRead(body, response.length)
+        result["phase"] = "parse"
+        if len(body) > 4096:
+            return dict(result, error="HealthResponseTooLarge")
+        payload = json.loads(body)
+        if not isinstance(payload, dict) or payload.get("status") != "ok":
+            return dict(result, error="UnexpectedHealthResponse")
+        result["phase"] = "identity"
+        if payload.get("installation_id") != installation_id:
+            return dict(result, error="InstallationIdentityMismatch")
+        result.update(ok=True, phase="complete")
+    except (OSError, ValueError, HTTPException, RecursionError) as exc:
+        frame = exc.__traceback__
+        while frame.tb_next:
+            frame = frame.tb_next
+        code = frame.tb_frame.f_code
+        result.update(error=type(exc).__name__, origin=f"{Path(code.co_filename).name}:{frame.tb_lineno}:{code.co_name}")
+        for name in ("errno", "winerror"):
+            if isinstance(value := getattr(exc, name, None), int):
+                result[name] = value
+    finally:
+        if connection is not None:
+            connection.close()
     return result
+
+
+def probe_installation_health(config: DeploymentConfig) -> list[dict]:
+    identity = config.require_installation_id()
+    return [probe_health(config.local_url, path, identity)
+            for path in ("/api/v1/health", "/api/v1/health/database")]
+
+
+def describe_probe(probe: dict) -> str:
+    if probe["ok"]:
+        return "响应及安装身份已确认"
+    return " · ".join(str(value) for value in (probe["phase"], probe.get("http_status"),
+                                                probe.get("error"), probe.get("origin")) if value is not None)
 
 
 def port_available(host: str, port: int) -> bool:
@@ -235,22 +272,19 @@ class ServiceManager:
             if not state["owned"] or state["state"] != "running":
                 result["reason"] = "本安装的 Windows 服务未确认运行。"
                 return result
-            installation_id = self.config.require_installation_id()
             before = self.listener_identity(state)
             if before is None:
                 result["reason"] = "无法确认监听进程属于本安装的 Windows 服务进程树。"
                 return result
-            probes = result["probes"] = [
-                probe_health(self.config.local_url, route, installation_id)
-                for route in ("/api/v1/health", "/api/v1/health/database")
-            ]
+            probes = result["probes"] = probe_installation_health(self.config)
             final_state = result["service"] = self.status()
             if not final_state["owned"] or final_state["state"] != "running" or (
                     final_state.get("pid"), final_state.get("account")) != (state.get("pid"), state.get("account")) or (
                     self.listener_identity(final_state) != before):
                 result["reason"] = "检查期间 Windows 服务或监听进程身份发生变化。"
             elif not all(probe["ok"] for probe in probes):
-                result["reason"] = "Web 实例身份或数据库健康检查尚未通过。"
+                failures = [f"{probe['route']} {describe_probe(probe)}" for probe in probes if not probe["ok"]]
+                result["reason"] = "健康检查未通过：" + "；".join(failures)
             else:
                 result["ready"] = True
                 result["reason"] = "本安装的 Web 和数据库已就绪。"
