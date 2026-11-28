@@ -1,10 +1,14 @@
 """Regression for a deployment silently dropped behind a periodic status refresh."""
 import os
+import subprocess
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from pathlib import Path
 import sys
 import threading
 import time
+from uuid import uuid4
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
@@ -33,6 +37,102 @@ def test_readiness_progress_keeps_completed_steps_and_shows_error_once():
     assert dialog.detail.toPlainText().count("唯一错误详情") == 1
     dialog.close()
     app.processEvents()
+
+
+@pytest.mark.parametrize("choice", ["tray", "leave", "stop", "stop_fail", "busy"])
+def test_close_choices_and_stop_result(monkeypatch, choice):
+    app = QApplication.instance() or QApplication([])
+    calls = []
+
+    class Manager:
+        def stop(self):
+            calls.append("stop")
+            if choice == "stop_fail":
+                raise RuntimeError("controlled failure")
+            return "服务已停止"
+
+    monkeypatch.setattr(launcher.QSystemTrayIcon, "isVisible", lambda *_: True)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+    window = ServerConsole(Manager(), smoke=True)
+    window.current = object()
+    window.last_status = {"service": {"owned": True, "state": "running"}}
+    window.update_controls()
+    # No refresh against this limited test double when the simulated operation fails.
+    monkeypatch.setattr(window, "refresh", lambda: None)
+    window.show()
+    try:
+        if choice == "busy":
+            window.active_task = "backup"
+        else:
+            def choose():
+                dialog = app.activeModalWidget()
+                assert dialog.defaultButton().text().startswith("收起到系统托盘")
+                prefix = {"tray": "收起到", "leave": "退出控制台", "stop": "停止服务", "stop_fail": "停止服务"}[choice]
+                next(button for button in dialog.buttons() if button.text().startswith(prefix)).click()
+            QTimer.singleShot(0, choose)
+        window.close()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and (window.active_task == "stop_exit" or choice == "leave" and not window.closing):
+            QTest.qWait(20)
+        assert calls == (["stop"] if choice.startswith("stop") else [])
+        assert window.closing is (choice in {"leave", "stop"})
+        assert window.isVisible() is (choice in {"busy", "stop_fail"})
+    finally:
+        window.active_task = None
+        window.exit_console()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows kernel events and mutexes")
+def test_duplicate_process_restores_window_and_lock_recovers_after_exit(tmp_path):
+    from console_windows import ConsoleInstance
+
+    app = QApplication.instance() or QApplication([])
+    instance = ConsoleInstance(source=True)
+    home = tmp_path / uuid4().hex
+    home.mkdir()
+    instance.claim(home)
+    window = ServerConsole(smoke=True)
+    activation = QTimer(window)
+    activation.timeout.connect(lambda: instance.activation_requested() and window.show_console())
+    activation.start(10)
+    environment = dict(os.environ, PYTHONPATH=str(Path(launcher.__file__).parent))
+    child = """from pathlib import Path
+import sys
+from console_windows import ConsoleInstance, ConsoleAlreadyOpen
+instance = ConsoleInstance(source=True)
+try:
+    instance.claim(Path(sys.argv[1]))
+except ConsoleAlreadyOpen as exc:
+    print('activated' if not str(exc) else str(exc), flush=True)
+else:
+    print('claimed', flush=True)
+    sys.stdin.read()
+"""
+    alias = str(home / ".." / home.name)
+    command = [sys.executable, "-c", child, alias]
+    try:
+        window.showMinimized()
+        for hide in (False, True):
+            if hide:
+                window.hide()
+            result = subprocess.run(command, env=environment, input=b"", capture_output=True, timeout=20, check=True)
+            assert result.stdout.strip() == b"activated", result.stderr
+            QTest.qWait(80)
+            assert window.isVisible() and not window.isMinimized()
+    finally:
+        window.exit_console()
+        instance.release(instance.handles)
+    with subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        try:
+            assert process.stdout.readline().strip() == b"claimed"
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+    try:
+        assert instance.claim(home)
+    finally:
+        instance.release(instance.handles)
 
 
 def test_accepted_wizard_submits_deployment_and_shows_result(tmp_path, monkeypatch):
@@ -69,7 +169,7 @@ def test_accepted_wizard_submits_deployment_and_shows_result(tmp_path, monkeypat
         window.pool.shutdown(wait=True)
         window.timer.stop()
         window.active_task = None
-        window.close()
+        window.exit_console()
         app.processEvents()
 
 
@@ -99,7 +199,7 @@ def test_deployment_is_not_dropped_when_status_refresh_is_running(tmp_path):
         window.pool.shutdown(wait=True)
         window.timer.stop()
         window.active_task = None
-        window.close()
+        window.exit_console()
         app.processEvents()
 
 
@@ -183,7 +283,7 @@ def test_slow_source_console_refresh_keeps_clicks_and_queues_maintenance_once(tm
         release.set()
         window.pool.shutdown(wait=True)
         window.active_task = None
-        window.close()
+        window.exit_console()
         app.processEvents()
 
 
@@ -230,5 +330,5 @@ def test_archive_failure_dialog_accepts_retry_without_another_uninstall(tmp_path
         window.timer.stop()
         window.pool.shutdown(wait=True)
         window.active_task = None
-        window.close()
+        window.exit_console()
         app.processEvents()

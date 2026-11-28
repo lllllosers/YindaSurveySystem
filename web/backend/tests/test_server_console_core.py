@@ -32,6 +32,30 @@ def test_all_service_actions_delegate_to_one_service_adapter(manager, monkeypatc
     assert "restart" in manager.logs("operations")
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires a real Windows global mutex")
+def test_other_process_cannot_maintain_while_operation_is_in_progress(manager, monkeypatch):
+    import ctypes
+    import subprocess
+
+    command = [sys.executable, "-c", "from deployment.windows_lock import maintenance_lock\n"
+               "try:\n with maintenance_lock(): print('acquired')\n"
+               "except RuntimeError: print('busy')"]
+    environment = dict(os.environ, PYTHONPATH=str(Path(core.__file__).parent))
+
+    def first_operation(*args):
+        attempt = subprocess.run(command, env=environment, capture_output=True, timeout=20, check=True)
+        assert attempt.stdout.strip() == b"busy"
+        return "finished"
+
+    monkeypatch.setattr(core.ServiceManager, "control", first_operation)
+    assert manager.restart() == "finished"
+    after = subprocess.run(command, env=environment, capture_output=True, timeout=20, check=True)
+    assert after.stdout.strip() == b"acquired"
+    monkeypatch.setattr(ctypes.windll.shell32, "IsUserAnAdmin", lambda: False)
+    with pytest.raises(PermissionError, match="管理员权限"):
+        manager.restart()
+
+
 def test_preflight_persists_real_result_and_classified_log(manager, monkeypatch):
     payload = {"ok": False, "checks": [{"name": "磁盘", "level": "error", "detail": "空间不足"}]}
     monkeypatch.setattr(core.ServiceManager, "server_action", lambda *a: json.dumps(payload))

@@ -1,5 +1,13 @@
 # Web Windows 候选包验收记录
 
+## 03-C1 首轮实机问题及开发候选验证
+
+首轮现场使用源码 `13f4a83de5aa29a0099733bd418b97276180f2a2` 的原试用包。独立 Windows 11 x64、PostgreSQL 17、WinSW LocalService 已实际注册运行，网页和其他办公室电脑的局域网访问正常。安装向导完成前六步后停在 85%。浏览器的两个健康接口返回 `status=ok` 且安装 UUID 一致。现场健康日志各报告 82 次 `FileNotFoundError`，均未取得 HTTP 状态码，另外两次未确认监听进程归属。现场也确认重复打开 EXE 出现两个窗口。原试用服务器及其程序、配置和数据由负责人原样保留。
+
+开发机从原 ZIP 解压后运行原 GUI 烟测，退出码为 0。原 GUI 的本机就绪路径要求先确认真实 SCM 归属，开发机缺少对应注册。另从原 EXE 的 PYZ 提取原探测和原 `urllib.request`，在开发解释器中向环回测试 HTTP 服务请求，两路均返回 200。这个实验未复现现场错误，故障文件、异常调用位置和触发环境仍未确定。候选 GUI 使用直接标准库 HTTP 调用，分阶段记录本机两路探测，仅输出路由、状态码、错误类别、模块文件名与行号、系统错误码。SCM、进程树和 UUID 综合判定继续独立保留。
+
+管理员 UAC 同意及拒绝、真实 WinSW/LocalService 综合就绪、跨 Windows 会话重复打开须在隔离实机验证。完整 Web 业务验收暂缓。现场复测使用新的测试安装，保留首轮原包和业务数据。[Windows 实机验收步骤](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md)
+
 ## 03-B 控制台完善与可用部署
 
 2026-11-28 试用 ZIP 的构建源码为 `13f4a83de5aa29a0099733bd418b97276180f2a2`。本地 ZIP 为 `web/release/web-center-windows/20261128-150339-093080/YindaWebCenter-Windows-x64-trial-13f4a83d.zip`，大小 87,669,457 字节，SHA-256 为 `98f25c82658d9639aa7118d8f1a5b46ba01004c58a04e87e076c769bd9e4e31c`。同目录保留 `build-manifest.json` 和 `SHA256SUMS.txt`。

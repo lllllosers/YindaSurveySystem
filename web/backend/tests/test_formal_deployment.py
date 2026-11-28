@@ -407,6 +407,50 @@ def test_r01_checks_service_tree_and_both_health_endpoints(config, monkeypatch, 
         assert requests == [config.local_url + "/api/v1/health", config.local_url + "/api/v1/health/database"]
 
 
+def test_health_transport_handles_http_protocol_and_safe_diagnostics(config):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    identity = "a" * 32
+    payload = json.dumps({"status": "ok", "installation_id": identity}).encode()
+    replies = {"/api/v1/health": (200, payload), "/api/v1/health/database": (200, payload),
+               "/redirect": (307, b""), "/broken": (200, b"secret-not-json"),
+               "/oversized": (200, b"a" * 4097), "/truncated": (200, payload)}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, body = replies[self.path]
+            self.send_response(status)
+            self.send_header("Location", "/api/v1/health")
+            self.send_header("Content-Length", str(len(body) + int(self.path == "/truncated")))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        config.listen_host = "127.0.0.1"
+        config.web_port = server.server_port
+        config.installation_id = "aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa"
+        resolved_identity = config.require_installation_id()
+        for route in ("/api/v1/health", "/api/v1/health/database"):
+            replies[route] = 200, json.dumps({"status": "ok", "installation_id": resolved_identity}).encode()
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert all(result["ok"] for result in service.probe_installation_health(config))
+            for route, phase, error in (("/redirect", "response_headers", "HTTPError"),
+                    ("/broken", "parse", "JSONDecodeError"), ("/oversized", "parse", "HealthResponseTooLarge"),
+                    ("/truncated", "read", "IncompleteRead"), ("/api/v1/health", "identity", "InstallationIdentityMismatch")):
+                result = service.probe_health(config.local_url, route, "other")
+                assert (result["ok"], result["phase"], result["error"]) == (False, phase, error)
+                assert "secret-not-json" not in json.dumps(result)
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+    refused = service.probe_health(config.local_url, "/api/v1/health", identity)
+    assert refused["phase"] == "connect" and refused["http_status"] is None and not refused["ok"]
+    assert refused["origin"]
+
+
 @pytest.mark.parametrize("belongs", [True, False])
 def test_listener_must_descend_from_registered_wrapper(config, monkeypatch, belongs):
     import psutil

@@ -756,9 +756,11 @@ def main():
     if args.probe_health:
         return diagnose_health(manager, args.probe_health)
     frozen = getattr(sys, "frozen", False)
+    admin = False
     if sys.platform == "win32":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("YindaSurvey.WebCenter")
-        if frozen and not args.smoke_test and not ctypes.windll.shell32.IsUserAnAdmin():
+        admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        if frozen and not args.smoke_test and not admin:
             if request_elevation(manager.home):
                 return 0
             ctypes.windll.user32.MessageBoxW(None, "未取得管理员权限，控制台未打开。请重新双击程序并允许 UAC 请求。",
@@ -768,7 +770,7 @@ def main():
     app.setApplicationName(PRODUCT_NAME + " Web Center")
     app.setWindowIcon(icon())
     app.setStyleSheet(STYLE)
-    instance = ConsoleInstance(source=not frozen) if sys.platform == "win32" and not args.smoke_test else None
+    instance = ConsoleInstance(source=not admin) if sys.platform == "win32" and not args.smoke_test else None
     try:
         if instance:
             instance.claim(manager.home)

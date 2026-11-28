@@ -193,6 +193,19 @@ def main():
     def call(action, payload=None):
         return subprocess.run([*command, action], input=json.dumps(payload) if payload else None,
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **options)
+
+    console = config.install_root / PRODUCT_EXE
+    def console_probes(report_name):
+        report = args.root / report_name
+        gui = subprocess.run([str(console), "--home", str(config.install_root), "--probe-health", str(report)],
+                             timeout=30, **options)
+        assert gui.returncode == 0
+        health = json.loads(report.read_text(encoding="utf-8"))
+        assert health["source"] == "frozen"
+        assert [probe["route"] for probe in health["probes"]] == ["/api/v1/health", "/api/v1/health/database"]
+        assert not health["ready"], health  # Independent process has no owned WinSW tree.
+        return health["probes"]
+
     checks = []
     manifest = json.loads((package / "build-manifest.json").read_text(encoding="utf-8"))
     assert manifest["gui_entry"] == "launcher.py" and manifest["operations_entry"] == "server_console_core.py"
@@ -241,22 +254,14 @@ def main():
     try:
         process = start()
         checks.append("frozen_server_http_database_health")
-        console = config.install_root / PRODUCT_EXE
         assert console.is_file()
         gui = subprocess.run([str(console), "--home", str(config.install_root), "--smoke-test"],
                              timeout=30, **options)
         assert gui.returncode == 0
         assert httpx.get(config.local_url + "/api/v1/health", trust_env=False).status_code == 200
         checks.append("console_exit_does_not_stop_independent_web_process")
-        report = args.root / "frozen-console-health.json"
-        gui = subprocess.run([str(console), "--home", str(config.install_root), "--probe-health", str(report)],
-                             timeout=30, **options)
-        assert gui.returncode == 0
-        gui_health = json.loads(report.read_text(encoding="utf-8"))
-        assert gui_health["source"] == "frozen"
-        assert [probe["route"] for probe in gui_health["probes"]] == ["/api/v1/health", "/api/v1/health/database"]
-        assert all(probe["ok"] and probe["phase"] == "complete" for probe in gui_health["probes"]), gui_health
-        assert not gui_health["ready"], gui_health  # The independently started process has no owned WinSW tree.
+        probes = console_probes("frozen-console-health.json")
+        assert all(probe["ok"] and probe["phase"] == "complete" for probe in probes), probes
         checks.append("frozen_gui_http_and_database_probes_without_scm")
         with httpx.Client(base_url=config.local_url, trust_env=False) as client:
             assert client.get("/").status_code == 200
@@ -303,6 +308,10 @@ def main():
         else:
             raise AssertionError("Web listener remained reachable after stopping the independent process.")
         checks.append("windows_named_event_graceful_stop")
+        probes = console_probes("frozen-console-stopped.json")
+        assert all(not probe["ok"] and probe["phase"] == "connect" and probe["http_status"] is None
+                   and probe["origin"] for probe in probes), probes
+        checks.append("frozen_gui_connection_failure_preserves_diagnostic_phase")
         backup = call("--backup")
         assert backup.returncode == 0, backup.stdout + backup.stderr
         backup_path = Path(backup.stdout.strip().removeprefix("备份完成："))
