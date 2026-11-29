@@ -189,7 +189,7 @@ def current_user_sid():
     return row[1]
 
 
-def protect_config_acl(path: Path, directory: bool, *, service_write=False, allow_owner=False, reader_sid=None):
+def protect_config_acl(path: Path, directory: bool, *, service_access="FRFX", reader_sid=None, inherit_read=True):
     """Replace the private ACL; never inherit data-reader access on credentials."""
     api = ctypes.WinDLL("advapi32", use_last_error=True)
     convert = api.ConvertStringSecurityDescriptorToSecurityDescriptorW
@@ -201,12 +201,14 @@ def protect_config_acl(path: Path, directory: bool, *, service_write=False, allo
     set_security.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD] + [ctypes.c_void_p] * 4
     set_security.restype = wintypes.DWORD
     inherit = "OICI" if directory else ""
-    access = "0x1301bf" if service_write else "FRFX"
-    sddl = f"D:P(A;{inherit};FA;;;BA)(A;{inherit};FA;;;SY)(A;{inherit};{access};;;LS)"
-    if allow_owner:
-        sddl += f"(A;{inherit};FA;;;OW)"
+    # OWNER RIGHTS suppresses the owner's implicit WRITE_DAC. An unelevated
+    # operator can still own an object created by their elevated token.
+    sddl = f"D:P(A;{inherit};FA;;;BA)(A;{inherit};FA;;;SY)(A;{inherit};RC;;;OW)"
+    read_inherit = inherit if inherit_read else ""
+    if service_access:
+        sddl += f"(A;{read_inherit};{service_access};;;LS)"
     if reader_sid:
-        sddl += f"(A;{inherit};FRFX;;;{reader_sid})"
+        sddl += f"(A;{read_inherit};FRFX;;;{reader_sid})"
     descriptor = ctypes.c_void_p()
     if not convert(sddl, 1, ctypes.byref(descriptor), None):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -253,6 +255,11 @@ class ServiceManager:
         except OSError as exc:
             raise ServiceError(f"保护运行配置失败，Windows 错误 {exc.winerror}。", log_dir=self.log_dir) from None
 
+    def protect_data_root(self):
+        from deployment.backup_files import safe_path
+        safe_path(self.config.data_root)
+        protect_config_acl(self.config.data_root, directory=True, reader_sid=current_user_sid(), inherit_read=False)
+
     def repair_data_permissions(self):
         if not ctypes.windll.shell32.IsUserAnAdmin():
             raise RuntimeError("请以管理员身份运行控制台后修复数据访问权限。")
@@ -260,9 +267,7 @@ class ServiceManager:
         self.protect_config()
         sid = current_user_sid()
         operator = "*" + sid
-        self.checked(["icacls.exe", cfg.data_root, "/inheritance:r", "/grant:r",
-                      "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F",
-                      "*S-1-5-19:RX", f"{operator}:RX", "/Q"], "数据根目录权限设置失败。")
+        self.protect_data_root()
         for path, service_access in ((cfg.storage_dir, "M"), (self.log_dir, "M"),
                                      (cfg.data_root / "backups", "RX"), (cfg.data_root / "packages", "RX")):
             if not path.is_dir():

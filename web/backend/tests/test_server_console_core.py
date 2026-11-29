@@ -12,7 +12,7 @@ from deployment.config import DeploymentConfig
 
 
 @pytest.fixture
-def manager(tmp_path, monkeypatch):
+def manager(tmp_path, monkeypatch, isolated_maintenance_acl):
     if os.name == "nt":
         import ctypes
         monkeypatch.setattr(ctypes.windll.shell32, "IsUserAnAdmin", lambda: True)

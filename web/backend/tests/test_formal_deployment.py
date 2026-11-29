@@ -188,6 +188,7 @@ def test_occupied_port_reports_real_pid_before_deployment_mutates(config, monkey
             pass
 
 
+@pytest.mark.usefixtures("isolated_maintenance_acl")
 def test_uninstall_archives_without_touching_database_or_foreign_listener(config, monkeypatch):
     config = replace(config, data_root=config.install_root / "data")
     config.ensure_directories()
@@ -221,6 +222,7 @@ def test_uninstall_archives_without_touching_database_or_foreign_listener(config
     assert not config.data_root.exists()
 
 
+@pytest.mark.usefixtures("isolated_maintenance_acl")
 def test_uninstall_retries_after_open_log_and_preserves_existing_archive(config, monkeypatch):
     if sys.platform != "win32":
         pytest.skip("Windows directory rename with an open child file")
@@ -274,6 +276,7 @@ def test_event_names_are_install_specific(config):
     assert event_name(config, "stop") != event_name(replace(config, data_root=config.data_root / "other"), "stop")
 
 
+@pytest.mark.usefixtures("isolated_maintenance_acl")
 def test_uninstall_reopens_after_firewall_and_residual_failures(config, monkeypatch):
     from deployment import windows_network
     from deployment.network import network_values

@@ -22,9 +22,13 @@ INCOMPLETE = "未完成备份"
 LEGACY = "历史格式备份"
 
 
+class UnsafeMaintenancePath(RuntimeError):
+    """A path is outside the expected filesystem types or boundaries."""
+
+
 def safe_path(path: Path, *, missing=False):
     if not path.is_absolute() or ".." in path.parts:
-        raise ValueError("维护路径必须为绝对路径，不允许越过目录边界。")
+        raise UnsafeMaintenancePath("维护路径必须为绝对路径，不允许越过目录边界。")
     for item in (*reversed(path.parents), path):
         try:
             info = item.lstat()
@@ -34,14 +38,15 @@ def safe_path(path: Path, *, missing=False):
             raise
         if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
                 or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+                or (item != path and not stat.S_ISDIR(info.st_mode))
                 or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)):
-            raise RuntimeError(f"维护路径包含链接、重解析点或异常文件：{item}")
+            raise UnsafeMaintenancePath(f"维护路径包含链接、重解析点或异常文件：{item}")
     return info
 
 
 def inventory(root):
     if not stat.S_ISDIR(safe_path(root).st_mode):
-        raise RuntimeError(f"缺少业务目录：{root}")
+        raise UnsafeMaintenancePath(f"业务目录的类型异常：{root}")
     folders, files = [], {}
     def visit(directory):
         for item in sorted(directory.iterdir()):
@@ -70,11 +75,11 @@ def file_info(path):
     return {"size": info.st_size, "sha256": digest}
 
 
-def make_private(path, *, operator_read=False):
+def make_private(path, *, operator_read=False, service_read=False):
     path.mkdir()
     if os.name == "nt":
         from deployment.service import current_user_sid, protect_config_acl
-        protect_config_acl(path, directory=True, allow_owner=True,
+        protect_config_acl(path, directory=True, service_access="FRFX" if service_read else None,
                            reader_sid=current_user_sid() if operator_read else None)
 
 
@@ -84,11 +89,9 @@ def backup_path(config, name):
     return config.data_root / "backups" / name
 
 
-def copy_storage(source, target, configure=None):
+def copy_storage(source, target):
     folders, sizes = inventory(source)
     target.mkdir()
-    if configure:
-        configure(target)
     for relative in folders:
         (target.parent / relative).mkdir()
     files = {}

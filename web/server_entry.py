@@ -130,15 +130,22 @@ def health_only_until_complete(app, journal):
     from starlette.responses import JSONResponse
     from deployment.config import path_present
 
+    health_paths = {"/api/v1/health", "/api/v1/health/database"}
     open_for_business = False
 
     async def gated(scope, receive, send):
         nonlocal open_for_business
-        if not open_for_business and scope["type"] == "http":
+        if not open_for_business and scope["type"] in {"http", "websocket"}:
             open_for_business = not path_present(journal)
-            if not open_for_business and scope["path"] not in {"/api/v1/health", "/api/v1/health/database"}:
-                await JSONResponse({"detail": "数据维护尚在核验，请稍后重试。"}, status_code=503)(scope, receive, send)
-                return
+            if not open_for_business:
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1013})
+                    return
+                path = scope["path"]
+                if (scope["method"] != "GET" or path not in health_paths
+                        or scope.get("raw_path", path.encode("utf-8")) != path.encode("utf-8")):
+                    await JSONResponse({"detail": "数据维护尚在核验，请稍后重试。"}, status_code=503)(scope, receive, send)
+                    return
         await app(scope, receive, send)
     return gated
 

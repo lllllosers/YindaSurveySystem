@@ -25,7 +25,8 @@ from deployment.database import connect_engine, initialize
 from deployment.provision import create_dedicated_database
 from deployment.service import ServiceManager
 from server_console_core import ServerManager
-from tests.auth_helpers import create_test_user, login_client
+from server_entry import health_only_until_complete
+from tests.auth_helpers import cleanup_test_user, create_test_user, login_client
 from tests.test_result_workflow_api import accept_formal, create_project_batch_and_task, make_formal_result_package
 
 
@@ -59,7 +60,90 @@ def seed_business():
 
 
 @pytest.mark.skipif(os.environ.get("YINDA_UNIFIED_TEST_CLUSTER") != "1", reason="opt-in isolated PG17 only")
-def test_backup_restore_real_database_and_files(tmp_path, monkeypatch):
+def test_r10_health_only_window_preserves_real_audit_records(tmp_path):
+    journal = tmp_path / "data-maintenance.json"
+    journal.touch()
+
+    def audit_count():
+        with SessionLocal() as session:
+            return session.scalar(text("SELECT count(*) FROM audit_events"))
+
+    paths = ("/api/v1/health", "/api/v1/health/database")
+    mutations = ("POST", "PUT", "PATCH", "DELETE")
+    before = audit_count()
+    with TestClient(health_only_until_complete(app, journal)) as client:
+        for path in paths:
+            assert client.get(path).status_code == 200
+            for method in (*mutations, "HEAD", "OPTIONS"):
+                assert client.request(method, path).status_code == 503
+        for path in ("/api/v1/projects", "/api/v1/health/", "/api/v1/%68ealth"):
+            assert client.get(path, follow_redirects=False).status_code == 503
+        assert client.post("/api/v1/projects", json={"name": "blocked"}).status_code == 503
+        assert audit_count() == before
+
+        journal.unlink()
+        assert client.get("/api/v1/projects").status_code == 401
+        for path in paths:
+            assert client.get(path).status_code == 200
+            for method in mutations:
+                assert client.request(method, path).status_code == 405
+        admin = create_test_user("admin")
+        try:
+            login_client(client, admin.username)
+            assert client.get("/api/v1/projects").status_code == 200
+        finally:
+            cleanup_test_user(admin.user_uid)
+    after = audit_count()
+    assert after == before + 9
+    print(json.dumps({"R10": {"audit_before": before, "audit_pending": before, "audit_after": after,
+                              "health_get": 200, "blocked_requests": 503, "normal_health_mutations": 405,
+                              "normal_authenticated_business_get": 200}}))
+
+
+@pytest.mark.parametrize("link_kind", ("hardlink", "junction"))
+def test_r11_refuses_to_use_or_remove_linked_original(tmp_path, isolated_maintenance_acl, link_kind):
+    config = DeploymentConfig(tmp_path / "program", tmp_path / "data", db_password="isolated-test-password")
+    config.ensure_directories()
+    config.save()
+    (config.storage_dir / "file").write_bytes(b"pristine")
+    folder = backup_files.create_target(config)
+    folders, files = backup_files.copy_storage(config.storage_dir, folder / "storage")
+    manifest = {"format": backup_files.FORMAT, "complete": True, "created_at": "test", "database": config.db_name,
+                "installation_id": config.installation_id, "alembic": "head", "build": {"version": "test"},
+                "database_identity": {}, "directories": folders,
+                "files": files | {"database.dump": {"size": 1, "sha256": "0" * 64}}}
+    record = {"operation": "restore", "phase": "changing", "token": uuid4().hex, "safety": {"name": folder.name}}
+    root = data_maintenance.transaction_root(config, record)
+    old = root / "old/storage"
+    outside = tmp_path / "unrelated"
+    outside.mkdir()
+    external_file = outside / "file"
+    external_file.write_bytes(b"pristine")
+    if link_kind == "junction":
+        winapi = pytest.importorskip("_winapi")
+        old.parent.mkdir(parents=True)
+        winapi.CreateJunction(str(outside), str(old))
+    else:
+        old.mkdir(parents=True)
+        os.link(external_file, old / "file")
+    try:
+        replacement = data_maintenance.rollback_storage(config, record, manifest, None)
+        assert replacement != old and replacement.is_relative_to(root)
+        assert record["original_storage"]["condition"] == "unsafe"
+        assert data_maintenance.cleanup(config, record)
+        assert external_file.read_bytes() == (replacement / "file").read_bytes()
+        assert (replacement / "file").stat().st_nlink == 1
+        if link_kind == "junction":
+            assert old.is_junction()
+        else:
+            assert external_file.stat().st_nlink == 2
+    finally:
+        if link_kind == "junction":
+            old.rmdir()
+
+
+@pytest.mark.skipif(os.environ.get("YINDA_UNIFIED_TEST_CLUSTER") != "1", reason="opt-in isolated PG17 only")
+def test_backup_restore_real_database_and_files(tmp_path, monkeypatch, isolated_maintenance_acl):
     import ctypes
     token = uuid4().hex[:8]
     config = DeploymentConfig(tmp_path / "program", tmp_path / "persistent", db_port=int(os.environ["DB_PORT"]),
@@ -129,6 +213,24 @@ def test_backup_restore_real_database_and_files(tmp_path, monkeypatch):
     manifest_b, _ = backup_files.verify(Path(safety["path"]))
     backup_files.check_storage(config.storage_dir, manifest_b)
     assert (config.storage_dir / "extra/only-b.bin").read_bytes() == b"only B"
+
+    held = config.data_root / "held-storage"
+    config.storage_dir.rename(held)
+    with pytest.raises(RuntimeError, match="离线诊断"):
+        console.restore_data(a["name"], digest_a)
+    assert not config.storage_dir.exists() and not startup_state.data_path(config).exists()
+    held.rename(config.storage_dir)
+
+    task_package = next(config.storage_dir.rglob("*.ydtask"))
+    task_package.write_bytes(b"corrupted-current-task")
+    with pytest.raises(RuntimeError, match="离线诊断"):
+        console.restore_data(a["name"], digest_a)
+    assert not startup_state.data_path(config).exists()
+    assert task_package.read_bytes() == b"corrupted-current-task"
+    task_package.write_bytes(task_bytes)
+    backup_files.check_storage(config.storage_dir, manifest_b)
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT name FROM projects WHERE project_uid=:uid"), {"uid": project}) == "项目B"
 
     def clone_a():
         dest = backup_files.create_target(config)
@@ -211,19 +313,54 @@ def test_backup_restore_real_database_and_files(tmp_path, monkeypatch):
         if source.parent.name == "new":
             raise Interrupted
         return original_move(source, target)
-    with monkeypatch.context() as mocked:
-        mocked.setattr(data_maintenance, "move_storage", interrupt_move)
-        with pytest.raises(Interrupted):
-            console.restore_data(a["name"], digest_a)
-    assert startup_state.read_state(config, startup_state.data_path(config))["phase"] == "changing"
-    attempt = subprocess.run([sys.executable, str(WEB / "server_entry.py"), "--config", str(config.config_file), "--serve"],
-                             capture_output=True, encoding="utf-8", timeout=25)
-    assert attempt.returncode == 1 and startup_state.DATA_PENDING in attempt.stdout
-    assert "原数据库与业务文件" in ServerManager(config.install_root).recover_data()
-    assert not startup_state.data_path(config).exists()
-    backup_files.check_storage(config.storage_dir, manifest_b)
-    with engine.connect() as connection:
-        assert connection.scalar(text("SELECT name FROM projects WHERE project_uid=:uid"), {"uid": project}) == "项目B"
+    def assert_start_blocked():
+        command = [sys.executable, str(WEB / "server_entry.py"), "--config", str(config.config_file), "--serve"]
+        attempt = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=25)
+        assert attempt.returncode == 1 and startup_state.DATA_PENDING in attempt.stdout
+
+    journal = startup_state.data_path(config)
+    for fault in ("missing_file", "sha256"):
+        with monkeypatch.context() as mocked:
+            mocked.setattr(data_maintenance, "move_storage", interrupt_move)
+            with pytest.raises(Interrupted):
+                console.restore_data(a["name"], digest_a)
+        pending = startup_state.read_state(config, journal)
+        assert pending["phase"] == "changing"
+        root = data_maintenance.transaction_root(config, pending)
+        broken = root / "old/storage/extra/loose.bin"
+        if fault == "missing_file":
+            broken.unlink()
+        else:
+            broken.write_bytes(b"damaged-B")
+        safety_path = backup_files.backup_path(config, pending["safety"]["name"])
+        assert backup_files.verify(safety_path)[1] == pending["safety"]["digest"]
+        assert_start_blocked()
+        if fault == "sha256":
+            def staging_failed(*_):
+                raise OSError("synthetic re-stage failure")
+
+            with monkeypatch.context() as mocked:
+                mocked.setattr(data_maintenance, "stage_storage", staging_failed)
+                with pytest.raises(OSError, match="re-stage failure"):
+                    ServerManager(config.install_root).recover_data()
+            diagnostic = startup_state.read_state(config, journal)["original_storage"]
+            assert diagnostic["condition"] == "damaged" and "SHA-256" in diagnostic["detail"]
+            assert_start_blocked()
+        result = ServerManager(config.install_root).recover_data()
+        assert "原数据库与业务文件" in result and "原暂存目录已保留" in result
+        assert str(root / "old/storage") in result and not journal.exists()
+        diagnostic = json.loads((root / "rollback-diagnostic.json").read_text(encoding="utf-8"))
+        assert diagnostic["condition"] == "damaged" and diagnostic["path"] == str(root / "old/storage")
+        if fault == "missing_file":
+            assert not broken.exists() and broken.parent.is_dir()
+        else:
+            assert broken.read_bytes() == b"damaged-B"
+        assert backup_files.verify(safety_path)[1] == pending["safety"]["digest"]
+        backup_files.check_storage(config.storage_dir, manifest_b)
+        with engine.connect() as connection:
+            assert connection.scalar(text("SELECT name FROM projects WHERE project_uid=:uid"), {"uid": project}) == "项目B"
+        print(json.dumps({"R11": fault, "rollback": "safety backup", "safety_digest": pending["safety"]["digest"],
+                          "original_retained": True, "database_and_storage_match": True}))
 
     phases = []
     state["state"] = "running"

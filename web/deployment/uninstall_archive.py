@@ -35,10 +35,16 @@ def read_archive(home):
 
 def write_archive(home, record, phase, *, initial=False):
     path = archive_path(home)
-    if initial and safe_path(path.parent, missing=True) is None:
+    if initial:
         path.parent.parent.mkdir(exist_ok=True)
-        safe_path(path.parent.parent)
-        make_private(path.parent)
+    safe_path(path.parent.parent)
+    if os.name == "nt":
+        from deployment.service import protect_config_acl
+        protect_config_acl(path.parent.parent, directory=True)
+    if safe_path(path.parent, missing=True) is None and initial:
+        make_private(path.parent, service_read=True)
+    elif os.name == "nt":
+        protect_config_acl(path.parent, directory=True)
     atomic_write(path, json.dumps(record | {"phase": phase}, ensure_ascii=False), replace_existing=not initial, durable=True)
     record["phase"] = phase
 

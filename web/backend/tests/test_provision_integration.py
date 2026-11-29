@@ -16,7 +16,7 @@ from deployment.provision import create_dedicated_database
 
 
 @pytest.mark.skipif(os.environ.get("YINDA_UNIFIED_TEST_CLUSTER") != "1", reason="explicit isolated PG17 cluster required")
-def test_controlled_provision_initialization_backup_and_no_overwrite(tmp_path):
+def test_controlled_provision_initialization_backup_and_no_overwrite(tmp_path, isolated_maintenance_acl):
     token = uuid4().hex[:8]
     config = DeploymentConfig(tmp_path / "program", tmp_path / "persistent", db_port=int(os.environ["DB_PORT"]),
         db_name="yinda_console_provision_" + token, db_user="yinda_console_user_" + token,
@@ -39,7 +39,8 @@ def test_controlled_provision_initialization_backup_and_no_overwrite(tmp_path):
     (storage / "test-result.ydresult").write_bytes(b"isolated-test-result")
     server = Path(__file__).resolve().parents[2] / "server_entry.py"
     command = [sys.executable, str(server), "--config", str(config.config_file)]
-    backup = subprocess.run(command + ["--backup"], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    backup = subprocess.run(isolated_maintenance_acl(command + ["--backup"]), capture_output=True,
+                            text=True, encoding="utf-8", timeout=60)
     assert backup.returncode == 0, backup.stdout + backup.stderr
     path = Path(backup.stdout.strip().removeprefix("备份完成："))
     assert (path / "storage/test-result.ydresult").read_bytes() == b"isolated-test-result"
