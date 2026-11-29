@@ -10,6 +10,7 @@ import shutil
 from branding import PRODUCT_EXE
 from deployment.config import atomic_write, safe_error, validate_admin
 from deployment.service import LEGACY_TASK_NOTICE, ServiceError, ServiceManager
+from deployment.startup_state import INSTALL_PENDING, NETWORK_PENDING, install_phase, journal_path, read_state
 
 STEPS = (("environment", "检查安装环境"), ("postgres", "检查 PostgreSQL"),
          ("database", "准备专用数据库与运行账号"), ("initialize", "初始化 Web Center"),
@@ -35,6 +36,8 @@ def verify_access(manager, emit):
     emit("verify", "running", "正在检查本机 Web 和数据库。")
     log_path = manager.log_dir / "startup-probes.log"
     ready = manager.wait_ready()
+    if ready:
+        manager.finish_install()
     message = "Web Center 已成功启动。" if ready else "Windows 服务正在运行，网页或数据库就绪尚未确认。可重新检查。"
     emit("verify", "complete" if ready else "pending", message)
     return {"ok": ready, "local_url": manager.config.local_url, "message": message, "log_path": str(log_path)}
@@ -64,6 +67,10 @@ def recheck(config, progress=None):
             progress(step, state, detail)
 
     try:
+        if read_state(config, journal_path(config)) is not None:
+            raise RuntimeError(NETWORK_PENDING)
+        if install_phase(config) == "preparing":
+            raise RuntimeError(INSTALL_PENDING)
         state = manager.status()
         if not state["owned"] or state["state"] != "running":
             raise ServiceError("本安装的 Windows 服务当前未运行。请先启动服务。", status=state, log_dir=manager.log_dir)
@@ -141,12 +148,10 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
             validated = True
             raise RuntimeError("安装后台服务需要 Windows 管理员权限；请右键根目录主程序，选择“以管理员身份运行”后重试。")
         manager = ServiceManager(config)
-        adapters = []
         if config.network_mode == "lan":
             from deployment.network import validate_active
             from deployment.windows_network import network_adapters
-            adapters = network_adapters()
-            validate_active(config, adapters)
+            validate_active(config, network_adapters())
         state = manager.status()
         if state["state"] not in {"absent", "stopped"}:
             raise RuntimeError("请先停止已有 Web 服务，再调整安装配置。")
@@ -163,29 +168,11 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
         config.save()
         write_state = True
         emit(stage, "complete", "程序位置与运行配置已确认。")
-        def install_service():
-            message = manager.install()
-            if config.network_firewall:
-                from deployment.windows_network import Firewall, rule_spec, same_rule
-                firewall = Firewall(config, manager.server)
-                previous = firewall.read()
-                specification = rule_spec(config, adapters)
-                if not same_rule(previous, specification):
-                    try:
-                        if not firewall.write(specification).get("active"):
-                            raise RuntimeError("Windows 未确认专属防火墙规则生效。")
-                    except Exception:
-                        firewall.write(previous)
-                        raise
-                elif not previous.get("active"):
-                    raise RuntimeError("专属防火墙规则未生效，请检查本机策略。")
-            return message
-
         operations = (
             ("postgres", lambda: manager.server_action("--postgres-check", payload=database_admin)),
             ("database", lambda: manager.server_action("--provision", payload=database_admin) if database_admin is not None else "使用指定的现有数据库，不创建或重置账号。"),
             ("initialize", lambda: manager.server_action("--initialize", payload={"mode": mode, "username": username, "password": password})),
-            ("install", install_service), ("start", lambda: manager.control("start", verify=False)),
+            ("install", manager.install), ("start", lambda: manager.control("start", verify=False)),
         )
         for stage, operation in operations:
             emit(stage, "running")

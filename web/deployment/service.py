@@ -539,6 +539,7 @@ class ServiceManager:
         # queryex returns state, Win32 exit, service exit, checkpoint, wait hint and PID in that order.
         numbers = re.findall(r"^[^:\r\n]+:[ \t]*(0x[\da-fA-F]+|\d+)(?=\s|$)", result.stdout, re.MULTILINE)
         status = {"state": "unknown", "owned": owned, "account": account, "automatic": startup == 2,
+                  "start_type": startup,
                   "delayed": startup == 2 and delayed,
                   "query_exit": result.returncode}
         if not result.returncode and len(numbers) >= 7:
@@ -563,7 +564,7 @@ class ServiceManager:
             return False
         raise RuntimeError("无法确认旧版 YindaWebCenter 计划任务状态；请用管理员权限检查。")
 
-    def write_xml(self) -> None:
+    def write_xml(self, *, automatic=True) -> None:
         cfg = self.config
         root = ET.Element("service")
         def add(key, value):
@@ -576,8 +577,9 @@ class ServiceManager:
         add("stopexecutable", self.server)
         add("stoparguments", subprocess.list2cmdline(["--config", str(cfg.config_file), "--stop"]))
         add("workingdirectory", self.server.parent)
-        add("startmode", "Automatic")
-        add("delayedAutoStart", "true")
+        add("startmode", "Automatic" if automatic else "Manual")
+        if automatic:
+            add("delayedAutoStart", "true")
         if cfg.postgres_service_name:
             add("depend", cfg.postgres_service_name)
         add("stoptimeout", "45 sec")
@@ -594,6 +596,8 @@ class ServiceManager:
         atomic_write(self.wrapper.with_suffix(".xml"), ET.tostring(root, encoding="unicode"))
 
     def install(self) -> str:
+        from deployment.startup_state import write_install_phase
+
         if not ctypes.windll.shell32.IsUserAnAdmin():
             raise RuntimeError("安装 Windows 服务需要管理员权限，请右键以管理员身份运行控制台。")
         status = self.status()
@@ -613,11 +617,65 @@ class ServiceManager:
                      "程序目录访问权限设置失败。")
         self.checked(["icacls.exe", self.wrapper.parent, "/grant", "*S-1-5-19:(OI)(CI)RX", "/Q"],
                      "服务程序读取权限设置失败。")
-        self.write_xml()
+        write_install_phase(self.config, "preparing")
         if status["state"] == "stopped":
-            return "已修复本安装的服务文件权限和运行配置。"
-        self.checked([self.wrapper, "install"], "WinSW 注册服务失败。")
-        return "Windows 服务已安装，低权限 LocalService，开机自动启动。"
+            self.checked(["sc.exe", "config", SERVICE_ID, "start=", "demand"], "无法暂停安装期间的自动启动。")
+            self.confirm_manual_install()
+        self.verify_install_firewall(repair=True)
+        self.write_xml(automatic=False)
+        if status["state"] == "absent":
+            self.checked([self.wrapper, "install"], "WinSW 注册服务失败。")
+        self.confirm_manual_install()
+        write_install_phase(self.config, "verifying")
+        return "Windows 服务和获准规则已核验，综合就绪通过后启用延迟自动启动。"
+
+    def confirm_manual_install(self):
+        state = self.status()
+        if (not state.get("owned") or state["state"] != "stopped" or state.get("start_type") != 3
+                or state.get("account", "").casefold() not in {r"nt authority\localservice", "localservice"}):
+            raise RuntimeError("未确认本安装的 LocalService 服务已停止并设为手动启动。")
+
+    def verify_install_firewall(self, *, repair=False):
+        if not self.config.network_firewall:
+            return
+        from deployment.windows_network import Firewall, network_adapters, rule_spec, same_rule
+
+        expected = rule_spec(self.config, network_adapters())
+        firewall = Firewall(self.config, self.server)
+        previous = firewall.read()
+        if repair and not same_rule(previous, expected):
+            try:
+                if not firewall.write(expected).get("active"):
+                    raise RuntimeError("Windows 未确认本安装专属防火墙规则生效。")
+            except Exception:
+                firewall.write(previous)
+                raise
+        elif not same_rule(previous, expected) or not previous.get("active"):
+            raise RuntimeError("本安装专属防火墙规则未通过核验，请接续安装。")
+
+    def finish_install(self):
+        """Finalize only after the caller has confirmed the owned backend is ready."""
+        from deployment.startup_state import INSTALL_PENDING, install_phase, write_install_phase
+
+        phase = install_phase(self.config)
+        if phase == "preparing":
+            raise RuntimeError(INSTALL_PENDING)
+        if phase != "verifying":
+            return
+        try:
+            self.verify_install_firewall()
+        except (OSError, RuntimeError, ValueError):
+            write_install_phase(self.config, "preparing")
+            raise
+        status = self.status()
+        if not status.get("owned") or status["state"] != "running":
+            raise RuntimeError("尚未确认本安装服务运行，暂不启用开机自启。")
+        self.write_xml()
+        self.install_autostart()
+        status = self.status()
+        if not status.get("owned") or not status.get("delayed"):
+            raise RuntimeError("尚未确认 SCM 已启用本安装的延迟自动启动。")
+        write_install_phase(self.config, "complete")
 
     def control(self, action: str, *, verify=True) -> str:
         if action not in {"start", "stop", "restart"}:

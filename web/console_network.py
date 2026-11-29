@@ -234,8 +234,11 @@ class NetworkPage(QWidget):
         config = result.get("config")
         previous = self.snapshot.get("config")
         self.snapshot = result
+        phases = {"applying": "变更未完成", "restoring": "原配置或规则尚未确认恢复",
+                  "verifying_apply": "新配置的启动验证尚未完成", "verifying_restore": "原配置的复服验证尚未完成"}
+        recovery = ("\n待恢复 · " + phases.get(result.get("recovery_phase"), "存在未完成的恢复记录")) if result.get("recovery") else ""
         self.current.setText(active_mode(config) + (f" · Web {config.web_port}\n当前端口监听 {', '.join(result['sockets']) if result.get('sockets') else '无或未核实'}"
-                             if config else "") + ("\n选定网卡的 IPv4 或网段已变化，请重新确认。" if result.get("stale") else ""))
+                             if config else "") + recovery + ("\n选定网卡的 IPv4 或网段已变化，请重新确认。" if result.get("stale") else ""))
         for key, (value, _, _) in self.address_rows.items():
             address = result.get("addresses", {}).get(key)
             record = result.get("verification", {}).get(key)
@@ -260,12 +263,13 @@ class NetworkPage(QWidget):
         config = self.snapshot.get("config")
         state = self.snapshot.get("service", {})
         owned = available and config and state.get("owned") and state.get("state") in {"running", "stopped"}
-        stable = bool(owned and not self.snapshot.get("recovery"))
+        stable = bool(owned and not self.snapshot.get("recovery") and not self.snapshot.get("install_pending"))
         self.scan.setEnabled(available)
         self.apply.setEnabled(stable and self.editor.mode.currentData() != "public")
         self.repair.setEnabled(bool(stable and (config.network_firewall or self.snapshot.get("rule_present"))))
         self.recover.setVisible(bool(self.snapshot.get("recovery")))
-        self.recover.setEnabled(bool(owned))
+        self.recover.setEnabled(bool(available and config and state.get("owned")
+                                     and state.get("state") in {"running", "stopped", "starting", "stopping"}))
         for key, (_, copy, record) in self.address_rows.items():
             address = self.snapshot.get("addresses", {}).get(key, "")
             copy.setEnabled(bool(address))

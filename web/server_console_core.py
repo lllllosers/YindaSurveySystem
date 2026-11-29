@@ -9,6 +9,7 @@ import sys
 
 from deployment.config import DeploymentConfig, atomic_write, safe_error
 from deployment.service import ServiceManager, lan_ipv4, probe_health, probe_installation_health, run
+from deployment.startup_state import INSTALL_PENDING, NETWORK_PENDING, install_phase, journal_path, read_state, write_install_phase
 from deployment.windows_lock import exclusive_maintenance
 from branding import product_version
 
@@ -47,10 +48,9 @@ class ServerManager:
         return config
 
     def stable_config(self) -> DeploymentConfig:
-        from deployment.network_change import journal_path
         config = self.require_config()
-        if journal_path(config).is_file():
-            raise RuntimeError("上次网络变更尚未恢复，请先到“网络访问”恢复原设置。")
+        if read_state(config, journal_path(config)) is not None:
+            raise RuntimeError(NETWORK_PENDING)
         return config
 
     def _log(self, message: str, name: str = "operations") -> None:
@@ -65,6 +65,8 @@ class ServerManager:
     def _control(self, action: str) -> str:
         try:
             config = self.require_config() if action == "stop" else self.stable_config()
+            if action != "stop" and install_phase(config) in {"preparing", "verifying"}:
+                raise RuntimeError(INSTALL_PENDING)
             message = ServiceManager(config).control(action)
             self._log(message)
             return message
@@ -122,13 +124,27 @@ class ServerManager:
         try:
             status = manager.status()
             if status["state"] == "running" and status["owned"]:
-                return manager.control("start")
+                if install_phase(manager.config) == "preparing":
+                    manager.control("stop")
+                else:
+                    try:
+                        manager.verify_install_firewall()
+                    except (RuntimeError, OSError, ValueError):
+                        write_install_phase(manager.config, "preparing")
+                        manager.control("stop")
+                    else:
+                        message = manager.control("start")
+                        manager.finish_install()
+                        return message
+                status = manager.status()
             if status["state"] != "absent" and (not status["owned"] or status["state"] != "stopped"):
                 raise RuntimeError("服务不属于本安装，或尚未停止。请先刷新服务状态。")
             manager.recover_residual()
             manager.check_port()
             manager.install()
-            return manager.control("start")
+            message = manager.control("start")
+            manager.finish_install()
+            return message
         except Exception as exc:
             try:
                 self._log("接续服务启动失败：" + safe_error(exc))
@@ -138,7 +154,10 @@ class ServerManager:
 
     @exclusive_maintenance
     def install_autostart(self):
-        message = ServiceManager(self.stable_config()).install_autostart()
+        config = self.stable_config()
+        if install_phase(config) in {"preparing", "verifying"}:
+            raise RuntimeError(INSTALL_PENDING)
+        message = ServiceManager(config).install_autostart()
         self._log(message)
         return message
 
@@ -155,6 +174,8 @@ class ServerManager:
     def backup(self) -> str:
         """Quiesce Web writes while dumping DB and copying its referenced files."""
         config = self.stable_config()
+        if install_phase(config) in {"preparing", "verifying"}:
+            raise RuntimeError(INSTALL_PENDING)
         manager = ServiceManager(config)
         state = manager.status()
         if not state["owned"] or state["state"] not in {"running", "stopped"}:
@@ -220,6 +241,9 @@ class ServerManager:
             probes=readiness.get("probes", []),
             backup=self.backup_status(config), urls=self.access_urls(config, result["addresses"]))
         result["network_recovery"] = config.config_file.with_name("network-change.json").is_file()
+        result["service_install_pending"] = install_phase(config) in {"preparing", "verifying"}
+        if result["network_recovery"] or result["service_install_pending"]:
+            result.update(web=False, readiness=NETWORK_PENDING if result["network_recovery"] else INSTALL_PENDING)
         try:
             result["database"] = json.loads(manager.server_action("--status"))
         except Exception as exc:
@@ -253,7 +277,6 @@ class ServerManager:
 
     def network_status(self):
         from deployment.network import access_addresses, matching_adapter, verification_key
-        from deployment.network_change import journal_path
         from deployment.windows_network import Firewall, network_adapters, rule_spec, same_rule
         import psutil
 
@@ -263,9 +286,11 @@ class ServerManager:
         if not config:
             return result
         manager = ServiceManager(config)
+        journal = read_state(config, journal_path(config))
         result.update(addresses=access_addresses(config, [adapter.address for adapter in adapters]),
                       stale=config.network_mode == "lan" and not matching_adapter(config, adapters),
-                      recovery=journal_path(config).is_file())
+                      recovery=journal is not None, recovery_phase=journal.get("phase") if journal else None,
+                      install_pending=install_phase(config) in {"preparing", "verifying"})
         try:
             result["sockets"] = sorted({f"{item.laddr.ip}:{item.laddr.port}" for item in psutil.net_connections(kind="tcp4")
                                         if item.status == psutil.CONN_LISTEN and item.laddr.port == config.web_port})
@@ -296,7 +321,10 @@ class ServerManager:
     @exclusive_maintenance
     def apply_network(self, values, expected, *, repair=False):
         from deployment.network_change import apply_network
-        return apply_network(self.require_config(), values, expected, repair=repair)
+        config = self.require_config()
+        if install_phase(config) in {"preparing", "verifying"}:
+            raise RuntimeError(INSTALL_PENDING)
+        return apply_network(config, values, expected, repair=repair)
 
     @exclusive_maintenance
     def recover_network(self):

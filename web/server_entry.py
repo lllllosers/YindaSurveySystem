@@ -43,6 +43,13 @@ def exclusive_instance(config):
 
 
 def serve(config) -> int:
+    from deployment.config import DeploymentConfig
+    from deployment.startup_state import check_backend_start
+
+    current, _ = DeploymentConfig.read_runtime(config.config_file, config.install_root)
+    if current != config:
+        raise RuntimeError("启动期间运行配置已有变化，请重新启动。")
+    check_backend_start(config)
     from deployment.database import preflight
     from deployment.service import event_name, port_available
     import uvicorn

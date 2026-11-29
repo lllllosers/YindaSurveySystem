@@ -1,0 +1,114 @@
+"""Start gates readable by LocalService without granting it maintenance access."""
+from contextlib import contextmanager
+import ctypes
+from ctypes import wintypes
+import json
+from uuid import UUID, uuid4
+
+from deployment.config import atomic_write
+from deployment.network import network_snapshot
+from deployment.windows_lock import api, close_handle, security_attributes, wait
+
+
+NETWORK_PENDING = "网络变更尚待恢复，请在控制台选择“恢复上次网络设置”。"
+INSTALL_PENDING = "Windows 服务安装或防火墙核验尚未完成，请在控制台接续安装。"
+
+
+def journal_path(config):
+    return config.config_file.with_name("network-change.json")
+
+
+def read_state(config, path):
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        raise RuntimeError("无法读取启动保护记录，请核对受保护的运行配置目录。") from None
+    if not isinstance(record, dict) or record.get("installation_id") != config.require_installation_id():
+        raise RuntimeError("启动保护记录与当前安装身份不匹配，请保留记录并核对配置。")
+    return record
+
+
+def permit_name(config, nonce):
+    return f"Global\\YindaWebCenter-network-start-{config.require_installation_id()}-{UUID(nonce).hex}"
+
+
+@contextmanager
+def network_start_permit(config, record, phase):
+    nonce = uuid4().hex
+    create = api("kernel32", "CreateEventW", wintypes.HANDLE, ctypes.c_void_p, wintypes.BOOL,
+                 wintypes.BOOL, wintypes.LPCWSTR)
+    # The backend can consume exactly one signal. It cannot signal this event.
+    with security_attributes("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x00100000;;;LS)") as attributes:
+        handle = create(attributes, False, True, permit_name(config, nonce))
+        error = ctypes.get_last_error()
+    if not handle or error == 183:
+        if handle:
+            close_handle(handle)
+        raise RuntimeError("无法创建本次网络操作的启动许可。")
+    try:
+        atomic_write(journal_path(config), json.dumps(record | {"phase": phase, "nonce": nonce,
+                     "staged": network_snapshot(config)}, ensure_ascii=False))
+        yield
+    finally:
+        close_handle(handle)
+
+
+def consume_network_permit(config, record):
+    if (record.get("phase") not in {"verifying_apply", "verifying_restore"}
+            or record.get("was_running") is not True or record.get("staged") != network_snapshot(config)):
+        return False
+    try:
+        name = permit_name(config, record["nonce"])
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+    open_event = api("kernel32", "OpenEventW", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    handle = open_event(0x00100000, False, name)  # SYNCHRONIZE
+    if not handle:
+        return False
+    try:
+        return wait(handle) == 0
+    finally:
+        close_handle(handle)
+
+
+def install_path(config):
+    return config.config_file.with_name("service-install.json")
+
+
+def install_phase(config):
+    record = read_state(config, install_path(config))
+    if record is not None:
+        if record.get("phase") == "verifying" and record.get("network") != network_snapshot(config):
+            return "preparing"
+        return record.get("phase") if record.get("phase") in {"preparing", "verifying", "complete"} else "preparing"
+    if config.network_firewall:
+        # 03-C2 could register an automatic service before its firewall step failed.
+        try:
+            history = json.loads(config.config_file.with_name("install-status.json").read_text(encoding="utf-8"))["events"]
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError):
+            return "preparing"
+        if not isinstance(history, list) or any(not isinstance(entry, dict) for entry in history):
+            return "preparing"
+        last = next((entry.get("state") for entry in reversed(history) if entry.get("step") == "install"), None)
+        if last in {"failed", "running"}:
+            return "preparing"
+    return None
+
+
+def write_install_phase(config, phase):
+    record = {"installation_id": config.require_installation_id(), "phase": phase}
+    if phase == "verifying":
+        record["network"] = network_snapshot(config)
+    atomic_write(install_path(config), json.dumps(record, ensure_ascii=False))
+
+
+def check_backend_start(config):
+    if install_phase(config) == "preparing":
+        raise RuntimeError(INSTALL_PENDING)
+    record = read_state(config, journal_path(config))
+    if record is not None and not consume_network_permit(config, record):
+        raise RuntimeError(NETWORK_PENDING)

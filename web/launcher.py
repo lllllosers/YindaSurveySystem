@@ -22,6 +22,7 @@ from console_windows import ConsoleAlreadyOpen, ConsoleInstance, request_elevati
 from console_network import LABELS, MODES, NetworkPage, active_mode, card as section_card, note
 from deployment.network import access_addresses, network_snapshot
 from deployment.service import ServiceManager, describe_probe, probe_installation_health
+from deployment.startup_state import INSTALL_PENDING, NETWORK_PENDING, install_phase, journal_path, read_state
 
 STYLE = """
 QWidget { color:#243b59; font-family:'Microsoft YaHei UI'; font-size:14px; }
@@ -151,14 +152,16 @@ class ServerConsole(QMainWindow):
             control.setEnabled(configured)
         service = self.last_status.get("service", {})
         stable_network = not self.last_status.get("network_recovery")
+        pending_install = self.last_status.get("service_install_pending")
         owned = configured and service.get("owned")
         running = owned and service["state"] == "running"
         stopped = owned and service["state"] == "stopped"
-        for action, enabled in (("start", stopped and stable_network), ("stop", running),
-                                ("restart", running and stable_network), ("backup", (running or stopped) and stable_network)):
+        for action, enabled in (("start", stopped and stable_network and not pending_install), ("stop", running),
+                                ("restart", running and stable_network and not pending_install),
+                                ("backup", (running or stopped) and stable_network and not pending_install)):
             self.operation_buttons[action].setEnabled(bool(available and enabled))
             self.tray_operations[action].setEnabled(bool(available and enabled))
-        self.backup_now_button.setEnabled(bool(available and stable_network and (running or stopped)))
+        self.backup_now_button.setEnabled(bool(available and stable_network and not pending_install and (running or stopped)))
         self.tray_status.setText("后台服务 · " + self.service_label(service))
         self.tray.setToolTip(self.tray_status.text())
         self.tray_operations["stop_exit"].setEnabled(bool(available and running))
@@ -167,8 +170,10 @@ class ServerConsole(QMainWindow):
         self.setup_button.setVisible(not configured and not self.status_error and not self.data_archived)
         self.settings_install.setVisible(not configured and not self.data_archived)
         state = service.get("state")
-        self.settings_autostart.setEnabled(bool(available and stable_network and owned and state in {"running", "stopped"} and not service.get("delayed")))
-        self.retry_button.setEnabled(bool(available and stable_network and configured and (state == "absent" or stopped)))
+        self.settings_autostart.setEnabled(bool(available and stable_network and not pending_install and owned
+                                               and state in {"running", "stopped"} and not service.get("delayed")))
+        self.retry_button.setEnabled(bool(available and stable_network and configured
+                                          and (state == "absent" or stopped or (running and pending_install))))
         self.recheck_button.setEnabled(bool(available and running))
         self.repair_acl_button.setEnabled(bool(available and stable_network and configured and (owned or state == "absent")))
         self.uninstall_button.setEnabled(bool(available and stable_network and configured and (running or stopped or state == "absent")))
@@ -868,6 +873,10 @@ def diagnose_health(manager, output):
     try:
         config = manager.require_config()
         readiness = ServiceManager(config).check_readiness()
+        pending = read_state(config, journal_path(config)) is not None
+        incomplete = install_phase(config) in {"preparing", "verifying"}
+        if pending or incomplete:
+            readiness.update(ready=False, reason=NETWORK_PENDING if pending else INSTALL_PENDING)
         state = readiness["service"]
         result = {"source": "frozen" if getattr(sys, "frozen", False) else "source", "version": CONSOLE_VERSION,
                   "service": {key: state.get(key) for key in ("state", "owned", "pid")},

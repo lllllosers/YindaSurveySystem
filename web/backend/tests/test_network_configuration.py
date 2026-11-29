@@ -12,6 +12,7 @@ from deployment.config import DeploymentConfig
 from deployment import network_change, windows_network
 from deployment.network import Adapter, access_addresses, network_snapshot, network_values, validate_active, verification_key
 from deployment.network import OfficeSourceFilter
+from deployment.startup_state import check_backend_start
 
 
 OFFICE = Adapter("7e99934d-8f71-408e-a858-cd2a5c65b924", "办公室以太网", "192.168.1.103", 24,
@@ -113,7 +114,8 @@ def test_lan_source_boundary_uses_transport_peer(config):
 
 @pytest.mark.parametrize("running, failure", [(True, ""), (False, ""), (True, "port"), (True, "save"),
                                                (True, "firewall"), (True, "readiness"), (True, "recovery"),
-                                               (True, "update_rule")])
+                                               (True, "update_rule"), (True, "interrupted_apply"),
+                                               (True, "interrupted_restore")])
 def test_network_transaction_preserves_identity_and_restores_on_failure(config, monkeypatch, running, failure):
     previous_rule = None
     if failure == "update_rule":
@@ -142,7 +144,12 @@ def test_network_transaction_preserves_identity_and_restores_on_failure(config, 
             if failure == "port" and self.config.web_port == proposed["web_port"]:
                 raise RuntimeError("test: occupied")
 
+        def recover_residual(self):
+            pass
+
         def control(self, action):
+            if action == "start" and sys.platform == "win32":
+                check_backend_start(self.config)
             state["calls"].append((action, self.config.web_port))
             state["service"] = "running" if action == "start" else "stopped"
             if action == "start" and self.config.web_port == proposed["web_port"] and failure == "readiness":
@@ -174,7 +181,22 @@ def test_network_transaction_preserves_identity_and_restores_on_failure(config, 
         save(value)
 
     monkeypatch.setattr(network_change, "save_network", save_unless_simulated)
-    if failure:
+    if failure.startswith("interrupted_"):
+        candidate = replace(config, **proposed)
+        if failure == "interrupted_apply":
+            save(candidate)
+        else:
+            candidate = config
+        state["service"] = "stopped"
+        state["rule"] = windows_network.rule_spec(replace(config, **proposed), [OFFICE]) | {"active": True}
+        network_change.journal_path(config).write_text(json.dumps({"installation_id": config.installation_id,
+            "phase": "applying" if failure == "interrupted_apply" else "restoring", "before": before,
+            "was_running": True, "rule_touched": True, "rule_before": None}), encoding="utf-8")
+        verification.unlink()
+        with pytest.raises(RuntimeError, match="网络变更尚待恢复"):
+            check_backend_start(candidate)
+        network_change.restore_network(candidate)
+    elif failure:
         with pytest.raises(RuntimeError, match="occupied" if failure == "port" else "恢复"):
             network_change.apply_network(config, proposed, before)
     else:

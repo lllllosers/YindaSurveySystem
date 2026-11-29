@@ -137,6 +137,7 @@ def test_pipeline_has_step_feedback_and_no_later_actions_after_failure(config, m
         def check_port(self): pass
         def protect_config(self): pass
         def wait_ready(self): return fail_step != "pending"
+        def finish_install(self): actions.append("enable-autostart")
         def server_action(self, action, **kwargs):
             actions.append(action)
             if fail_step == "postgres" and action == "--postgres-check":
@@ -166,6 +167,7 @@ def test_pipeline_has_step_feedback_and_no_later_actions_after_failure(config, m
         assert result["ok"] == (fail_step is None)
         expected = STEPS[:-1] if fail_step == "pending" else STEPS
         assert [row[0] for row in events if row[1] == "complete"] == [step[0] for step in expected]
+        assert ("enable-autostart" in actions) == (fail_step is None)
         if fail_step == "pending":
             assert events[-1][0:2] == ("verify", "pending")
     assert "do-not-store" not in (config.data_root / "logs/install.log").read_text(encoding="utf-8")
