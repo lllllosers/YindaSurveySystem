@@ -183,6 +183,8 @@ def finish_original_service(config, record, manager):
 
 
 def rollback(config, record, work, scratch, manager):
+    if record["phase"] in UPGRADE_TERMINAL:
+        raise RuntimeError("升级事务已结束，不能回退快照。")
     if record["phase"] == "prepared":
         save(config, record, "rolled_back", "升级准备中止，安装状态未进入变更阶段。")
         return 0

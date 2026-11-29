@@ -80,13 +80,20 @@ class UpgradePage(QWidget):
     def load_installation(home):
         config = DeploymentConfig.load(home)
         from deployment.upgrade_package import installed_manifest
+        record = upgrade_handoff.status(config)
         try:
             manifest, _ = installed_manifest(home, legacy=True)
         except (OSError, ValueError, RuntimeError):
-            if not upgrade_handoff.status(config):
+            if not record:
                 raise
             manifest = {}
-        return {"config": config, "installed": manifest, "upgrade": upgrade_handoff.status(config),
+        if record.get("phase") in UPGRADE_TERMINAL and not record.get("service_pending"):
+            try:
+                upgrade_handoff.cleanup_finished(home)
+            except (OSError, RuntimeError):
+                # An exiting worker may still hold the lock. The next opening can retry.
+                pass
+        return {"config": config, "installed": manifest, "upgrade": record,
                 "upgrade_history": upgrade_handoff.history(config)}
 
     def render(self, status):

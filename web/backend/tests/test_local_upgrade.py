@@ -279,6 +279,8 @@ def test_upgrade_commit_point_opens_business_without_offering_rollback(tmp_path)
         assert not startup_state.upgrade_pending(config)
     with pytest.raises(RuntimeError, match="没有待接续"):
         upgrade_handoff.handoff(config.install_root, rollback=True)
+    with pytest.raises(RuntimeError, match="不能回退快照"):
+        upgrade_worker.rollback(config, record, work, tmp_path, None)
 
 
 @pytest.mark.skipif(os.environ.get("YINDA_UNIFIED_TEST_CLUSTER") != "1", reason="explicit isolated PG17 only")
