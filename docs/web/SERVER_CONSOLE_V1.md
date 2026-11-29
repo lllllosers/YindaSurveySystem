@@ -116,6 +116,17 @@ $probe.ExitCode
 
 若失败，查看界面给出的原位置、目标和原因。释放数据目录占用后可关闭并重开控制台，在 **安装与设置 → 接续卸载与归档** 重试。阶段记录位于程序目录内独立的 `config/archive/state.json`，归档目录移动后仍可定位。完成后记录实际归档路径，再决定何时移除程序目录。
 
+## 本地升级与失败接续
+
+升级须使用负责人认可的完整 Windows x64 ZIP 和独立取得的 ZIP SHA-256。SHA-256 用于完整性核验。确认维护窗口，关闭同一安装的其他控制台及专用库的其他维护连接。升级期间网页会暂停访问，操作完成会恢复原后台启停状态。
+
+1. 从原试用构建 `13f4a83de5aa29a0099733bd418b97276180f2a2` 首次接续时，将认可的候选 ZIP 解压到管理员控制的独立目录。保留原 ZIP。在解压目录打开 PowerShell，运行 `& '.\引大调查Web中心.exe' --first-upgrade`。批准 UAC 后，点击 **选择现有安装目录**，选中旧程序所在目录。遇到替换中断、安装目录的控制台暂不可用时，也使用该入口接续。
+2. 后续从已支持升级的安装打开统一控制台的 **升级与维护**。选择 ZIP，输入独立取得的 SHA-256，核验并查看来源、目标构建及数据库结构。仅接受目标清单明确列出的来源及正向迁移路径。
+3. 确认后，独立升级进程接管并显示进度，当前控制台退出。升级会记录原服务配置、禁用 SCM 启动、确认后台退出并隔离旧入口，再制作及核验完整安全备份。安全备份无法生成或核验时，流程在替换前停止。原配置、网络规则、数据根、身份及历史备份保留。
+4. 结束后从原安装目录打开控制台，在 **升级与维护** 查看结果和安全备份位置。原后台停止时，新后台仅作受控就绪检查，并恢复停止。提交前仅允许两个只读健康请求。旧版恢复时如果 DEP-002 仍出现，复核原后台和网页健康，使用 **接续处理** 只能继续恢复服务状态。
+
+异常退出、重启或自动回退受阻时，从已安装控制台或独立解压目录的 `--first-upgrade` 入口查看 **升级与维护 → 接续处理**。准备阶段可重新启动本次升级，进入替换或迁移后的接续将回退原程序、数据库及业务文件。保留数据根 `config/upgrade-state.json`、`config/upgrade-<事务标识>/`、程序目录 `.upgrade-<事务标识>/` 及完整安全备份。回退失败期间普通后台启动持续受阻。升级完成或原数据回退提交并开放业务后，历史记录无法触发快照还原。普通备份恢复继续限于同安装、同数据库、同结构版本。候选状态与真实 Windows 验证事项见验收记录。[候选包验收记录](SERVER_CONSOLE_V1_ACCEPTANCE.md)
+
 ## 开发机构建
 
 在 Windows x64 Python 3.12 独立环境安装 `web/console-requirements.txt` 与 `web/backend/requirements-dev.txt`。在 `web/frontend` 执行 `npm ci`、`npm run build`。使用官方 WinSW v2.12.0 x64 和同版本 `LICENSE.txt`；构建脚本核对固定 SHA256。官方原 Logo 保存于 `web/assets`，`prepare_branding.py` 只做符号裁切及多尺寸 ICO 转换，不重新绘制。
@@ -125,7 +136,7 @@ web/build/console-native-venv/Scripts/python.exe web/prepare_branding.py
 web/build/console-native-venv/Scripts/python.exe web/build_formal_windows.py --winsw web/build/winsw-readiness-input/WinSW-x64.exe
 ```
 
-构建可安装试用包时，在同一命令末尾加 `--trial`。试用包包含源提交、试用标识及文件清单。
+构建可安装试用包时，在同一命令末尾加 `--trial`。试用包包含源提交、试用标识、文件清单和外部 `.zip.sha256`。首次接续候选的升级代次为 1。后续构建用 `--upgrade-generation` 和 `--upgrade-source <完整SHA>=<Alembic版本>` 登记获准来源及更高的升级代次。
 
 每次输出独立 `web/release/web-center-windows/<时间戳>/YindaWebCenter/` 和 `YindaWebCenter-Windows-x64.zip`，不覆盖历史包。唯一构建实现为 `build_formal_windows.py`，唯一 GUI 源码为 `launcher.py`，运维门面为 `server_console_core.py`。`server_setup.py` 是同一 GUI 内的向导，`server_entry.py` 是后台维护程序。manifest 登记入口与文件哈希。后台 EXE 的构建烟测实际读取正式任务附表 JSON，核对 14 类附表身份、合同版本及原始文件 SHA-256。隔离冻结验收还通过 HTTP 下发和下载新任务，重建 Desktop SQLite 历史任务，并使用 Shared 读取器核对两个任务包。
 

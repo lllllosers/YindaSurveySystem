@@ -277,10 +277,22 @@ class ServerManager:
         result["data_recovery"] = read_state(config, data_path(config))
         result["network_recovery"] = config.config_file.with_name("network-change.json").is_file()
         result["service_install_pending"] = install_phase(config) in {"preparing", "verifying"}
+        from deployment import upgrade_handoff
+        from deployment.startup_state import UPGRADE_PENDING, UPGRADE_TERMINAL
+        from deployment.upgrade_package import MANIFEST, installed_manifest
+        result["upgrade"] = upgrade_handoff.status(config)
+        result["upgrade_history"] = upgrade_handoff.history(config)
+        if (self.home / MANIFEST).is_file():
+            try:
+                result["installed"], _ = installed_manifest(self.home, legacy=True)
+            except (OSError, RuntimeError, ValueError):
+                result["installed"] = {}
         if result["network_recovery"] or result["service_install_pending"]:
             result.update(web=False, readiness=NETWORK_PENDING if result["network_recovery"] else INSTALL_PENDING)
         if result["archive"] or result["data_recovery"]:
             result.update(web=False, readiness=ARCHIVE_PENDING if result["archive"] else DATA_PENDING)
+        if result["upgrade"] and result["upgrade"]["phase"] not in UPGRADE_TERMINAL:
+            result.update(web=False, readiness=UPGRADE_PENDING)
         try:
             result["database"] = json.loads(manager.server_action("--status"))
         except Exception as exc:

@@ -14,6 +14,17 @@ NETWORK_PENDING = "网络变更尚待恢复，请在控制台选择“恢复上�
 INSTALL_PENDING = "Windows 服务安装或防火墙核验尚未完成，请在控制台接续安装。"
 DATA_PENDING = "上次数据维护尚未完成，请在控制台的“数据与备份”接续处理。"
 ARCHIVE_PENDING = "卸载或归档尚待处理，请在控制台的“设置”接续。"
+UPGRADE_PENDING = "本地升级尚未完成，请使用升级与维护的接续入口。"
+UPGRADE_TERMINAL = {"committed", "rolled_back"}
+
+
+def upgrade_path(config):
+    return config.config_file.with_name("upgrade-state.json")
+
+
+def upgrade_pending(config):
+    record = read_state(config, upgrade_path(config))
+    return bool(record and record.get("phase") not in UPGRADE_TERMINAL)
 
 
 def journal_path(config):
@@ -130,6 +141,11 @@ def check_backend_start(config):
         raise RuntimeError(INSTALL_PENDING)
     record = read_state(config, journal_path(config))
     data = read_state(config, data_path(config))
+    if upgrade_pending(config):
+        upgrade = read_state(config, upgrade_path(config))
+        if record is not None or data is not None or upgrade.get("phase") != "verifying" or not consume_permit(config, upgrade, "upgrade"):
+            raise RuntimeError(UPGRADE_PENDING)
+        return "upgrade"
     if record is not None and (data is not None or not consume_network_permit(config, record)):
         raise RuntimeError(NETWORK_PENDING)
     if data is None:
@@ -140,7 +156,9 @@ def check_backend_start(config):
     return True
 
 
-def check_other_maintenance(config, *, allow_data=False, allow_archive=False):
+def check_other_maintenance(config, *, allow_data=False, allow_archive=False, allow_upgrade=False):
+    if not allow_upgrade and upgrade_pending(config):
+        raise RuntimeError(UPGRADE_PENDING)
     if not allow_archive and path_present(archive_path(config.install_root)):
         raise RuntimeError(ARCHIVE_PENDING)
     if not allow_data and read_state(config, data_path(config)) is not None:

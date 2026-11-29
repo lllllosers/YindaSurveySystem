@@ -37,12 +37,12 @@ def durable_move(source: Path, target: Path, *, replace_existing=False):
         source.rename(target)
 
 
-def atomic_write(path: Path, content: str, *, replace_existing: bool = True, durable=False) -> None:
+def atomic_write(path: Path, content: str | bytes, *, replace_existing: bool = True, durable=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".yinda-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as output:
-            output.write(content)
+        with os.fdopen(fd, "wb") as output:
+            output.write(content.encode("utf-8") if isinstance(content, str) else content)
             output.flush()
             os.fsync(output.fileno())
         if durable and (replace_existing or os.name == "nt"):

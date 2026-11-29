@@ -11,10 +11,10 @@ from deployment.config import DeploymentConfig
 from deployment.windows_lock import acquire_mutex, api, close_handle, release_mutex, security_attributes, wait
 
 
-def request_elevation(home):
+def request_elevation(home, *, first_upgrade=False):
     elevate = api("shell32", "ShellExecuteW", ctypes.c_void_p, wintypes.HWND, wintypes.LPCWSTR,
                   wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int)
-    parameters = subprocess.list2cmdline(["--home", str(home)])
+    parameters = subprocess.list2cmdline(["--home", str(home)] + (["--first-upgrade"] if first_upgrade else []))
     outcome = elevate(None, "runas", sys.executable, parameters, None, 1)
     return bool(outcome and outcome > 32)
 

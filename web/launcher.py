@@ -20,10 +20,11 @@ from server_setup import SetupWizard, DeploymentProgress
 from branding import PRODUCT_NAME, asset
 from console_windows import ConsoleAlreadyOpen, ConsoleInstance, request_elevation
 from console_network import LABELS, MODES, NetworkPage, active_mode, card as section_card, note
+from console_upgrade import UpgradePage
 from deployment.network import access_addresses, network_snapshot
 from deployment.backup_files import DAMAGED, INCOMPLETE, LEGACY
 from deployment.service import ServiceManager, describe_probe, probe_installation_health
-from deployment.startup_state import INSTALL_PENDING, NETWORK_PENDING, install_phase, journal_path, read_state
+from deployment.startup_state import INSTALL_PENDING, NETWORK_PENDING, UPGRADE_TERMINAL, install_phase, journal_path, read_state
 
 STYLE = """
 QWidget { color:#243b59; font-family:'Microsoft YaHei UI'; font-size:14px; }
@@ -148,7 +149,10 @@ class ServerConsole(QMainWindow):
         configured = self.current is not None
         available = self.active_task is None and not self.wizard_open and not self.data_archived
         data_pending = self.last_status.get("data_recovery")
-        maintenance_available = available and not data_pending and not self.archive_pending
+        upgrade = self.last_status.get("upgrade") or {}
+        upgrading = bool(upgrade and upgrade.get("phase") not in UPGRADE_TERMINAL)
+        maintenance_available = available and not data_pending and not self.archive_pending and not upgrading and not self.upgrade_page.first
+        self.upgrade_page.update_controls()
         for control, needs_config in self.maintenance_controls:
             control.setEnabled(maintenance_available and (configured if needs_config else self.status_checked and not self.status_error))
         for control in self.config_controls:
@@ -217,7 +221,7 @@ class ServerConsole(QMainWindow):
         side_layout.addWidget(sub)
         side_layout.addSpacing(32)
         self.nav = QListWidget()
-        self.nav.addItems(["中心总览", "运行与诊断", "网络访问", "数据与备份", "安装与设置"])
+        self.nav.addItems(["中心总览", "运行与诊断", "网络访问", "数据与备份", "安装与设置", "升级与维护"])
         side_layout.addWidget(self.nav, 1)
         side_layout.addWidget(QLabel("办公室数据中心\nWindows 后台服务"))
         outer.addWidget(side)
@@ -226,7 +230,7 @@ class ServerConsole(QMainWindow):
         self.pages = []
         for title, subtitle in (("Web Center 总览", "引大调查数据采集系统 · 运行状态与数据保护"), ("运行与诊断", "检查环境、管理后台服务、查看运行日志"),
                 ("网络访问", "区分本机检查和办公室其他电脑的访问"), ("数据与备份", "备份和恢复期间暂停本安装的 Web 写入"),
-                ("安装与设置", "首次安装、运行配置与后台服务设置")):
+                ("安装与设置", "首次安装、运行配置与后台服务设置"), ("升级与维护", "核验完整 ZIP 后升级本机安装")):
             page = QWidget()
             layout = QVBoxLayout(page)
             layout.setContentsMargins(30, 27, 30, 22)
@@ -338,6 +342,8 @@ class ServerConsole(QMainWindow):
             if record:
                 record.clicked.connect(lambda checked=False, key=key: self.record_network(key))
         self.build_data_page()
+        self.upgrade_page = UpgradePage(self)
+        self.pages[5].addWidget(self.scroll_panel(self.upgrade_page))
         settings_panel = QWidget()
         settings_layout = QVBoxLayout(settings_panel)
         settings_layout.setContentsMargins(0, 0, 8, 0)
@@ -442,6 +448,23 @@ class ServerConsole(QMainWindow):
 
     def finished(self, name, result):
         if self.closing:
+            return
+        if name in {"upgrade_preview", "upgrade_handoff", "upgrade_first_status"}:
+            self.active_task = None
+            if name == "upgrade_handoff":
+                self.statusBar().showMessage(result)
+                self.exit_console()
+                return
+            if name == "upgrade_preview":
+                self.upgrade_page.reviewed(result)
+            else:
+                self.upgrade_page.reset_selection()
+                self.upgrade_page.render(result)
+            self.update_controls()
+            return
+        if name == "upgrade_cleanup":
+            self.active_task = None
+            self.update_controls()
             return
         if name in {"network_scan", "setup_network"}:
             self.network_inventory = result["adapters"]
@@ -687,6 +710,8 @@ class ServerConsole(QMainWindow):
         self.status_checked = True
         self.status_error = ""
         self.last_status = result
+        if not self.upgrade_page.first:
+            self.upgrade_page.render(result)
         self.current = result["config"]
         self.addresses = result["addresses"]
         archive = result.get("archive")
@@ -798,6 +823,9 @@ class ServerConsole(QMainWindow):
             QMessageBox.warning(self, "操作未完成", message)
         self.active_task = None
         self.update_controls()
+        if name == "upgrade_handoff" and self.upgrade_page.first and self.upgrade_page.home:
+            home = self.upgrade_page.home
+            self.submit("upgrade_first_status", lambda: self.upgrade_page.load_installation(home))
         if name.startswith("network_"):
             QTimer.singleShot(0, self.scan_network)
         QTimer.singleShot(0, self.refresh)
@@ -1066,6 +1094,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--smoke-test", action="store_true")
     modes.add_argument("--probe-health", type=Path, metavar="NEW_JSON")
+    modes.add_argument("--first-upgrade", action="store_true")
     args = parser.parse_args()
     manager = ServerManager(args.home)
     if args.probe_health:
@@ -1076,7 +1105,7 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("YindaSurvey.WebCenter")
         admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
         if frozen and not args.smoke_test and not admin:
-            if request_elevation(manager.home):
+            if (request_elevation(manager.home, first_upgrade=True) if args.first_upgrade else request_elevation(manager.home)):
                 return 0
             ctypes.windll.user32.MessageBoxW(None, "未取得管理员权限，控制台未打开。请重新双击程序并允许 UAC 请求。",
                                              "Web Center", 0x30)
@@ -1090,6 +1119,18 @@ def main():
         if instance:
             instance.claim(manager.home)
         window = ServerConsole(manager, instance=instance, smoke=args.smoke_test)
+        if args.first_upgrade:
+            window.timer.stop()
+            window.upgrade_page.set_first_upgrade()
+            for index in range(5):
+                item = window.nav.item(index)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+            window.nav.setCurrentRow(5)
+            window.update_controls()
+        elif frozen and admin and not args.smoke_test:
+            from deployment.upgrade_handoff import cleanup_finished
+            if (manager.home / "config/deployment.json").is_file():
+                QTimer.singleShot(0, lambda: window.submit("upgrade_cleanup", lambda: cleanup_finished(manager.home)))
         window.show()
         if instance:
             activation = QTimer(window)

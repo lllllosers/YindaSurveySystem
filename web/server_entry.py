@@ -44,7 +44,7 @@ def exclusive_instance(config):
 
 def serve(config) -> int:
     from deployment.config import DeploymentConfig
-    from deployment.startup_state import check_backend_start, data_path
+    from deployment.startup_state import check_backend_start, data_path, upgrade_pending
 
     current, _ = DeploymentConfig.read_runtime(config.config_file, config.install_root)
     if current != config:
@@ -90,7 +90,10 @@ def serve(config) -> int:
             from deployment.network import OfficeSourceFilter
             app = OfficeSourceFilter(app, config)
         if maintenance_start:
-            app = health_only_until_complete(app, data_path(config))
+            if maintenance_start == "upgrade":
+                app = health_only_until_complete(app, pending=lambda: upgrade_pending(config))
+            else:
+                app = health_only_until_complete(app, data_path(config))
         logging_config = deepcopy(uvicorn.config.LOGGING_CONFIG)
         for formatter in logging_config["formatters"].values():
             formatter["fmt"] = "%(asctime)s " + formatter["fmt"]
@@ -126,17 +129,18 @@ def serve(config) -> int:
             kernel.CloseHandle(stop)
 
 
-def health_only_until_complete(app, journal):
+def health_only_until_complete(app, journal=None, *, pending=None):
     from starlette.responses import JSONResponse
     from deployment.config import path_present
 
     health_paths = {"/api/v1/health", "/api/v1/health/database"}
+    pending = pending or (lambda: path_present(journal))
     open_for_business = False
 
     async def gated(scope, receive, send):
         nonlocal open_for_business
         if not open_for_business and scope["type"] in {"http", "websocket"}:
-            open_for_business = not path_present(journal)
+            open_for_business = not pending()
             if not open_for_business:
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1013})
@@ -225,6 +229,8 @@ def check_task_form_contract(expected_sha256: str | None) -> None:
 
 
 def main() -> int:
+    if getattr(sys, "frozen", False):
+        sys.dont_write_bytecode = True
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -233,9 +239,15 @@ def main() -> int:
     parser.add_argument("--expected-form-contract-sha256")
     group = parser.add_mutually_exclusive_group(required=True)
     for action in ("serve", "stop", "check", "initialize", "smoke-test", "diagnose", "status", "backup",
+                   "upgrade-worker", "upgrade-smoke-test",
                    "data-preflight", "data-backup", "data-restore", "data-validate", "provision", "postgres-check"):
         group.add_argument("--" + action, action="store_true")
     args = parser.parse_args()
+    if args.upgrade_smoke_test:
+        os.environ.update(DB_PASSWORD="upgrade-smoke-only-secret", APP_ENV="test")
+        from deployment.upgrade_worker import smoke_test
+        smoke_test()
+        return 0
     if args.smoke_test:
         # Import real binary dependencies and resource readers without any database connection.
         os.environ["DB_PASSWORD"] = "smoke-test-only-secret"
@@ -258,7 +270,7 @@ def main() -> int:
     try:
         if not args.config or not args.config.is_absolute() or not args.config.is_file():
             raise ValueError("缺少正式运行配置。")
-        install_root = Path(sys.executable).resolve().parents[2] if getattr(sys, "frozen", False) else None
+        install_root = Path(sys.executable).resolve().parents[2] if getattr(sys, "frozen", False) and not args.upgrade_worker else None
         config, values = DeploymentConfig.read_runtime(args.config, install_root)
         # A service always uses its own file, never ambient developer DB_* or cwd .env.
         for key in ("APP_ENV", "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD", "DATA_ROOT", "DATA_LAYOUT",
@@ -270,6 +282,9 @@ def main() -> int:
         os.environ.update({k: v for k, v in values.items() if v is not None})
         os.environ.update({key.upper(): str(value) for key, value in asdict(config).items()})
         os.environ["YINDA_CONFIG_FILE"] = str(args.config)
+        if args.upgrade_worker:
+            from deployment.upgrade_worker import run_worker
+            return run_worker(config, json.loads(sys.stdin.read(16384)))
         if args.stop:
             return stop_server(config)
         from deployment.database import initialize, preflight

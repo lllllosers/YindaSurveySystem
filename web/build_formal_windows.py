@@ -13,10 +13,11 @@ import sys
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from branding import PRODUCT_NAME, PRODUCT_EXE, PACKAGE_NAME
+from deployment.upgrade_package import LEGACY, LEGACY_REVISION, REVISION, SHA, WIN_SW_SHA, inspect_zip
 
 WEB = Path(__file__).resolve().parent
 ROOT = WEB.parent
-WINSW_SHA256 = "05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da"
+WINSW_SHA256 = WIN_SW_SHA
 
 
 def clean_build_environment() -> dict[str, str]:
@@ -44,6 +45,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--winsw", type=Path, required=True, help="Official WinSW v2.12.0 x64 executable")
     parser.add_argument("--trial", action="store_true", help="Build a Windows x64 trial package")
+    parser.add_argument("--upgrade-generation", type=int, default=1)
+    parser.add_argument("--upgrade-source", action="append", default=[], metavar="SHA=ALEMBIC")
     args = parser.parse_args()
     if sys.platform != "win32" or sys.maxsize <= 2**32:
         raise SystemExit("请在 Windows x64 构建。")
@@ -66,9 +69,29 @@ def main():
     gui_assets = stage / "gui-assets"
     shutil.copytree(WEB / "assets", gui_assets)
     (gui_assets / "build-info.json").write_text(json.dumps({"version": version, "source_commit": commit}, ensure_ascii=False), encoding="utf-8")
+    migration_assets = stage / "migration-assets"
+    shutil.copytree(WEB / "backend" / "alembic", migration_assets, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     env = clean_build_environment()
     env["PYTHONPATH"] = os.pathsep.join(map(str, (WEB / "backend", WEB, ROOT)))
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.update(DB_PASSWORD="build-smoke-only-secret", APP_ENV="test", YINDA_CONFIG_FILE=str(stage / "nonexistent.env"))
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    sys.dont_write_bytecode = True
+    migrations = Config()
+    migrations.set_main_option("script_location", str(migration_assets))
+    script = ScriptDirectory.from_config(migrations)
+    target_revision = script.get_current_head()
+    sources = {LEGACY: LEGACY_REVISION} if args.upgrade_generation == 1 else {}
+    for value in args.upgrade_source:
+        source, _, revision = value.partition("=")
+        if not SHA.fullmatch(source) or not REVISION.fullmatch(revision) or source == commit:
+            raise SystemExit("升级来源必须提供不同构建的完整 SHA 和 Alembic 版本。")
+        sources[source] = revision
+    if args.upgrade_generation < 1 or not sources:
+        raise SystemExit("须指定有效的升级代次及受支持来源。")
+    for revision in sources.values():
+        list(script.iterate_revisions(target_revision, revision))
     common = [sys.executable, "-m", "PyInstaller", "--onedir", "--noconfirm", "--noupx",
               "--paths", str(WEB), "--paths", str(WEB / "backend"), "--paths", str(ROOT),
               "--workpath", str(stage / "work"), "--specpath", str(stage), "--distpath", str(stage / "dist"),
@@ -83,7 +106,7 @@ def main():
     form_contract = ROOT / "shared" / "forms" / "engineering_form_contract.json"
     form_contract_sha256 = hashlib.sha256(form_contract.read_bytes()).hexdigest()
     server += [
-        "--add-data", f"{WEB / 'backend' / 'alembic'}{os.pathsep}alembic",
+        "--add-data", f"{migration_assets}{os.pathsep}alembic",
         "--add-data", f"{WEB / 'backend' / 'alembic.ini'}{os.pathsep}.",
         "--add-data", f"{WEB / 'frontend' / 'dist'}{os.pathsep}frontend",
         "--add-data", f"{ROOT / 'shared' / 'master_data' / 'official_master_contract.json'}{os.pathsep}shared/master_data",
@@ -109,6 +132,8 @@ def main():
         shutil.copy2(ROOT / "docs" / "web" / name, package / name)
     manifest = {"product_name": PRODUCT_NAME + " Web Center", "version": version, "source_commit": commit, "layout": 2,
                 "gui_entry": "launcher.py", "gui_executable": PRODUCT_EXE, "operations_entry": "server_console_core.py", "winsw": "2.12.0", "winsw_sha256": WINSW_SHA256,
+                "upgrade": {"protocol": 1, "platform": "windows-x64", "generation": args.upgrade_generation,
+                            "alembic": target_revision, "sources": sources},
                 "files": {}}
     if args.trial:
         manifest["channel"] = "trial"
@@ -121,11 +146,17 @@ def main():
     subprocess.run([str(service / "YindaWebServer" / "YindaWebServer.exe"), "--smoke-test",
                     "--expected-form-contract-sha256", form_contract_sha256], env=env, check=True, timeout=60)
     subprocess.run([str(package / PRODUCT_EXE), "--smoke-test"], env=env, check=True, timeout=60)
+    subprocess.run([str(service / "YindaWebServer" / "YindaWebServer.exe"), "--upgrade-smoke-test"],
+                   env=env, check=True, timeout=60)
     archive = output / (f"YindaWebCenter-Windows-x64-trial-{commit[:8]}.zip" if args.trial else PACKAGE_NAME)
     with ZipFile(archive, "w", ZIP_DEFLATED) as zipped:
         for path in package.rglob("*"):
             if path.is_file():
                 zipped.write(path, Path(package.name) / path.relative_to(package))
+    with archive.open("rb") as binary:
+        digest = hashlib.file_digest(binary, "sha256").hexdigest()
+    inspect_zip(archive, digest)
+    archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
     print(f"交付目录：{package}\n交付包：{archive}")
 
 

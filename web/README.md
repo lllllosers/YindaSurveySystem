@@ -15,7 +15,7 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 
 唯一正式部署路线是长期运行的 Windows 电脑、独立 PostgreSQL 17、以 LocalService 运行的 WinSW 后台服务和统一图形控制台。使用冻结包根目录的 `引大调查Web中心.exe` 管理。正式持久化目录直接包含 `config/`、`storage/`、`backups/`、`logs/` 和 `packages/`。候选包使用独立 Windows x64 Python 3.12 构建环境、官方 WinSW 2.12.0 x64 及许可证。生成前端 `dist` 后执行唯一构建入口 `web/build_formal_windows.py --winsw <WinSW-x64.exe>`。源码交付、便携构建及旧控制台兼容构建命令已退役。[部署操作说明](../docs/web/SERVER_CONSOLE_V1.md)
 
-统一控制台支持安装、启停、日志诊断、完整备份和核验、同安装同结构恢复及卸载归档接续。[备份与恢复操作](../docs/web/SERVER_CONSOLE_V1.md#完整备份与数据恢复) · [候选包验收记录](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md) · [Windows 实机验收步骤](../docs/web/SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md) · [Web 业务验收](../docs/web/ACCEPTANCE.md) · [产物管理](../docs/architecture/BUILD_INPUTS.md)
+统一控制台支持安装、启停、日志诊断、完整备份和核验、同安装同结构恢复、卸载归档接续和本地完整 ZIP 升级。[备份与恢复操作](../docs/web/SERVER_CONSOLE_V1.md#完整备份与数据恢复) · [本地升级与失败接续](../docs/web/SERVER_CONSOLE_V1.md#本地升级与失败接续) · [候选包验收记录](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md) · [Windows 实机验收步骤](../docs/web/SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md) · [Web 业务验收](../docs/web/ACCEPTANCE.md) · [产物管理](../docs/architecture/BUILD_INPUTS.md)
 
 正式环境检查使用控制台「运行与诊断」。原源码交付的生产预检已由该入口取代。
 
@@ -28,8 +28,8 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 | 03-B | 完善统一控制台，验证隔离运行并构建 Windows x64 试用包。 |
 | 03-C1 | DEP-002 和 DEF-002 的软件整改已通过定向源码审查。现场原 `FileNotFoundError` 调用位置及真实服务综合就绪仍待核对。 |
 | 03-C2 | R08、R09 软件整改通过定向复审。真实 Windows 防火墙、服务切换和甲方路由器复测留待隔离实机。 |
-| 04-A | 完整备份、同安装恢复及卸载归档接续已完成隔离验证。R10、R11 定向整改待复审，实际服务和权限待综合实机验证。 |
-| 04-B | 计划复用完整备份及恢复能力提供本地升级和失败回退，待负责人推进。 |
+| 04-A | 完整备份、同安装恢复及卸载归档接续的软件复审通过，R10、R11 已关闭。实际服务和权限待综合实机验证。 |
+| 04-B | 本地 ZIP 升级及失败回退。隔离验证和正式形态候选包见验收记录，投用须经独立源码审查、综合实机验收与负责人放行。 |
 | 05 | 根据试用反馈完善业务并持续迭代。原计划的入库规则、任务模块、主数据、Shared 合同和前端组件重构暂缓。 |
 | 06 | 正式生产验收与负责人放行。 |
 
@@ -40,4 +40,4 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 | R03 · 实机访问权限 | 在目标 Windows 环境核对 LocalService 和日常用户的 ACL，确认运行配置、成果、备份及日志各有正确权限。 |
 | R04 · 卸载与归档状态 | 核对卸载、数据归档、失败重试以及控制台重新启动后显示的状态与实际一致。 |
 
-试用构建由唯一入口加 `--trial` 生成，ZIP 名和控制台版本带试用标识，manifest 记录源码提交。安装时使用独立程序和数据目录，先保留安装前证据。04 完成前，更新试用版需先做受控备份并独立验证，禁止直接覆盖在用程序与数据。[试用安装与现场验收](../docs/web/SERVER_CONSOLE_V1.md#03-b-试用安装)
+试用构建由唯一入口加 `--trial` 生成，ZIP 名和控制台版本带试用标识，manifest 记录完整源码 SHA 和获准接续来源。初次使用 04-B 接续须从候选包打开同一控制台的首次升级入口。禁止直接覆盖在用程序与数据。[试用安装与现场验收](../docs/web/SERVER_CONSOLE_V1.md#03-b-试用安装)

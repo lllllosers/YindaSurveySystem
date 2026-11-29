@@ -69,10 +69,10 @@ def database_identity(config, connection, snapshot):
              "major": snapshot["version"] // 10000}, size)
 
 
-def inspect_live(config, connection, *, missing_storage=False, offline=False):
+def inspect_live(config, connection, *, missing_storage=False, offline=False, expected_revision=None):
     snapshot = inspect_database(connection)
     check_adoption(config, "continue", snapshot, allow_missing_storage=missing_storage)
-    if (snapshot["revision"] != ScriptDirectory.from_config(migration_config()).get_current_head()
+    if (snapshot["revision"] != (expected_revision or ScriptDirectory.from_config(migration_config()).get_current_head())
             or json.loads(config.state_file.read_text(encoding="utf-8")).get("phase") != "ready"):
         raise RuntimeError("当前数据库结构或安装阶段不支持本次完整备份或恢复。")
     if offline and connection.scalar(text("""
@@ -173,7 +173,7 @@ def require_space(path, size):
         raise RuntimeError("可用空间不足，请检查备份盘、数据盘和 PostgreSQL 数据盘。")
 
 
-def create_full_backup(config, *, purpose="manual"):
+def create_full_backup(config, *, purpose="manual", expected_revision=None):
     dump, restore = tools(config)
     for path in (config.config_file, config.state_file, config.data_root / "backups"):
         safe_path(path)
@@ -181,7 +181,7 @@ def create_full_backup(config, *, purpose="manual"):
     engine = connect_engine(config)
     try:
         with engine.connect() as connection:
-            snapshot, identity, size = inspect_live(config, connection, offline=True)
+            snapshot, identity, size = inspect_live(config, connection, offline=True, expected_revision=expected_revision)
         require_space(config.data_root / "backups", size + sum(sizes.values()))
         target = create_target(config)
         created_at = datetime.now().astimezone().isoformat()
@@ -193,7 +193,7 @@ def create_full_backup(config, *, purpose="manual"):
         files["database.dump"] = file_info(archive)
         schema = schema_digest(config, restore, archive)
         with engine.connect() as connection:
-            final, final_identity, _ = inspect_live(config, connection, offline=True)
+            final, final_identity, _ = inspect_live(config, connection, offline=True, expected_revision=expected_revision)
             if final != snapshot or final_identity != identity:
                 raise RuntimeError("备份期间数据库身份或结构发生变化。")
             business = business_snapshot(connection, snapshot["tables"], files, target / "storage")
