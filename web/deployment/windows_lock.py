@@ -90,3 +90,33 @@ def exclusive_maintenance(operation):
         with maintenance_lock():
             return operation(*args, **kwargs)
     return wrapped
+
+
+def bind_tool_processes():
+    """Bind a short-lived CLI and its descendants before launching any PG tool."""
+    if os.name != "nt":
+        return
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [("per_process", ctypes.c_int64), ("per_job", ctypes.c_int64), ("flags", wintypes.DWORD),
+                    ("min_working_set", ctypes.c_size_t), ("max_working_set", ctypes.c_size_t),
+                    ("active_processes", wintypes.DWORD), ("affinity", ctypes.c_size_t),
+                    ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD)]
+
+    class Limits(ctypes.Structure):
+        _fields_ = [("basic", BasicLimits), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+    job = api("kernel32", "CreateJobObjectW", wintypes.HANDLE, ctypes.c_void_p, wintypes.LPCWSTR)(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits = Limits()
+    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    configure = api("kernel32", "SetInformationJobObject", wintypes.BOOL, wintypes.HANDLE,
+                    ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    assign = api("kernel32", "AssignProcessToJobObject", wintypes.BOOL, wintypes.HANDLE, wintypes.HANDLE)
+    current = api("kernel32", "GetCurrentProcess", wintypes.HANDLE)()
+    if not configure(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) or not assign(job, current):
+        error = ctypes.get_last_error()
+        close_handle(job)
+        raise RuntimeError(f"无法保护 PostgreSQL 工具的进程退出（Windows 错误 {error}）。")
+    # The kernel closes this non-inheritable handle on CLI exit, including forced termination.

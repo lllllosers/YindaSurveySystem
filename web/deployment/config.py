@@ -22,7 +22,22 @@ def validate_admin(username: str, password: str) -> str:
     return username
 
 
-def atomic_write(path: Path, content: str, *, replace_existing: bool = True) -> None:
+def durable_move(source: Path, target: Path, *, replace_existing=False):
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+        move.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+        move.restype = wintypes.BOOL
+        if not move(str(source), str(target), 0x8 | int(replace_existing)):  # MOVEFILE_WRITE_THROUGH
+            raise ctypes.WinError(ctypes.get_last_error())
+    elif replace_existing:
+        os.replace(source, target)
+    else:
+        source.rename(target)
+
+
+def atomic_write(path: Path, content: str, *, replace_existing: bool = True, durable=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".yinda-")
     try:
@@ -30,7 +45,9 @@ def atomic_write(path: Path, content: str, *, replace_existing: bool = True) -> 
             output.write(content)
             output.flush()
             os.fsync(output.fileno())
-        if replace_existing:
+        if durable and (replace_existing or os.name == "nt"):
+            durable_move(Path(name), path, replace_existing=replace_existing)
+        elif replace_existing:
             os.replace(name, path)
         elif os.name == "nt":
             # Windows rename fails if a competing first installation already wrote the file.

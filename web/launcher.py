@@ -12,7 +12,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-    QPushButton, QScrollArea, QStackedWidget, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+    QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "backend"))
 from server_console_core import CONSOLE_VERSION, ServerManager, safe_error
@@ -21,6 +21,7 @@ from branding import PRODUCT_NAME, asset
 from console_windows import ConsoleAlreadyOpen, ConsoleInstance, request_elevation
 from console_network import LABELS, MODES, NetworkPage, active_mode, card as section_card, note
 from deployment.network import access_addresses, network_snapshot
+from deployment.backup_files import DAMAGED, INCOMPLETE, LEGACY
 from deployment.service import ServiceManager, describe_probe, probe_installation_health
 from deployment.startup_state import INSTALL_PENDING, NETWORK_PENDING, install_phase, journal_path, read_state
 
@@ -146,8 +147,10 @@ class ServerConsole(QMainWindow):
     def update_controls(self):
         configured = self.current is not None
         available = self.active_task is None and not self.wizard_open and not self.data_archived
+        data_pending = self.last_status.get("data_recovery")
+        maintenance_available = available and not data_pending and not self.archive_pending
         for control, needs_config in self.maintenance_controls:
-            control.setEnabled(available and (configured if needs_config else self.status_checked and not self.status_error))
+            control.setEnabled(maintenance_available and (configured if needs_config else self.status_checked and not self.status_error))
         for control in self.config_controls:
             control.setEnabled(configured)
         service = self.last_status.get("service", {})
@@ -159,25 +162,37 @@ class ServerConsole(QMainWindow):
         for action, enabled in (("start", stopped and stable_network and not pending_install), ("stop", running),
                                 ("restart", running and stable_network and not pending_install),
                                 ("backup", (running or stopped) and stable_network and not pending_install)):
-            self.operation_buttons[action].setEnabled(bool(available and enabled))
-            self.tray_operations[action].setEnabled(bool(available and enabled))
-        self.backup_now_button.setEnabled(bool(available and stable_network and not pending_install and (running or stopped)))
+            self.operation_buttons[action].setEnabled(bool(maintenance_available and enabled))
+            self.tray_operations[action].setEnabled(bool(maintenance_available and enabled))
+        data_available = maintenance_available and stable_network and not pending_install and (running or stopped)
+        self.backup_now_button.setEnabled(bool(data_available))
+        selection = self.selected_backup()
+        self.verify_backup_button.setEnabled(bool(maintenance_available and configured and stable_network
+                                                  and selection.get("digest")))
+        self.restore_backup_button.setEnabled(bool(data_available and selection.get("recoverable")
+                                                   and selection.get("alembic") == self.last_status.get("database", {}).get("revision")))
+        self.backup_detail_button.setEnabled(bool(selection))
+        self.data_recover_button.setVisible(bool(data_pending))
+        self.data_recover_button.setEnabled(bool(available and stable_network and configured and not self.archive_pending))
+        self.data_rollback_button.setVisible(bool(data_pending and data_pending.get("phase") == "target_ready"))
+        self.data_rollback_button.setEnabled(self.data_recover_button.isEnabled())
         self.tray_status.setText("后台服务 · " + self.service_label(service))
         self.tray.setToolTip(self.tray_status.text())
-        self.tray_operations["stop_exit"].setEnabled(bool(available and running))
+        self.tray_operations["stop_exit"].setEnabled(bool(maintenance_available and running))
         self.tray_exit.setEnabled(not self.active_task and not self.wizard_open)
         self.retry_archive_button.setVisible(self.archive_pending)
-        self.setup_button.setVisible(not configured and not self.status_error and not self.data_archived)
-        self.settings_install.setVisible(not configured and not self.data_archived)
+        self.retry_archive_button.setEnabled(available and self.archive_pending)
+        self.setup_button.setVisible(not configured and not self.status_error and not self.data_archived and not self.archive_pending)
+        self.settings_install.setVisible(not configured and not self.data_archived and not self.archive_pending)
         state = service.get("state")
-        self.settings_autostart.setEnabled(bool(available and stable_network and not pending_install and owned
+        self.settings_autostart.setEnabled(bool(maintenance_available and stable_network and not pending_install and owned
                                                and state in {"running", "stopped"} and not service.get("delayed")))
-        self.retry_button.setEnabled(bool(available and stable_network and configured
+        self.retry_button.setEnabled(bool(maintenance_available and stable_network and configured
                                           and (state == "absent" or stopped or (running and pending_install))))
-        self.recheck_button.setEnabled(bool(available and running))
-        self.repair_acl_button.setEnabled(bool(available and stable_network and configured and (owned or state == "absent")))
-        self.uninstall_button.setEnabled(bool(available and stable_network and configured and (running or stopped or state == "absent")))
-        self.network.enable_actions(available and not self.status_error)
+        self.recheck_button.setEnabled(bool(maintenance_available and running))
+        self.repair_acl_button.setEnabled(bool(maintenance_available and stable_network and configured and (owned or state == "absent")))
+        self.uninstall_button.setEnabled(bool(maintenance_available and stable_network and configured and (running or stopped or state == "absent")))
+        self.network.enable_actions(maintenance_available and not self.status_error)
 
     def _build(self):
         workspace = QWidget()
@@ -210,7 +225,7 @@ class ServerConsole(QMainWindow):
         outer.addWidget(self.stack, 1)
         self.pages = []
         for title, subtitle in (("Web Center 总览", "引大调查数据采集系统 · 运行状态与数据保护"), ("运行与诊断", "检查环境、管理后台服务、查看运行日志"),
-                ("网络访问", "区分本机检查和办公室其他电脑的访问"), ("数据与备份", "数据库与成果文件一起保存，完成后记录备份结果"),
+                ("网络访问", "区分本机检查和办公室其他电脑的访问"), ("数据与备份", "备份和恢复期间暂停本安装的 Web 写入"),
                 ("安装与设置", "首次安装、运行配置与后台服务设置")):
             page = QWidget()
             layout = QVBoxLayout(page)
@@ -322,13 +337,7 @@ class ServerConsole(QMainWindow):
         for key, (_, _, record) in self.network.address_rows.items():
             if record:
                 record.clicked.connect(lambda checked=False, key=key: self.record_network(key))
-        self.backup_details = QPlainTextEdit()
-        self.backup_details.setReadOnly(True)
-        self.pages[3].addWidget(self.backup_details)
-        self.backup_now_button = self.button("立即备份数据库与成果文件", lambda: self.action("backup"), "primary",
-                                             maintenance=True, configured=True)
-        self.pages[3].addWidget(self.backup_now_button)
-        self.pages[3].addWidget(self.button("打开备份文件夹", self.open_backups, maintenance=True, configured=True))
+        self.build_data_page()
         settings_panel = QWidget()
         settings_layout = QVBoxLayout(settings_panel)
         settings_layout.setContentsMargins(0, 0, 8, 0)
@@ -363,7 +372,7 @@ class ServerConsole(QMainWindow):
         self.uninstall_button = self.button("卸载后台服务并保留数据", lambda: self.action("uninstall"), "danger",
                                             maintenance=True, configured=True)
         uninstall.addWidget(self.uninstall_button)
-        self.retry_archive_button = self.button("重试归档", lambda: self.action("retry_archive"),
+        self.retry_archive_button = self.button("接续卸载与归档", lambda: self.action("retry_archive"),
                                                 maintenance=True, configured=True)
         uninstall.addWidget(self.retry_archive_button)
         settings_layout.addStretch()
@@ -470,6 +479,10 @@ class ServerConsole(QMainWindow):
             self.log_view.setPlainText(str(result))
         elif name in {"uninstall", "retry_archive"}:
             retry_archive = self.show_archive_result(result)
+        elif name in {"backup", "verify_backup", "restore_data", "recover_data"}:
+            self.data_progress.setText(str(result))
+            self.log_view.setPlainText(str(result))
+            self.statusBar().showMessage("数据维护已完成")
         else:
             self.log_view.setPlainText(str(result))
             self.statusBar().showMessage(str(result).splitlines()[-1])
@@ -486,14 +499,160 @@ class ServerConsole(QMainWindow):
         elif name not in {"preflight", "logs"} and not self.data_archived:
             QTimer.singleShot(0, self.refresh)
 
+    def build_data_page(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 8, 0)
+        overview = section_card(layout, "数据概况")
+        self.backup_details = note("正在检查数据存储。")
+        self.backup_details.setTextFormat(Qt.TextFormat.PlainText)
+        self.backup_details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.backup_details.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        overview.addWidget(self.backup_details)
+        actions = section_card(layout, "常用操作")
+        buttons = QHBoxLayout()
+        self.backup_now_button = self.button("立即备份", lambda: self.action("backup"), "primary")
+        self.verify_backup_button = self.button("核验备份", self.verify_backup)
+        self.restore_backup_button = self.button("恢复数据", self.confirm_data_restore, "danger")
+        self.backup_detail_button = self.button("查看备份详情", self.show_backup_detail)
+        for button in (self.backup_now_button, self.verify_backup_button, self.restore_backup_button,
+                       self.backup_detail_button, self.button("打开备份目录", self.open_backups, configured=True)):
+            buttons.addWidget(button)
+        buttons.addStretch()
+        actions.addLayout(buttons)
+        backups = section_card(layout, "备份历史")
+        self.backup_history = QTreeWidget()
+        self.backup_history.setRootIsDecorated(False)
+        self.backup_history.setUniformRowHeights(True)
+        self.backup_history.setHeaderLabels(["备份时间", "大小", "完整性", "软件版本", "数据库结构"])
+        self.backup_history.setColumnWidth(0, 176)
+        self.backup_history.setColumnWidth(1, 85)
+        self.backup_history.setColumnWidth(2, 145)
+        self.backup_history.setColumnWidth(3, 240)
+        self.backup_history.setMinimumHeight(190)
+        self.backup_history.currentItemChanged.connect(self.update_controls)
+        self.backup_history.itemDoubleClicked.connect(self.show_backup_detail)
+        backups.addWidget(self.backup_history)
+        operation = section_card(layout, "操作进度")
+        self.data_progress = note("暂无正在执行的数据维护。")
+        self.data_progress.setTextFormat(Qt.TextFormat.PlainText)
+        self.data_progress.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        operation.addWidget(self.data_progress)
+        resume = QHBoxLayout()
+        self.data_recover_button = self.button("接续处理", self.confirm_data_recovery, "primary")
+        self.data_rollback_button = self.button("恢复维护前的数据", lambda: self.confirm_data_recovery(rollback=True), "danger")
+        resume.addWidget(self.data_recover_button)
+        resume.addWidget(self.data_rollback_button)
+        resume.addStretch()
+        operation.addLayout(resume)
+        layout.addStretch()
+        scroll = self.scroll_panel(panel)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.pages[3].addWidget(scroll)
+
+    @staticmethod
+    def backup_size(value):
+        if value is None:
+            return "—"
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if value < 1024 or unit == "TB":
+                return f"{value:.1f} {unit}" if unit != "B" else f"{value} B"
+            value /= 1024
+
+    def selected_backup(self):
+        item = self.backup_history.currentItem()
+        return item.data(0, Qt.ItemDataRole.UserRole) if item else {}
+
+    def render_backups(self, status):
+        name = self.selected_backup().get("name")
+        self.backup_history.blockSignals(True)
+        try:
+            self.backup_history.clear()
+            active = None
+            for backup in status.get("backups", ()):
+                stamp = backup.get("created_at") or backup["name"]
+                stamp = stamp[:19].replace("T", " ")
+                build = (backup.get("build") or {}).get("version", "—")
+                item = QTreeWidgetItem([stamp, self.backup_size(backup.get("size")), backup["integrity"],
+                                       build, backup.get("alembic") or "—"])
+                item.setData(0, Qt.ItemDataRole.UserRole, backup)
+                self.backup_history.addTopLevelItem(item)
+                if backup["name"] == name:
+                    active = item
+            if active or self.backup_history.topLevelItemCount():
+                self.backup_history.setCurrentItem(active or self.backup_history.topLevelItem(0))
+        finally:
+            self.backup_history.blockSignals(False)
+        config = status.get("config")
+        if not config:
+            self.backup_details.setText("尚无可用的安装数据。")
+            return
+        phase = (status.get("data_recovery") or {}).get("phase")
+        state = {"preparing": "待确认原服务状态", "changing": "待恢复原数据库与业务文件",
+                 "target_ready": "已核验恢复数据，待接续后台", "rollback_ready": "原数据已核验，待接续后台",
+                 "backup_ready": "待接续原服务状态"}.get(phase, "无待处理维护")
+        backup = status.get("backup") or {}
+        created = backup.get("created_at") or "暂无"
+        self.backup_details.setText(f"最近完整备份　{created[:19].replace('T', ' ')}\n"
+                                    f"数据存储位置　{config.data_root}\n"
+                                    f"数据盘剩余　{status.get('disk', '—')}\n维护状态　{state}")
+        if phase:
+            self.data_progress.setText(state + "。请使用下方接续入口。")
+
+    def show_backup_detail(self):
+        row = self.selected_backup()
+        if not row:
+            return
+        build = row.get("build") or {}
+        detail = f"存储位置　{row['path']}\n数据库　{row.get('database') or '未知'}\n数据库结构　{row.get('alembic') or '未知'}\n"
+        detail += f"软件版本　{build.get('version', '未知')}\n业务文件　{row.get('file_count', '未知')}\n{row['integrity']}"
+        if row["integrity"] == LEGACY:
+            detail += "\n旧格式缺少原始校验清单。请保留原件并由维护人员在隔离环境核对。"
+        elif row["integrity"] in {DAMAGED, INCOMPLETE}:
+            detail += "\n请保留现有目录，核对备份过程和文件后再选择恢复点。"
+        elif not row["recoverable"] or row["alembic"] != self.last_status.get("database", {}).get("revision"):
+            detail += "\n当前安装身份、数据库或结构版本未与此备份匹配。"
+        dialog = QMessageBox(QMessageBox.Icon.Information, "备份详情", detail, QMessageBox.StandardButton.Close, self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.exec()
+
+    def data_task(self, name, handler, *args, **kwargs):
+        if self.submit(name, lambda: handler(*args, **kwargs,
+                       progress=lambda detail: self.bridge.progress.emit("data", "running", detail))):
+            self.data_progress.setText("正在准备维护操作。")
+            self.nav.setCurrentRow(3)
+
+    def verify_backup(self):
+        row = self.selected_backup()
+        if row.get("digest"):
+            self.data_task("verify_backup", self.manager.verify_backup, row["name"])
+
+    def confirm_data_restore(self):
+        row = self.selected_backup()
+        if not row.get("recoverable"):
+            return
+        message = f"恢复点　{row['created_at']}\n{row['path']}\n\n"
+        message += ("备份时间之后的 Web 管理员、业务用户、任务、成果和影像会被替换。"
+                    "恢复前会生成完整安全备份。恢复完成后所有用户需要重新登录。")
+        if (QMessageBox.question(self, "确认所选恢复点", message, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+                and QMessageBox.warning(self, "最后确认", "现在停止后台写入并恢复所选数据？",
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes):
+            self.data_task("restore_data", self.manager.restore_data, row["name"], row["digest"])
+
+    def confirm_data_recovery(self, checked=False, *, rollback=False):
+        message = ("确认用恢复前安全备份替换已恢复的数据？" if rollback else
+                   "确认接续未完成的维护？若数据库或业务目录切换中断，将恢复安全备份中的原数据。")
+        if QMessageBox.question(self, "接续数据维护", message, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.data_task("recover_data", self.manager.recover_data, rollback=rollback)
+
     def show_archive_result(self, result):
         self.archive_pending = result.archive_pending
-        self.data_archived = result.archived
+        self.data_archived = result.archived or result.retained
         self.banner.setText(result.message)
-        self.web_card.set_state("已移除", "Windows 后台服务")
+        self.web_card.set_state("待确认" if result.archive_pending else "已移除", "Windows 后台服务")
         self.statusBar().showMessage("归档待处理" if result.archive_pending else "卸载完成")
         self.log_view.setPlainText(result.message + ("\n\n" + result.diagnostics if result.diagnostics else ""))
-        if result.archived:
+        if self.data_archived:
             self.current = None
             self.last_status = {}
             self.url_label.setText("后台服务已移除")
@@ -504,7 +663,7 @@ class ServerConsole(QMainWindow):
         dialog.setTextFormat(Qt.TextFormat.PlainText)
         if result.diagnostics:
             dialog.setDetailedText(result.diagnostics)
-        retry = dialog.addButton("重试归档", QMessageBox.ButtonRole.ActionRole) if result.archive_pending else None
+        retry = dialog.addButton("接续处理", QMessageBox.ButtonRole.ActionRole) if result.archive_pending else None
         dialog.exec()
         return retry is not None and dialog.clickedButton() is retry
 
@@ -530,10 +689,13 @@ class ServerConsole(QMainWindow):
         self.last_status = result
         self.current = result["config"]
         self.addresses = result["addresses"]
+        archive = result.get("archive")
+        self.archive_pending = bool(archive and archive.archive_pending)
+        self.data_archived = bool(archive and (archive.archived or archive.retained))
+        self.render_backups(result)
         self.statusBar().showMessage("最近检查 " + result["checked_at"])
         if not self.current:
             self.current_checks.setText("尚无本安装的运行配置。")
-            self.archive_pending = False
             self.banner.setText("尚未完成首次安装。请到“安装与设置”开始，控制台会引导创建本系统专用数据库。")
             self.web_card.set_state("尚未安装", "正式 Windows 后台服务")
             self.database_card.set_state("等待配置", "使用本机 PostgreSQL 17")
@@ -542,16 +704,11 @@ class ServerConsole(QMainWindow):
             self.url_hint.setText("尚未配置网络")
             self.autostart_state.setText("开机自启 · 未确认")
             self.settings.setText(f"版本：{CONSOLE_VERSION}\n程序目录：{self.manager.home}\n\n请使用完整交付包。旧版数据接续需由维护人员先制定离线备份方案，本向导不会自动搬迁真实业务数据。")
-            self.backup_details.setPlainText("尚未完成安装。完整备份包含 PostgreSQL 数据库和全部调查成果文件。")
         else:
             config = self.current
             state = result["service"]
-            self.archive_pending = self.archive_pending and state["state"] == "absent"
             connected = result["database"].get("connected", False)
-            if self.archive_pending:
-                self.banner.setText(f"服务已移除，数据仍在原处。\n{config.data_root}\n可在“安装与设置”重试归档。")
-            else:
-                self.banner.setText("上次网络变更尚待恢复。请打开网络访问查看当前状态。" if result.get("network_recovery") else result["readiness"])
+            self.banner.setText(result["readiness"])
             service_label = self.service_label(state)
             probes = [describe_probe(probe) for probe in result.get("probes", [])]
             web, db = probes or ("未执行", "未执行")
@@ -566,13 +723,13 @@ class ServerConsole(QMainWindow):
             revision = database.get("revision")
             self.database_card.set_state("连接正常" if connected else "未连接", f"{config.db_host}:{config.db_port}\n结构：" + ("当前版本" if revision and revision == database.get("head") else "未确认") , connected)
             backup = result["backup"]
-            self.backup_card.set_state("历史备份待核对" if backup.get("legacy") else "已有完整备份" if backup else "暂无完整备份", backup.get("created_at", "建议在使用前创建第一份备份"), bool(backup) and not backup.get("legacy"))
+            self.backup_card.set_state("已有完整备份" if backup else "暂无完整备份",
+                                       backup.get("created_at") or "可在“数据与备份”创建完整备份", bool(backup))
             addresses = access_addresses(config, self.addresses)
             self.url_label.setText("\n".join(f"{LABELS[key]} · {address.splitlines()[0]}" for key, address in addresses.items()))
             self.url_hint.setText("当前模式 · " + active_mode(config) +
                                   (" · 外机可达性见网络检查" if "office" in addresses else ""))
             self.overview_detail.setText(f"版本 {CONSOLE_VERSION}   /   数据盘剩余 {result['disk']}   /   PostgreSQL 服务：{result['postgres_service']}\n环境检查：" + ("通过" if result["preflight"].get("ok") else "尚未执行或需处理"))
-            self.backup_details.setPlainText(("最近完整备份\n" + backup["created_at"] + "\n" + backup["path"] if backup else "暂无经完成标识确认的完整备份。") + f"\n\n备份位置\n{config.data_root / 'backups'}\n\n立即备份会短暂停止本系统 Web 写入，完成后恢复原有运行状态。\n数据库备份与全部成果文件一起保存；失败不会显示为完成。\n恢复界面不在本轮范围内。")
             self.settings.setText(f"{CONSOLE_VERSION}\n程序：{config.install_root}\n数据：{config.data_root}\n"
                                   f"服务：{service_label} · {state.get('account', '账户未确认')}")
             autostart = "未确认或未启用"
@@ -580,6 +737,11 @@ class ServerConsole(QMainWindow):
                 autostart = "自动延迟启动" if state.get("delayed") else "自动启动"
             self.autostart_state.setText("开机自启 · " + autostart)
             self.show_checks(result["preflight"])
+        if archive:
+            self.banner.setText(archive.message)
+            self.settings.setText(archive.message)
+            if not self.current:
+                self.web_card.set_state("后台已移除", archive.message.splitlines()[0])
         self.update_controls()
 
     def failed(self, name, message):
@@ -600,7 +762,7 @@ class ServerConsole(QMainWindow):
                 self.url_label.setText("访问地址未确认")
                 self.url_hint.clear()
                 self.network.render({})
-                self.backup_details.setPlainText(message)
+                self.backup_details.setText(message)
                 self.settings.setText(message)
                 self.overview_detail.clear()
                 self.update_controls()
@@ -617,6 +779,8 @@ class ServerConsole(QMainWindow):
             return
         self.statusBar().showMessage(message)
         self.log_view.setPlainText(message)
+        if name in {"backup", "verify_backup", "restore_data", "recover_data"}:
+            self.data_progress.setText(message)
         if name == "deploy":
             self.finish_install_claim()
             if self.deployment_dialog:
@@ -713,9 +877,12 @@ class ServerConsole(QMainWindow):
     def action(self, name):
         if name == "open":
             return self.open_web()
-        if not self.current or self.active_task or self.wizard_open:
+        if (not self.current and name != "retry_archive") or self.active_task or self.wizard_open:
             return
         if name == "backup" and QMessageBox.question(self, "备份数据库与成果", "备份期间将短暂停止本系统 Web，完成后恢复原有状态。现在开始备份？") != QMessageBox.Yes:
+            return
+        if name == "backup":
+            self.data_task(name, self.manager.backup)
             return
         if name == "uninstall" and QMessageBox.question(
                 self, "卸载 Web Center", "确认停止并卸载本安装的后台服务？数据库、成果和备份会保留。"
@@ -809,6 +976,10 @@ class ServerConsole(QMainWindow):
             self.action("uninstall")
 
     def show_progress(self, step, state, detail):
+        if step == "data":
+            self.data_progress.setText(detail)
+            self.statusBar().showMessage(detail)
+            return
         if self.deployment_dialog:
             if state == "notice":
                 self.deployment_dialog.detail.append(detail)

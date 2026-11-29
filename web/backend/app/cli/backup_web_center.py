@@ -1,4 +1,4 @@
-"""Back up the Web center database and optionally its file storage."""
+"""Development export of the local database and optional file storage."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from app.core.windows_subprocess import hidden_run
 
 
 def create_backup(*, database_only: bool = False, output: Path | None = None) -> Path:
+    if settings.app_env == "production":
+        raise RuntimeError("正式部署请在统一控制台执行完整备份。")
     if settings.data_root and not database_only and not settings.storage_dir.is_dir():
         raise RuntimeError("成果目录丢失，拒绝生成缺少成果文件的完整备份。")
     if settings.data_root:

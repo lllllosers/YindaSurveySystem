@@ -51,6 +51,7 @@ class UninstallResult:
     archive_pending: bool = False
     archived: bool = False
     diagnostics: str = ""
+    retained: bool = False
 
 
 def run(args, **kwargs):
@@ -180,7 +181,15 @@ def port_available(host: str, port: int) -> bool:
         sock.close()
 
 
-def protect_config_acl(path: Path, directory: bool):
+def current_user_sid():
+    result = run(["whoami.exe", "/user", "/fo", "csv", "/nh"], timeout=10)
+    row = next(csv.reader(result.stdout.strip().splitlines()), [])
+    if result.returncode or len(row) != 2 or not re.fullmatch(r"S-1-\d+(?:-\d+)+", row[1]):
+        raise RuntimeError("无法识别当前 Windows 操作员的 SID。")
+    return row[1]
+
+
+def protect_config_acl(path: Path, directory: bool, *, service_write=False, allow_owner=False, reader_sid=None):
     """Replace the private ACL; never inherit data-reader access on credentials."""
     api = ctypes.WinDLL("advapi32", use_last_error=True)
     convert = api.ConvertStringSecurityDescriptorToSecurityDescriptorW
@@ -192,7 +201,12 @@ def protect_config_acl(path: Path, directory: bool):
     set_security.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD] + [ctypes.c_void_p] * 4
     set_security.restype = wintypes.DWORD
     inherit = "OICI" if directory else ""
-    sddl = f"D:P(A;{inherit};FA;;;BA)(A;{inherit};FA;;;SY)(A;{inherit};FRFX;;;LS)"
+    access = "0x1301bf" if service_write else "FRFX"
+    sddl = f"D:P(A;{inherit};FA;;;BA)(A;{inherit};FA;;;SY)(A;{inherit};{access};;;LS)"
+    if allow_owner:
+        sddl += f"(A;{inherit};FA;;;OW)"
+    if reader_sid:
+        sddl += f"(A;{inherit};FRFX;;;{reader_sid})"
     descriptor = ctypes.c_void_p()
     if not convert(sddl, 1, ctypes.byref(descriptor), None):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -244,11 +258,8 @@ class ServiceManager:
             raise RuntimeError("请以管理员身份运行控制台后修复数据访问权限。")
         cfg = self.config
         self.protect_config()
-        result = self.checked(["whoami.exe", "/user", "/fo", "csv", "/nh"], "无法读取部署用户的 Windows SID。")
-        row = next(csv.reader(result.stdout.strip().splitlines()), [])
-        if len(row) != 2 or not re.fullmatch(r"S-1-\d+(?:-\d+)+", row[1]):
-            raise RuntimeError("无法识别部署用户的 Windows SID。")
-        operator = "*" + row[1]
+        sid = current_user_sid()
+        operator = "*" + sid
         self.checked(["icacls.exe", cfg.data_root, "/inheritance:r", "/grant:r",
                       "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F",
                       "*S-1-5-19:RX", f"{operator}:RX", "/Q"], "数据根目录权限设置失败。")
@@ -260,7 +271,7 @@ class ServiceManager:
                 raise RuntimeError(f"数据子目录 {path} 使用链接，请由维护人员单独核对权限。")
             self.checked(["icacls.exe", path, "/grant:r", f"*S-1-5-19:(OI)(CI){service_access}",
                           f"{operator}:(OI)(CI)RX", "/Q"], f"数据子目录 {path} 权限设置失败。")
-        return f"已为当前 Windows 用户 {row[0]} 设置日常读取权限。数据目录：{cfg.data_root}"
+        return f"已为当前 Windows 用户设置日常读取权限。数据目录：{cfg.data_root}"
 
     def check_readiness(self) -> dict:
         """Observe the same registered service and listener across both health requests."""
@@ -418,63 +429,16 @@ class ServiceManager:
     def uninstall(self):
         if not ctypes.windll.shell32.IsUserAnAdmin():
             raise RuntimeError("请以管理员身份运行控制台后卸载。")
-        status = self.status()
-        if status["state"] != "absent":
-            if not status["owned"]:
-                raise RuntimeError("同名服务属于其他安装目录，无法卸载。")
-            self.control("stop")
-            status = self.status()
-            if not status["owned"] or status["state"] != "stopped":
-                raise ServiceError("卸载前未确认本服务已停止。", status=status, log_dir=self.log_dir)
-            self.checked(["sc.exe", "delete", SERVICE_ID], "SCM 删除服务注册失败。")
-            for _ in range(20):
-                if self.status()["state"] == "absent":
-                    break
-                time.sleep(0.5)
-            else:
-                raise RuntimeError("SCM 尚未移除服务注册。请关闭 Windows 服务管理器后重试。")
-        if self.config.network_mode:
-            from deployment.windows_network import Firewall
-            try:
-                Firewall(self.config, self.server).write(None)
-            except (OSError, ValueError, RuntimeError):
-                raise RuntimeError("服务已移除，专属防火墙规则清理未确认。数据保留原处，请重新执行卸载。") from None
-        return self._archive_data()
+        from deployment.startup_state import check_other_maintenance
+        from deployment.uninstall_archive import uninstall
+        check_other_maintenance(self.config, allow_archive=True)
+        return uninstall(self)
 
     def retry_archive(self):
-        if self.status()["state"] != "absent":
-            raise RuntimeError("后台服务仍存在，请先卸载，再归档数据。")
-        return self._archive_data()
-
-    def _archive_data(self):
-        cfg = self.config
-        data = cfg.data_root.resolve()
-        program = cfg.install_root.resolve()
-        try:
-            # Confirm that the backend has exited before attempting the Windows rename.
-            self.recover_residual()
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            return UninstallResult(f"服务已移除，数据仍在原处。\n{data}\n无法确认后台进程已退出，请重试归档。",
-                                   archive_pending=True, diagnostics=str(exc))
-        if not data.is_relative_to(program):
-            return UninstallResult(f"服务已移除，数据仍在原处。\n{data}\n退出控制台后可删除程序目录。")
-        if data == program:
-            raise RuntimeError("数据根等于程序目录，请先由维护人员归档数据。")
-        base = program.with_name(program.name + "-data-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
-        archive = base
-        suffix = 1
-        while os.path.lexists(archive):
-            archive = base.with_name(f"{base.name}-{suffix}")
-            suffix += 1
-        try:
-            data.rename(archive)
-        except OSError as exc:
-            error = f"Windows 错误 {exc.winerror}" if getattr(exc, "winerror", None) is not None else f"错误 {exc.errno}"
-            return UninstallResult(
-                f"服务已移除，数据仍在原处。\n{data}\n归档目标 {archive}\n"
-                f"移动失败（{error}）。请核对目录权限和文件占用后重试归档。",
-                archive_pending=True, diagnostics=self._archive_diagnostics(data, archive.parent))
-        return UninstallResult(f"服务已移除，数据已归档。\n{archive}\n退出控制台后可删除程序目录。", archived=True)
+        from deployment.uninstall_archive import read_archive
+        if read_archive(self.config.install_root) is None:
+            raise RuntimeError("没有待处理的卸载归档，请先执行卸载。")
+        return self.uninstall()
 
     @staticmethod
     def _archive_diagnostics(data, destination_parent):
@@ -510,7 +474,9 @@ class ServiceManager:
 
     def server_action(self, action: str, *, payload: dict | None = None) -> str:
         stream = {"input": json.dumps(payload)} if payload is not None else {"stdin": subprocess.DEVNULL}
-        timeout = {"--backup": 3700, "--status": 12, "--stop": 15}.get(action, 120)
+        timeout = {"--backup": 7200, "--status": 12, "--stop": 15}.get(action, 120)
+        if action.startswith("--data-"):
+            timeout = 7200
         result = run(self.server_command(action), **stream, encoding="utf-8", timeout=timeout)
         if result.returncode:
             # server_entry emits only sanitized operational errors.

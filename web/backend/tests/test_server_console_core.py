@@ -16,6 +16,7 @@ def manager(tmp_path, monkeypatch):
     if os.name == "nt":
         import ctypes
         monkeypatch.setattr(ctypes.windll.shell32, "IsUserAnAdmin", lambda: True)
+    monkeypatch.setattr(core.ServiceManager, "protect_config", lambda self: None)
     config = DeploymentConfig(tmp_path / "program", tmp_path / "persistent", db_password="test-only-password")
     config.ensure_directories()
     config.save()
@@ -68,24 +69,32 @@ def test_preflight_persists_real_result_and_classified_log(manager, monkeypatch)
 @pytest.mark.parametrize("failure", [False, True])
 def test_backup_quiesces_web_and_restores_even_on_failure(manager, monkeypatch, failure):
     order = []
-    monkeypatch.setattr(core.ServiceManager, "status", lambda self: {"owned": True, "state": "running"})
-    monkeypatch.setattr(core.ServiceManager, "control", lambda self, name: order.append(name))
+    state = {"owned": True, "state": "running", "account": "LocalService"}
+    monkeypatch.setattr(core.ServiceManager, "status", lambda self: state)
+    def control(self, name):
+        order.append(name)
+        state["state"] = "stopped" if name == "stop" else "running"
+    monkeypatch.setattr(core.ServiceManager, "control", control)
+    monkeypatch.setattr(core.ServiceManager, "recover_residual", lambda self: None)
     def backup(self, action):
         order.append(action)
+        if action == "--data-preflight":
+            return "1"
         if failure:
             raise RuntimeError("test backup failed")
-        return "备份完成：test-path"
+        return "20261129-101112-000001"
     monkeypatch.setattr(core.ServiceManager, "server_action", backup)
     if failure:
         with pytest.raises(RuntimeError, match="test backup failed"):
             manager.backup()
     else:
         assert "备份完成" in manager.backup()
-    assert order == ["stop", "--backup", "start"]
+    assert order == ["--data-preflight", "stop", "--data-backup", "start"]
 
 
 def test_backup_never_controls_foreign_service(manager, monkeypatch):
     monkeypatch.setattr(core.ServiceManager, "status", lambda self: {"owned": False, "state": "running"})
+    monkeypatch.setattr(core.ServiceManager, "server_action", lambda *_: "1")
     monkeypatch.setattr(core.ServiceManager, "control", lambda *a: pytest.fail("must not stop foreign service"))
     with pytest.raises(RuntimeError, match="归属"):
         manager.backup()
@@ -93,33 +102,39 @@ def test_backup_never_controls_foreign_service(manager, monkeypatch):
 
 def test_stopped_service_backup_does_not_start_it(manager, monkeypatch):
     calls = []
-    monkeypatch.setattr(core.ServiceManager, "status", lambda self: {"owned": True, "state": "stopped"})
+    monkeypatch.setattr(core.ServiceManager, "status", lambda self: {"owned": True, "state": "stopped", "account": "LocalService"})
     monkeypatch.setattr(core.ServiceManager, "control", lambda *a: pytest.fail("must retain stopped state"))
     monkeypatch.setattr(core.ServiceManager, "recover_residual", lambda self: calls.append("quiescent"))
-    monkeypatch.setattr(core.ServiceManager, "server_action", lambda _, name: calls.append(name) or "备份完成：test")
+    monkeypatch.setattr(core.ServiceManager, "server_action", lambda _, name: calls.append(name) or
+                        ("1" if name == "--data-preflight" else "20261129-101112-000001"))
     manager.backup()
-    assert calls == ["quiescent", "--backup"]
+    assert calls == ["--data-preflight", "quiescent", "--data-backup", "quiescent"]
 
 
 def test_stopped_service_backup_refuses_unconfirmed_process_exit(manager, monkeypatch):
-    monkeypatch.setattr(core.ServiceManager, "status", lambda self: {"owned": True, "state": "stopped"})
+    monkeypatch.setattr(core.ServiceManager, "status", lambda self: {"owned": True, "state": "stopped", "account": "LocalService"})
 
     def cannot_confirm(self):
         raise RuntimeError("后台进程未确认退出")
 
     monkeypatch.setattr(core.ServiceManager, "recover_residual", cannot_confirm)
-    monkeypatch.setattr(core.ServiceManager, "server_action", lambda *a: pytest.fail("must not back up active data"))
+    monkeypatch.setattr(core.ServiceManager, "server_action", lambda _, name: "1" if name == "--data-preflight" else
+                        pytest.fail("must not back up active data"))
     with pytest.raises(RuntimeError, match="未确认退出"):
         manager.backup()
 
 
 def test_failed_resume_is_explicit_even_after_successful_backup(manager, monkeypatch):
-    monkeypatch.setattr(core.ServiceManager, "status", lambda self: {"owned": True, "state": "running"})
+    state = {"owned": True, "state": "running", "account": "LocalService"}
+    monkeypatch.setattr(core.ServiceManager, "status", lambda self: state)
     def control(self, name):
         if name == "start":
             raise RuntimeError("cannot resume")
+        state["state"] = "stopped"
     monkeypatch.setattr(core.ServiceManager, "control", control)
-    monkeypatch.setattr(core.ServiceManager, "server_action", lambda *a: "备份完成：test")
+    monkeypatch.setattr(core.ServiceManager, "recover_residual", lambda self: None)
+    monkeypatch.setattr(core.ServiceManager, "server_action", lambda _, name: "1" if name == "--data-preflight" else
+                        "20261129-101112-000001")
     with pytest.raises(RuntimeError, match="Web 未恢复"):
         manager.backup()
 
@@ -131,7 +146,7 @@ def test_partial_backup_is_never_reported_complete(manager):
     assert not manager.backup_status(manager.config)
     (folder / "database.dump").write_bytes(b"PGDMP")
     (folder / "storage").mkdir()
-    assert manager.backup_status(manager.config)["path"] == str(folder)
+    assert not manager.backup_status(manager.config)
 
 
 def test_old_backup_is_visible_but_not_claimed_new_complete_backup(manager):
@@ -140,7 +155,9 @@ def test_old_backup_is_visible_but_not_claimed_new_complete_backup(manager):
     (folder / "manifest.json").write_text(json.dumps({"database": manager.config.db_name, "storage_included": True, "created_at": "old"}))
     (folder / "database.dump").write_bytes(b"PGDMP")
     (folder / "storage").mkdir()
-    assert manager.backup_status(manager.config)["legacy"] is True
+    from deployment.backup_files import LEGACY, history
+    assert history(manager.config)[0]["integrity"] == LEGACY
+    assert not manager.backup_status(manager.config)
 
 
 def test_continuation_never_creates_database_or_saves_config(manager, monkeypatch):

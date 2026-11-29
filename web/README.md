@@ -15,7 +15,7 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 
 唯一正式部署路线是长期运行的 Windows 电脑、独立 PostgreSQL 17、以 LocalService 运行的 WinSW 后台服务和统一图形控制台。使用冻结包根目录的 `引大调查Web中心.exe` 管理。正式持久化目录直接包含 `config/`、`storage/`、`backups/`、`logs/` 和 `packages/`。候选包使用独立 Windows x64 Python 3.12 构建环境、官方 WinSW 2.12.0 x64 及许可证。生成前端 `dist` 后执行唯一构建入口 `web/build_formal_windows.py --winsw <WinSW-x64.exe>`。源码交付、便携构建及旧控制台兼容构建命令已退役。[部署操作说明](../docs/web/SERVER_CONSOLE_V1.md)
 
-当前支持安装、启停、立即备份和日志诊断。恢复与本地版本升级仍待落实。业务验收见 [Web 业务验收](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/ACCEPTANCE.md)。构建输入及候选包保留口径见[产物管理](../docs/architecture/BUILD_INPUTS.md)。技术证据见[候选包验收记录](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md)，管理员安装、服务账户、注销、重启和外机访问见 [Windows 实机验收步骤](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md)。
+统一控制台支持安装、启停、日志诊断、完整备份和核验、同安装同结构恢复及卸载归档接续。[备份与恢复操作](../docs/web/SERVER_CONSOLE_V1.md#完整备份与数据恢复) · [候选包验收记录](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md) · [Windows 实机验收步骤](../docs/web/SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md) · [Web 业务验收](../docs/web/ACCEPTANCE.md) · [产物管理](../docs/architecture/BUILD_INPUTS.md)
 
 正式环境检查使用控制台「运行与诊断」。原源码交付的生产预检已由该入口取代。
 
@@ -27,8 +27,9 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 | --- | --- |
 | 03-B | 完善统一控制台，验证隔离运行并构建 Windows x64 试用包。 |
 | 03-C1 | DEP-002 和 DEF-002 的软件整改已通过定向源码审查。现场原 `FileNotFoundError` 调用位置及真实服务综合就绪仍待核对。 |
-| 03-C2 | 控制台网络配置、跨办公室地址与受限防火墙辅助进入定向源码审查。真实 Windows 防火墙、服务切换和甲方路由器复测留待隔离实机。 |
-| 04 | 升级、恢复、失败回退及运维闭环。 |
+| 03-C2 | R08、R09 软件整改通过定向复审。真实 Windows 防火墙、服务切换和甲方路由器复测留待隔离实机。 |
+| 04-A | 完整备份、同安装恢复及卸载归档接续已完成隔离验证，待定向复审及综合实机验证。 |
+| 04-B | 计划复用完整备份及恢复能力提供本地升级和失败回退，待负责人推进。 |
 | 05 | 根据试用反馈完善业务并持续迭代。原计划的入库规则、任务模块、主数据、Shared 合同和前端组件重构暂缓。 |
 | 06 | 正式生产验收与负责人放行。 |
 

@@ -323,7 +323,7 @@ def test_archive_failure_dialog_accepts_retry_without_another_uninstall(tmp_path
     def press_retry():
         dialog = app.activeModalWidget()
         if isinstance(dialog, QMessageBox):
-            retry = next((button for button in dialog.buttons() if button.text() == "重试归档"), None)
+            retry = next((button for button in dialog.buttons() if button.text() == "接续处理"), None)
             if retry:
                 clicked.append(dialog.text())
                 retry.click()

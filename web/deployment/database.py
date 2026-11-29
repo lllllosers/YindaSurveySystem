@@ -36,7 +36,7 @@ def inspect_database(connection) -> dict:
             "revision": MigrationContext.configure(connection).get_current_revision(), "version": version}
 
 
-def check_adoption(config: DeploymentConfig, mode: str, snapshot: dict) -> None:
+def check_adoption(config: DeploymentConfig, mode: str, snapshot: dict, *, allow_missing_storage=False) -> None:
     if mode not in {"new", "continue"}:
         raise ValueError("请选择新部署或接续已有部署。")
     if mode == "new":
@@ -53,7 +53,7 @@ def check_adoption(config: DeploymentConfig, mode: str, snapshot: dict) -> None:
             raise RuntimeError("数据库或数据目录与部署标识不匹配，拒绝接续。")
         if state.get("data_layout") != "flat" or state.get("installation_id") != config.require_installation_id():
             raise RuntimeError("成果目录布局或安装实例标识与原部署不匹配。")
-        if not config.storage_dir.is_dir():
+        if not allow_missing_storage and not config.storage_dir.is_dir():
             raise RuntimeError("登记部署的 storage 目录丢失，拒绝创建空目录替代。")
         if not snapshot["revision"]:
             # A failed new deployment may resume only if the database remains empty.

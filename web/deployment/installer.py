@@ -10,7 +10,8 @@ import shutil
 from branding import PRODUCT_EXE
 from deployment.config import atomic_write, safe_error, validate_admin
 from deployment.service import LEGACY_TASK_NOTICE, ServiceError, ServiceManager
-from deployment.startup_state import INSTALL_PENDING, NETWORK_PENDING, install_phase, journal_path, read_state
+from deployment.startup_state import (INSTALL_PENDING, NETWORK_PENDING, check_other_maintenance,
+                                      install_phase, journal_path, read_state)
 
 STEPS = (("environment", "检查安装环境"), ("postgres", "检查 PostgreSQL"),
          ("database", "准备专用数据库与运行账号"), ("initialize", "初始化 Web Center"),
@@ -138,6 +139,7 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
                 progress(stage, "notice", "安装日志未能写入，请核对数据目录权限。")
     try:
         emit(stage, "running")
+        check_other_maintenance(config)
         if config.config_file.with_name("network-change.json").is_file():
             raise RuntimeError("上次网络变更尚未恢复，请先到“网络访问”恢复原设置。")
         existing = config.prepare_save()

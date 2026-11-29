@@ -24,14 +24,18 @@ def installed_bin() -> str:
 
 
 def dump_executable(configured: str = "") -> Path:
+    return client_executable("pg_dump", configured)
+
+
+def client_executable(name: str, configured: str = "") -> Path:
     folder = configured or installed_bin()
-    result = Path(folder) / ("pg_dump.exe" if os.name == "nt" else "pg_dump")
+    result = Path(folder) / (name + ".exe" if os.name == "nt" else name)
     if not folder or not result.is_file():
-        raise RuntimeError("未找到 PostgreSQL 备份工具，请在运行配置中选择 PostgreSQL 17 的 bin 文件夹。")
+        raise RuntimeError(f"未找到 {name}，请选择 PostgreSQL 17 的 bin 文件夹。")
     from deployment.service import run
     version = run([result, "--version"], timeout=10)
     if version.returncode or not re.search(r"\b17\.", version.stdout):
-        raise RuntimeError("备份工具需使用 PostgreSQL 17 的 pg_dump，请重新选择工具文件夹。")
+        raise RuntimeError(f"{name} 需使用 PostgreSQL 17 版本，请重新选择工具文件夹。")
     return result.resolve()
 
 

@@ -8,8 +8,11 @@ import shutil
 import sys
 
 from deployment.config import DeploymentConfig, atomic_write, safe_error
+from deployment.backup_files import PENDING, VERIFIED, history, verify_selected
 from deployment.service import ServiceManager, lan_ipv4, probe_health, probe_installation_health, run
-from deployment.startup_state import INSTALL_PENDING, NETWORK_PENDING, install_phase, journal_path, read_state, write_install_phase
+from deployment.startup_state import (ARCHIVE_PENDING, DATA_PENDING, INSTALL_PENDING, NETWORK_PENDING,
+    check_other_maintenance, data_path, install_phase, journal_path, read_state, write_install_phase)
+from deployment.uninstall_archive import finish_moved, read_archive, result_for
 from deployment.windows_lock import exclusive_maintenance
 from branding import product_version
 
@@ -35,6 +38,10 @@ class ServerManager:
 
     @property
     def config(self) -> DeploymentConfig | None:
+        record = read_archive(self.home)
+        if record and (record["phase"] in {"archived", "retained"}
+                       or (record["phase"] == "moving" and not Path(record["source"]).exists())):
+            return None
         try:
             (self.home / "config/deployment.json").stat()
         except FileNotFoundError:
@@ -47,8 +54,9 @@ class ServerManager:
             raise RuntimeError("请先完成首次安装。")
         return config
 
-    def stable_config(self) -> DeploymentConfig:
+    def stable_config(self, *, allow_data=False, allow_archive=False) -> DeploymentConfig:
         config = self.require_config()
+        check_other_maintenance(config, allow_data=allow_data, allow_archive=allow_archive)
         if read_state(config, journal_path(config)) is not None:
             raise RuntimeError(NETWORK_PENDING)
         return config
@@ -99,11 +107,24 @@ class ServerManager:
 
     @exclusive_maintenance
     def uninstall(self):
-        return ServiceManager(self.stable_config()).uninstall()
+        return ServiceManager(self.stable_config(allow_archive=True)).uninstall()
 
     @exclusive_maintenance
     def retry_archive(self):
-        return ServiceManager(self.stable_config()).retry_archive()
+        record = read_archive(self.home)
+        if not record:
+            raise RuntimeError("没有待处理的卸载归档。")
+        if record["phase"] in {"archived", "retained"}:
+            return result_for(record)
+        if record["phase"] == "moving" and self.config is None:
+            prior = DeploymentConfig(self.home, Path(record["source"]), installation_id=record["installation_id"])
+            manager = ServiceManager(prior)
+            if manager.status()["state"] != "absent":
+                raise RuntimeError("出现同名服务，请核对实际归属并保留归档目录。")
+            manager.recover_residual()
+            if finish_moved(self.home, record):
+                return result_for(record)
+        return ServiceManager(self.stable_config(allow_archive=True)).retry_archive()
 
     @exclusive_maintenance
     def repair_data_permissions(self):
@@ -116,7 +137,7 @@ class ServerManager:
     @exclusive_maintenance
     def recheck(self, *, progress=None):
         from deployment.installer import recheck
-        return recheck(self.require_config(), progress)
+        return recheck(self.stable_config(), progress)
 
     @exclusive_maintenance
     def retry_startup(self):
@@ -171,45 +192,61 @@ class ServerManager:
         return result
 
     @exclusive_maintenance
-    def backup(self) -> str:
-        """Quiesce Web writes while dumping DB and copying its referenced files."""
+    def backup(self, *, progress=None) -> str:
+        from deployment.data_maintenance import full_backup
         config = self.stable_config()
         if install_phase(config) in {"preparing", "verifying"}:
             raise RuntimeError(INSTALL_PENDING)
-        manager = ServiceManager(config)
-        state = manager.status()
-        if not state["owned"] or state["state"] not in {"running", "stopped"}:
-            raise RuntimeError("仅能备份此目录已确认归属的正式服务；请先安装服务或等待状态稳定。")
-        resume = state["state"] == "running"
-        if resume:
-            manager.control("stop")
-        else:
-            manager.recover_residual()
-        message = ""
-        failure = None
         try:
-            message = manager.server_action("--backup")
-            if not message.startswith("备份完成："):
-                raise RuntimeError("备份未返回完成标识，请检查备份日志。")
+            result = full_backup(ServiceManager(config), progress)
         except Exception as exc:
-            failure = exc
-        finally:
-            try:
-                self._log(safe_error(failure) if failure else message, "backup")
-            except (OSError, ValueError, KeyError):
-                pass
-            if resume:
-                try:
-                    manager.control("start")
-                except Exception:
-                    raise RuntimeError((message or "备份未完成。") + "\n备份后 Web 未恢复运行，请在运行管理中检查并启动服务。") from None
-        if failure:
-            raise failure
-        return message + ("\nWeb 服务已恢复运行。" if resume else "")
+            self.log_data_result(safe_error(exc))
+            raise
+        self.log_data_result(result)
+        return result
+
+    def log_data_result(self, message):
+        try:
+            self._log(message, "backup")
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    @exclusive_maintenance
+    def verify_backup(self, name, *, progress=None):
+        if progress:
+            progress("正在读取并计算数据库备份和业务文件的 SHA-256")
+        manifest, _ = verify_selected(self.stable_config(), name)
+        return f"完整性核验通过。已核对数据库备份与 {len(manifest['files']) - 1} 个业务文件。"
+
+    @exclusive_maintenance
+    def restore_data(self, name, digest, *, progress=None):
+        from deployment.data_maintenance import restore
+        config = self.stable_config()
+        if install_phase(config) in {"preparing", "verifying"}:
+            raise RuntimeError(INSTALL_PENDING)
+        try:
+            result = restore(ServiceManager(config), name, digest, progress)
+        except Exception as exc:
+            self.log_data_result(safe_error(exc))
+            raise
+        self.log_data_result(result)
+        return result
+
+    @exclusive_maintenance
+    def recover_data(self, *, rollback=False, progress=None):
+        from deployment.data_maintenance import recover
+        result = recover(ServiceManager(self.stable_config(allow_data=True)), rollback=rollback, progress=progress)
+        self.log_data_result(result)
+        return result
 
     @exclusive_maintenance
     def deploy(self, config, mode, username, password, database_admin=None, *, progress=None):
         from deployment.installer import deploy
+        if read_archive(self.home) or read_archive(config.install_root):
+            raise RuntimeError(ARCHIVE_PENDING)
+        existing = self.config
+        if existing:
+            check_other_maintenance(existing)
         try:
             message = deploy(self.home, config, mode, username, password, database_admin=database_admin, progress=progress)
         except Exception:
@@ -220,30 +257,30 @@ class ServerManager:
         self._log(message["message"])
         return message
 
-    def backup_status(self, config) -> dict:
-        for path in sorted((config.data_root / "backups").glob("*/manifest.json"), reverse=True):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if data.get("complete") is not False and data.get("database") == config.db_name and data.get("storage_included") and (path.parent / "database.dump").is_file() and (path.parent / "storage").is_dir():
-                    return {"created_at": data["created_at"], "path": str(path.parent), "legacy": data.get("complete") is not True}
-            except (OSError, ValueError, KeyError):
-                pass
-        return {}
+    def backup_status(self, config, rows=None) -> dict:
+        return next((item for item in (history(config) if rows is None else rows) if item["integrity"] in {PENDING, VERIFIED}
+                     and item["recoverable"]), {})
 
     def status(self) -> dict:
         config = self.config
         result = {"config": config, "addresses": lan_ipv4(), "version": CONSOLE_VERSION, "checked_at": datetime.now().strftime("%H:%M:%S")}
+        archive = read_archive(self.home)
+        result["archive"] = result_for(archive) if archive else None
         if not config:
             return result
         manager = ServiceManager(config)
         readiness = manager.check_readiness()
+        rows = history(config)
         result.update(service=readiness["service"], web=readiness["ready"], readiness=readiness["reason"],
             probes=readiness.get("probes", []),
-            backup=self.backup_status(config), urls=self.access_urls(config, result["addresses"]))
+            backup=self.backup_status(config, rows), backups=rows, urls=self.access_urls(config, result["addresses"]))
+        result["data_recovery"] = read_state(config, data_path(config))
         result["network_recovery"] = config.config_file.with_name("network-change.json").is_file()
         result["service_install_pending"] = install_phase(config) in {"preparing", "verifying"}
         if result["network_recovery"] or result["service_install_pending"]:
             result.update(web=False, readiness=NETWORK_PENDING if result["network_recovery"] else INSTALL_PENDING)
+        if result["archive"] or result["data_recovery"]:
+            result.update(web=False, readiness=ARCHIVE_PENDING if result["archive"] else DATA_PENDING)
         try:
             result["database"] = json.loads(manager.server_action("--status"))
         except Exception as exc:
@@ -321,7 +358,7 @@ class ServerManager:
     @exclusive_maintenance
     def apply_network(self, values, expected, *, repair=False):
         from deployment.network_change import apply_network
-        config = self.require_config()
+        config = self.stable_config()
         if install_phase(config) in {"preparing", "verifying"}:
             raise RuntimeError(INSTALL_PENDING)
         return apply_network(config, values, expected, repair=repair)
@@ -329,14 +366,16 @@ class ServerManager:
     @exclusive_maintenance
     def recover_network(self):
         from deployment.network_change import restore_network
-        return restore_network(self.require_config())
+        config = self.require_config()
+        check_other_maintenance(config)
+        return restore_network(config)
 
     @exclusive_maintenance
     def record_network(self, kind, address, expected_key):
         from deployment.network import access_addresses, verification_key
         from deployment.network_change import journal_path
         from deployment.windows_network import network_adapters
-        config = self.require_config()
+        config = self.stable_config()
         if journal_path(config).is_file():
             raise RuntimeError("网络配置尚待恢复，暂不能记录外机可达性。")
         adapters = network_adapters()

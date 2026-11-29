@@ -5,13 +5,15 @@ from ctypes import wintypes
 import json
 from uuid import UUID, uuid4
 
-from deployment.config import atomic_write
+from deployment.config import atomic_write, path_present
 from deployment.network import network_snapshot
 from deployment.windows_lock import api, close_handle, security_attributes, wait
 
 
 NETWORK_PENDING = "网络变更尚待恢复，请在控制台选择“恢复上次网络设置”。"
 INSTALL_PENDING = "Windows 服务安装或防火墙核验尚未完成，请在控制台接续安装。"
+DATA_PENDING = "上次数据维护尚未完成，请在控制台的“数据与备份”接续处理。"
+ARCHIVE_PENDING = "卸载或归档尚待处理，请在控制台的“设置”接续。"
 
 
 def journal_path(config):
@@ -30,37 +32,46 @@ def read_state(config, path):
     return record
 
 
-def permit_name(config, nonce):
-    return f"Global\\YindaWebCenter-network-start-{config.require_installation_id()}-{UUID(nonce).hex}"
+def data_path(config):
+    return config.config_file.with_name("data-maintenance.json")
+
+
+def archive_path(home):
+    return home / "config" / "archive" / "state.json"
+
+
+def permit_name(config, nonce, scope="network"):
+    return f"Global\\YindaWebCenter-{scope}-start-{config.require_installation_id()}-{UUID(nonce).hex}"
 
 
 @contextmanager
-def network_start_permit(config, record, phase):
+def one_start_permit(config, path, record, scope):
     nonce = uuid4().hex
     create = api("kernel32", "CreateEventW", wintypes.HANDLE, ctypes.c_void_p, wintypes.BOOL,
                  wintypes.BOOL, wintypes.LPCWSTR)
     # The backend can consume exactly one signal. It cannot signal this event.
     with security_attributes("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x00100000;;;LS)") as attributes:
-        handle = create(attributes, False, True, permit_name(config, nonce))
+        handle = create(attributes, False, True, permit_name(config, nonce, scope))
         error = ctypes.get_last_error()
     if not handle or error == 183:
         if handle:
             close_handle(handle)
-        raise RuntimeError("无法创建本次网络操作的启动许可。")
+        raise RuntimeError("无法创建本次维护操作的启动许可。")
     try:
-        atomic_write(journal_path(config), json.dumps(record | {"phase": phase, "nonce": nonce,
-                     "staged": network_snapshot(config)}, ensure_ascii=False))
+        atomic_write(path, json.dumps(record | {"nonce": nonce}, ensure_ascii=False))
         yield
     finally:
         close_handle(handle)
 
 
-def consume_network_permit(config, record):
-    if (record.get("phase") not in {"verifying_apply", "verifying_restore"}
-            or record.get("was_running") is not True or record.get("staged") != network_snapshot(config)):
-        return False
+def network_start_permit(config, record, phase):
+    return one_start_permit(config, journal_path(config),
+                            record | {"phase": phase, "staged": network_snapshot(config)}, "network")
+
+
+def consume_permit(config, record, scope):
     try:
-        name = permit_name(config, record["nonce"])
+        name = permit_name(config, record["nonce"], scope)
     except (KeyError, ValueError, TypeError, AttributeError):
         return False
     open_event = api("kernel32", "OpenEventW", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
@@ -71,6 +82,12 @@ def consume_network_permit(config, record):
         return wait(handle) == 0
     finally:
         close_handle(handle)
+
+
+def consume_network_permit(config, record):
+    return (record.get("phase") in {"verifying_apply", "verifying_restore"}
+            and record.get("was_running") is True and record.get("staged") == network_snapshot(config)
+            and consume_permit(config, record, "network"))
 
 
 def install_path(config):
@@ -107,8 +124,24 @@ def write_install_phase(config, phase):
 
 
 def check_backend_start(config):
+    if path_present(archive_path(config.install_root)):
+        raise RuntimeError(ARCHIVE_PENDING)
     if install_phase(config) == "preparing":
         raise RuntimeError(INSTALL_PENDING)
     record = read_state(config, journal_path(config))
-    if record is not None and not consume_network_permit(config, record):
+    data = read_state(config, data_path(config))
+    if record is not None and (data is not None or not consume_network_permit(config, record)):
         raise RuntimeError(NETWORK_PENDING)
+    if data is None:
+        return False
+    if (data.get("phase") not in {"backup_ready", "target_ready", "rollback_ready"}
+            or data.get("was_running") is not True or not consume_permit(config, data, "data")):
+        raise RuntimeError(DATA_PENDING)
+    return True
+
+
+def check_other_maintenance(config, *, allow_data=False, allow_archive=False):
+    if not allow_archive and path_present(archive_path(config.install_root)):
+        raise RuntimeError(ARCHIVE_PENDING)
+    if not allow_data and read_state(config, data_path(config)) is not None:
+        raise RuntimeError(DATA_PENDING)

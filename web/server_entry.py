@@ -44,12 +44,12 @@ def exclusive_instance(config):
 
 def serve(config) -> int:
     from deployment.config import DeploymentConfig
-    from deployment.startup_state import check_backend_start
+    from deployment.startup_state import check_backend_start, data_path
 
     current, _ = DeploymentConfig.read_runtime(config.config_file, config.install_root)
     if current != config:
         raise RuntimeError("启动期间运行配置已有变化，请重新启动。")
-    check_backend_start(config)
+    maintenance_start = check_backend_start(config)
     from deployment.database import preflight
     from deployment.service import event_name, port_available
     import uvicorn
@@ -89,6 +89,8 @@ def serve(config) -> int:
         if config.network_mode == "lan":
             from deployment.network import OfficeSourceFilter
             app = OfficeSourceFilter(app, config)
+        if maintenance_start:
+            app = health_only_until_complete(app, data_path(config))
         logging_config = deepcopy(uvicorn.config.LOGGING_CONFIG)
         for formatter in logging_config["formatters"].values():
             formatter["fmt"] = "%(asctime)s " + formatter["fmt"]
@@ -122,6 +124,60 @@ def serve(config) -> int:
     finally:
         if stop:
             kernel.CloseHandle(stop)
+
+
+def health_only_until_complete(app, journal):
+    from starlette.responses import JSONResponse
+    from deployment.config import path_present
+
+    open_for_business = False
+
+    async def gated(scope, receive, send):
+        nonlocal open_for_business
+        if not open_for_business and scope["type"] == "http":
+            open_for_business = not path_present(journal)
+            if not open_for_business and scope["path"] not in {"/api/v1/health", "/api/v1/health/database"}:
+                await JSONResponse({"detail": "数据维护尚在核验，请稍后重试。"}, status_code=503)(scope, receive, send)
+                return
+        await app(scope, receive, send)
+    return gated
+
+
+def maintenance_action(config, action, payload):
+    from deployment.backup_database import backup_preflight, create_full_backup, database_operation
+    from deployment.startup_state import (check_other_maintenance, data_path, journal_path, read_state,
+                                          NETWORK_PENDING)
+    from deployment.windows_lock import bind_tool_processes, maintenance_lock
+
+    if read_state(config, journal_path(config)) is not None:
+        raise RuntimeError(NETWORK_PENDING)
+    check_other_maintenance(config, allow_data=action != "backup")
+    bind_tool_processes()
+    if action == "backup":
+        with maintenance_lock(), exclusive_instance(config):
+            check_other_maintenance(config)
+            print(f"备份完成：{create_full_backup(config)}")
+        return
+    if action == "data-preflight":
+        if "name" in payload:
+            print(database_operation(config, payload["name"], payload["digest"], "check"))
+        else:
+            print(backup_preflight(config))
+        return
+    with exclusive_instance(config):
+        record = read_state(config, data_path(config))
+        if not record:
+            raise RuntimeError("缺少本安装的数据维护记录。")
+        if action == "data-backup" and record["phase"] == "preparing":
+            print(create_full_backup(config, purpose=record["operation"]))
+        elif (action in {"data-restore", "data-validate"} and record["phase"] == "changing"
+              or action == "data-validate" and record["phase"] in {"target_ready", "rollback_ready"}):
+            reverting = record.get("rolling_back") or record["phase"] == "rollback_ready"
+            selection = record["safety" if reverting else "selected"]
+            print(database_operation(config, selection["name"], selection["digest"],
+                                     "restore" if action == "data-restore" else "validate"))
+        else:
+            raise RuntimeError("数据维护记录与请求阶段不匹配。")
 
 
 def stop_server(config) -> int:
@@ -169,7 +225,8 @@ def main() -> int:
     parser.add_argument("--config", type=Path)
     parser.add_argument("--expected-form-contract-sha256")
     group = parser.add_mutually_exclusive_group(required=True)
-    for action in ("serve", "stop", "check", "initialize", "smoke-test", "diagnose", "status", "backup", "provision", "postgres-check"):
+    for action in ("serve", "stop", "check", "initialize", "smoke-test", "diagnose", "status", "backup",
+                   "data-preflight", "data-backup", "data-restore", "data-validate", "provision", "postgres-check"):
         group.add_argument("--" + action, action="store_true")
     args = parser.parse_args()
     if args.smoke_test:
@@ -200,6 +257,9 @@ def main() -> int:
         for key in ("APP_ENV", "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD", "DATA_ROOT", "DATA_LAYOUT",
                     "INSTALLATION_ID", "PG_BIN", "SESSION_COOKIE_SECURE", "ENABLE_HSTS", "TRANSPORT_MODE", "ALLOWED_HOSTS", "REGISTRATION_MODE"):
             os.environ.pop(key, None)
+        for key in tuple(os.environ):
+            if key.upper().startswith("PG") and key != "PG_BIN":
+                os.environ.pop(key)
         os.environ.update({k: v for k, v in values.items() if v is not None})
         os.environ.update({key.upper(): str(value) for key, value in asdict(config).items()})
         os.environ["YINDA_CONFIG_FILE"] = str(args.config)
@@ -214,20 +274,22 @@ def main() -> int:
         elif args.diagnose:
             from deployment.diagnostics import diagnose
             print(json.dumps(diagnose(config), ensure_ascii=False))
-        elif args.backup:
-            from app.cli.backup_web_center import create_backup
-
-            with exclusive_instance(config):
-                preflight(config)
-                print(f"备份完成：{create_backup()}")
+        elif action := next((name for name in ("backup", "data-preflight", "data-backup", "data-restore", "data-validate")
+                             if getattr(args, name.replace("-", "_"))), None):
+            payload = sys.stdin.read(16384)
+            maintenance_action(config, action, json.loads(payload) if payload else {})
         elif args.provision:
+            from deployment.startup_state import check_other_maintenance
             from deployment.provision import create_dedicated_database
+            check_other_maintenance(config)
             print(create_dedicated_database(config, json.loads(sys.stdin.read(16384))))
         elif args.postgres_check:
             from deployment.provision import check_postgres
             payload = sys.stdin.read(16384)
             print(check_postgres(config, json.loads(payload) if payload else None))
         elif args.initialize:
+            from deployment.startup_state import check_other_maintenance
+            check_other_maintenance(config)
             payload = json.loads(sys.stdin.read(16384))
             print(initialize(config, payload["mode"], payload["username"], payload["password"]))
         else:
