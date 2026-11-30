@@ -9,7 +9,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import text
 
 from deployment.backup_database import (business_snapshot, database_identity, inspect_live, invoke, schema_digest, tools)
-from deployment.backup_files import backup_path, check_storage, verify
+from deployment.backup_files import backup_path, check_storage, read_manifest, verify
 from deployment.database import connect_engine, inspect_database, migration_config
 from deployment.postgres import client_executable
 
@@ -106,23 +106,67 @@ BUSINESS_UIDS = {
     "users": "user_uid", "projects": "project_uid", "survey_batches": "survey_batch_uid",
     "survey_tasks": "task_uid", "result_submissions": "submission_uid",
     "central_survey_media": "media_uid", "online_survey_entries": "entry_uid",
+    "central_engineering_assets": "engineering_asset_uid", "central_survey_records": "survey_record_uid",
+    "central_inspection_results": "survey_record_uid, item_code",
+    "master_departments": "stable_uid", "master_offices": "stable_uid", "master_canals": "stable_uid",
+    "master_management_scopes": "stable_uid", "registration_invites": "invite_uid", "audit_events": "audit_uid",
+}
+
+# Current-schema values and relationships that must survive a software-only upgrade.
+# Include formal payloads and evaluations along with their persisted identities.
+BUSINESS_FIELDS = {
+    "users": "id, username, display_name, password_hash, role, is_active, is_approved, office_scope_uid",
+    "registration_invites": "code_hash, label, role, office_scope_uid, max_uses, used_count, expires_at, revoked_at",
+    "projects": "id, name, short_name, status",
+    "survey_batches": "id, project_id, batch_name, batch_code, start_date, end_date, status",
+    "survey_tasks": "package_uid, project_id, survey_batch_id, task_name, status, download_count, target_unit_type, "
+                    "department_uid, organization_unit_uid, parent_task_uid, root_task_uid, task_depth, "
+                    "selected_scope_uids, stored_relative_path, file_sha256, file_size",
+    "result_submissions": "package_uid, result_uid, project_uid, survey_batch_uid, result_name, source_task_uids, "
+                          "submission_task_uid, status, storage_status, uploader_user_uid, reviewed_by_user_uid, "
+                          "stored_relative_path, file_sha256, file_size",
+    "online_survey_entries": "task_uid, project_uid, survey_batch_uid, management_scope_uid, organization_unit_uid, "
+                             "canal_unit_uid, form_code, asset_name, status, revision_no, created_by_user_uid, "
+                             "reviewed_by_user_uid, form_data_json, evaluations_json, conclusion_json, media_json",
+    "central_engineering_assets": "project_uid, asset_name, asset_type, organization_unit_uid, canal_unit_uid, "
+                                  "business_code, revision_no, content_sha256, payload_json, current_submission_uid",
+    "central_survey_records": "engineering_asset_uid, project_uid, survey_batch_uid, form_code, organization_unit_uid, "
+                              "canal_unit_uid, source_task_uid, source_management_scope_uid, record_status, "
+                              "revision_no, content_sha256, payload_json, current_submission_uid",
+    "central_inspection_results": "current_submission_uid, payload_json",
+    "central_survey_media": "survey_record_uid, current_submission_uid, package_path, file_sha256, file_size",
+    "master_departments": "master_key, name, business_code, status, sort_order",
+    "master_offices": "master_key, name, business_code, parent_department_uid, status, sort_order",
+    "master_canals": "master_key, name, canal_level, parent_canal_uid, status, sort_order",
+    "master_management_scopes": "master_key, canal_uid, organization_unit_uid, range_mode, start_stake_text, "
+                                "start_stake_value, end_stake_text, end_stake_value, status, sort_order",
+    "master_data_state": "revision_no, base_version, source_description",
 }
 
 
-def business_uids(connection):
-    result = {}
-    for table, name in BUSINESS_UIDS.items():
-        digest = sha256()
-        for uid in connection.scalars(text(f"SELECT {name} FROM public.{table} ORDER BY {name}")):
-            digest.update(json.dumps(uid, ensure_ascii=False).encode())
-            digest.update(b"\n")
-        result[table] = digest.hexdigest()
-    return result
+def business_digest(connection, table, keys, fields=None):
+    selected = f"json_build_array({keys}, {fields})::text" if fields else keys
+    digest = sha256()
+    query = text(f"SELECT {selected} FROM public.{table} ORDER BY {keys}")
+    with connection.execute(query, execution_options={"yield_per": 1000}) as rows:
+        for row in rows:
+            value = row[0] if fields else json.dumps(row[0] if len(row) == 1 else tuple(row), ensure_ascii=False)
+            digest.update(value.encode("utf-8") + b"\n")
+    return digest.hexdigest()
 
 
-def exact_safety(config, record):
+def business_uids(connection, tables=BUSINESS_UIDS):
+    return {table: business_digest(connection, table, BUSINESS_UIDS[table]) for table in tables}
+
+
+def business_fields(connection):
+    return {table: business_digest(connection, table, BUSINESS_UIDS.get(table, "id"), fields)
+            for table, fields in BUSINESS_FIELDS.items()}
+
+
+def exact_safety(config, record, *, verify_files=True):
     folder = backup_path(config, record["safety"]["name"])
-    manifest, digest = verify(folder)
+    manifest, digest = (verify if verify_files else read_manifest)(folder)
     if (digest != record["safety"]["digest"] or manifest["installation_id"] != config.require_installation_id()
             or manifest["alembic"] != record["source"]["upgrade"]["alembic"]
             or manifest["build"]["source_commit"] != record["source"]["source_commit"]
@@ -131,7 +175,7 @@ def exact_safety(config, record):
     return folder, manifest
 
 
-def before_upgrade(config, source, *, offline=False):
+def before_upgrade(config, source, *, offline=False, same_structure=False):
     revision = source["upgrade"]["alembic"]
     tools(config)
     client_executable("psql", config.pg_bin)
@@ -139,8 +183,14 @@ def before_upgrade(config, source, *, offline=False):
     try:
         with engine.connect() as connection:
             _, identity, size = inspect_live(config, connection, offline=offline, expected_revision=revision)
-            return {"identity": identity, "size": size, "catalog": catalog(connection),
-                    "uids": business_uids(connection)}
+            result = {"identity": identity, "size": size, "catalog": catalog(connection)}
+            if offline:
+                # Field digests already contain the business key for each selected row.
+                keys = BUSINESS_UIDS.keys() - BUSINESS_FIELDS.keys() if same_structure else BUSINESS_UIDS
+                result["uids"] = business_uids(connection, keys)
+                if same_structure:
+                    result["fields"] = business_fields(connection)
+            return result
     finally:
         engine.dispose()
 
@@ -148,18 +198,17 @@ def before_upgrade(config, source, *, offline=False):
 def validate_business(connection, config, snapshot, manifest, original, *, exact):
     current = business_snapshot(connection, snapshot["tables"], manifest["files"], config.storage_dir)
     before = manifest["business"]
-    if (business_uids(connection) != original["uids"]
+    if (business_uids(connection, original["uids"]) != original["uids"]
             or current["referenced_files"] != before["referenced_files"]
             or current["packaged_media"] != before["packaged_media"]
-            or (exact and current != before)
-            or any(current["table_counts"].get(name) != before["table_counts"][name]
-                   for name in BUSINESS_UIDS)):
+            or (exact and current["table_counts"] != before["table_counts"])
+            or any(current["table_counts"].get(name) != count for name, count in before["table_counts"].items())
+            or (exact and "fields" in original and business_fields(connection) != original["fields"])):
         raise RuntimeError("升级前后的关键业务记录、任务或影像引用不一致。")
 
 
 def migrate(config, record, save_target_catalog):
-    _, manifest = exact_safety(config, record)
-    check_storage(config.storage_dir, manifest)
+    _, manifest = exact_safety(config, record, verify_files=False)
     source = record["source"]["upgrade"]["alembic"]
     target = record["target"]["upgrade"]["alembic"]
     cfg = migration_path(source, target)
@@ -181,6 +230,26 @@ def migrate(config, record, save_target_catalog):
             validate_business(connection, config, snapshot, manifest, record["database"], exact=False)
             # Persist the expected committed object set before PostgreSQL COMMIT.
             save_target_catalog(catalog(connection))
+    finally:
+        engine.dispose()
+
+
+def verify_target(config, record):
+    # The safety copy was verified before replacement. Check the actual
+    # storage once, after all startup probes and before opening business access.
+    _, manifest = exact_safety(config, record, verify_files=False)
+    check_storage(config.storage_dir, manifest)
+    target = record["target"]["upgrade"]["alembic"]
+    same_structure = target == manifest["alembic"]
+    original = record["database"]
+    expected_catalog = original["catalog"] if same_structure else record["target_catalog"]
+    engine = connect_engine(config)
+    try:
+        with engine.connect() as connection:
+            snapshot, identity, _ = inspect_live(config, connection, expected_revision=target)
+            if identity != manifest["database_identity"] or catalog(connection) != expected_catalog:
+                raise RuntimeError("升级提交前数据库身份或对象核验失败。")
+            validate_business(connection, config, snapshot, manifest, original, exact=same_structure)
     finally:
         engine.dispose()
 

@@ -24,7 +24,8 @@ from console_upgrade import UpgradePage
 from deployment.network import access_addresses, network_snapshot
 from deployment.backup_files import DAMAGED, INCOMPLETE, LEGACY
 from deployment.service import ServiceManager, describe_probe, probe_installation_health
-from deployment.startup_state import INSTALL_PENDING, NETWORK_PENDING, UPGRADE_TERMINAL, install_phase, journal_path, read_state
+from deployment.startup_state import (INSTALL_PENDING, NETWORK_PENDING, UPGRADE_SERVICE_PENDING, install_phase, journal_path,
+                                      read_state, upgrade_maintenance_notice)
 
 STYLE = """
 QWidget { color:#243b59; font-family:'Microsoft YaHei UI'; font-size:14px; }
@@ -150,13 +151,17 @@ class ServerConsole(QMainWindow):
         available = self.active_task is None and not self.wizard_open and not self.data_archived
         data_pending = self.last_status.get("data_recovery")
         upgrade = self.last_status.get("upgrade") or {}
-        upgrading = bool(upgrade and upgrade.get("phase") not in UPGRADE_TERMINAL)
+        upgrade_notice = upgrade_maintenance_notice(upgrade)
+        upgrading = bool(upgrade_notice)
         maintenance_available = available and not data_pending and not self.archive_pending and not upgrading and not self.upgrade_page.first
+        diagnostics_available = maintenance_available or (available and upgrade_notice == UPGRADE_SERVICE_PENDING)
         self.upgrade_page.update_controls()
         for control, needs_config in self.maintenance_controls:
             control.setEnabled(maintenance_available and (configured if needs_config else self.status_checked and not self.status_error))
         for control in self.config_controls:
             control.setEnabled(configured)
+        for control in (self.operation_buttons["preflight"], self.diagnostic_preflight):
+            control.setEnabled(configured and diagnostics_available)
         service = self.last_status.get("service", {})
         stable_network = not self.last_status.get("network_recovery")
         pending_install = self.last_status.get("service_install_pending")
@@ -193,7 +198,7 @@ class ServerConsole(QMainWindow):
                                                and state in {"running", "stopped"} and not service.get("delayed")))
         self.retry_button.setEnabled(bool(maintenance_available and stable_network and configured
                                           and (state == "absent" or stopped or (running and pending_install))))
-        self.recheck_button.setEnabled(bool(maintenance_available and running))
+        self.recheck_button.setEnabled(bool(running and diagnostics_available))
         self.repair_acl_button.setEnabled(bool(maintenance_available and stable_network and configured and (owned or state == "absent")))
         self.uninstall_button.setEnabled(bool(maintenance_available and stable_network and configured and (running or stopped or state == "absent")))
         self.network.enable_actions(maintenance_available and not self.status_error)
@@ -291,7 +296,7 @@ class ServerConsole(QMainWindow):
         for index, (label, action, kind) in enumerate((("启动服务", "start", "primary"), ("停止服务", "stop", "danger"), ("重启服务", "restart", ""),
                 ("打开工作页面", "open", ""), ("检查运行环境", "preflight", ""), ("立即备份", "backup", ""))):
             button = self.button(label, lambda checked=False, name=action: self.action(name), kind,
-                                 maintenance=action != "open", configured=True)
+                                 maintenance=action not in {"open", "preflight"}, configured=action != "preflight")
             self.operation_buttons[action] = button
             actions.addWidget(button, index // 3, index % 3)
         overview.addLayout(actions)
@@ -302,7 +307,9 @@ class ServerConsole(QMainWindow):
         overview.addWidget(self.overview_detail)
         diagnostic_layout = self.pages[1]
         toolbar = QHBoxLayout()
-        for label, name in (("检查运行环境", "preflight"), ("安装后台服务", "install"), ("设置开机自启", "autostart")):
+        self.diagnostic_preflight = self.button("检查运行环境", lambda: self.action("preflight"))
+        toolbar.addWidget(self.diagnostic_preflight)
+        for label, name in (("安装后台服务", "install"), ("设置开机自启", "autostart")):
             toolbar.addWidget(self.button(label, lambda checked=False, a=name: self.action(a),
                                           maintenance=True, configured=True))
         diagnostic_layout.addLayout(toolbar)
@@ -325,7 +332,7 @@ class ServerConsole(QMainWindow):
                              ("健康探测", "startup-probes"), ("环境检查", "preflight"), ("备份", "backup")):
             self.log_choice.addItem(label, value)
         log_toolbar.addWidget(self.log_choice)
-        log_toolbar.addWidget(self.button("读取日志", self.read_logs, maintenance=True, configured=True))
+        log_toolbar.addWidget(self.button("读取日志", self.read_logs, configured=True))
         diagnostic_layout.addLayout(log_toolbar)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -985,6 +992,9 @@ class ServerConsole(QMainWindow):
 
     def recheck_deployment(self):
         if self.active_task or self.wizard_open:
+            return
+        if upgrade_maintenance_notice(self.last_status.get("upgrade")) == UPGRADE_SERVICE_PENDING:
+            self.refresh()
             return
         if not self.deployment_dialog or not self.deployment_dialog.isVisible():
             self.open_deployment_progress()

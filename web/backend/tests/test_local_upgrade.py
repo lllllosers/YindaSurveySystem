@@ -119,10 +119,12 @@ def test_zip_checks_discrepancies(tmp_path, payload, monkeypatch, anomaly):
     (True, False, None), (False, True, None), (True, True, "snapshot"), (True, False, "backup"),
     (False, True, "replace"), (True, False, "readiness"), (False, False, "resume"),
     (True, True, "file-in-use"), (False, False, "migration-interrupted"),
+    (True, False, "missing-file"), (True, False, "changed-file"), (True, False, "extra-file"),
 ])
 def test_program_switch_and_rollback_preserve_runtime(tmp_path, payload, monkeypatch, isolated_maintenance_acl,
                                                        running, inside, failure):
     from deployment import startup_state, upgrade_worker as w
+    from deployment import backup_files
     from deployment.service import ServiceManager
     from deployment.network import network_snapshot
     program = tmp_path / "program"
@@ -154,10 +156,19 @@ def test_program_switch_and_rollback_preserve_runtime(tmp_path, payload, monkeyp
 
     record["source"] = write_image(program, "1" * 40, 1, {packages.LEGACY: packages.LEGACY_REVISION})
     record["target"] = write_image(work / "target", "2" * 40, 2, {"1" * 40: packages.LEGACY_REVISION})
+    if failure == "migration-interrupted":
+        record["target"]["upgrade"]["alembic"] = "upgrade_test_01"
+        target_path = work / "target" / packages.MANIFEST
+        target_manifest = json.loads(target_path.read_text("utf-8"))
+        target_manifest["upgrade"]["alembic"] = "upgrade_test_01"
+        target_path.write_text(json.dumps(target_manifest, ensure_ascii=False), "utf-8")
+        record["target"] = packages.program_identity(work / "target")
     (config.storage_dir / "data.bin").write_bytes(b"business")
     before = {name: path.read_bytes() for name, path in w.runtime_paths(config).items()}
     markers = []
     state = {"status": "running" if running else "stopped", "scm": record["scm"].copy()}
+    file_fault = failure in {"missing-file", "changed-file", "extra-file"}
+    manifest = {}
 
     class Manager:
         def control(self, action, **kwargs):
@@ -168,6 +179,12 @@ def test_program_switch_and_rollback_preserve_runtime(tmp_path, payload, monkeyp
                     startup_state.check_backend_start(config)
                 if failure == "readiness":
                     raise RuntimeError("synthetic readiness failure")
+                if failure == "missing-file":
+                    (config.storage_dir / "data.bin").unlink()
+                elif failure == "changed-file":
+                    (config.storage_dir / "data.bin").write_bytes(b"badbytes")
+                elif failure == "extra-file":
+                    (config.storage_dir / "extra.bin").write_bytes(b"extra")
             state["status"] = "running" if action == "start" else "stopped"
 
         def wait_ready(self):
@@ -188,16 +205,25 @@ def test_program_switch_and_rollback_preserve_runtime(tmp_path, payload, monkeyp
     monkeypatch.setattr(w, "set_start_type", lambda _, kind: state["scm"].update(start_type=kind, delayed=False))
     monkeypatch.setattr(w.database, "migration_path", lambda *_: None)
     monkeypatch.setattr(w.database, "before_upgrade", lambda *_, **kwargs: {"identity": "isolated", "size": 1})
+
     def migrate(_, r, save):
+        assert failure == "migration-interrupted", "same-structure upgrade must not run migrations"
         save("target catalog")
-        if failure == "migration-interrupted":
-            raise RuntimeError("synthetic interruption after migration")
+        raise RuntimeError("synthetic interruption after migration")
 
     monkeypatch.setattr(w.database, "migrate", migrate)
-    monkeypatch.setattr(w.database, "exact_safety", lambda *_: (work / "verified-safety", {}))
+
+    def verify_target(*_):
+        assert startup_state.upgrade_pending(config) and state["status"] == ("running" if running else "stopped")
+        if file_fault:
+            backup_files.check_storage(config.storage_dir, manifest)
+
+    monkeypatch.setattr(w.database, "verify_target", verify_target)
+    monkeypatch.setattr(w.database, "exact_safety", lambda *_: (work / "verified-safety", manifest))
     monkeypatch.setattr(w.database, "restore_upgrade_database", lambda *_: markers.append("db-rollback"))
     monkeypatch.setattr(w.database, "verify_original", lambda *_: None)
-    monkeypatch.setattr(w, "check_storage", lambda *_: None)
+    if not file_fault:
+        monkeypatch.setattr(w, "check_storage", lambda *_: None)
 
     def backup(*args, **kwargs):
         assert not (program / packages.PRODUCT_EXE).exists()
@@ -205,6 +231,13 @@ def test_program_switch_and_rollback_preserve_runtime(tmp_path, payload, monkeyp
         assert state["status"] == "stopped" and state["scm"]["start_type"] == 4
         if failure == "backup":
             raise RuntimeError("synthetic backup failure")
+        if file_fault:
+            (work / "verified-safety").mkdir()
+            folders, files = backup_files.copy_storage(config.storage_dir, work / "verified-safety/storage")
+            manifest.update(format=backup_files.FORMAT, complete=True, directories=folders,
+                            created_at="test", database=config.db_name, alembic=packages.LEGACY_REVISION,
+                            installation_id=config.installation_id, database_identity={}, build={"version": "test"},
+                            files=files | {"database.dump": {"size": 1, "sha256": "0" * 64}})
         return work / "verified-safety"
 
     monkeypatch.setattr(w, "create_full_backup", backup)
@@ -229,7 +262,8 @@ def test_program_switch_and_rollback_preserve_runtime(tmp_path, payload, monkeyp
                 with (program / packages.PRODUCT_EXE).open("rb"), pytest.raises(OSError):
                     w.upgrade(config, record, work, scratch, manager)
             else:
-                with pytest.raises((RuntimeError, OSError), match="synthetic"):
+                message = "业务文件 SHA-256" if failure == "changed-file" else "业务目录" if file_fault else "synthetic"
+                with pytest.raises((RuntimeError, OSError), match=message):
                     w.upgrade(config, record, work, scratch, manager)
         assert startup_state.upgrade_pending(config)
         reopened = startup_state.read_state(config, startup_state.upgrade_path(config))
@@ -244,6 +278,56 @@ def test_program_switch_and_rollback_preserve_runtime(tmp_path, payload, monkeyp
     assert state["status"] == ("running" if running else "stopped") and state["scm"] == record["scm"]
     assert before == {name: path.read_bytes() for name, path in w.runtime_paths(config).items()}
     assert (config.storage_dir / "data.bin").read_bytes() == b"business"
+    assert not (config.storage_dir / "extra.bin").exists()
+
+
+def test_rollback_service_pending_only_reconciles_scm(tmp_path, monkeypatch):
+    from deployment import startup_state, upgrade_worker as worker
+    from server_console_core import ServerManager
+
+    config = DeploymentConfig(tmp_path / "program", tmp_path / "data", db_password="isolated-test-password")
+    config.ensure_directories()
+    config.save()
+    record = {"installation_id": config.installation_id, "token": uuid4().hex, "was_running": True,
+              "service_pending": True}
+    work, _ = worker.work_paths(config, record)
+    work.mkdir()
+    worker.save(config, record, "rolled_back")
+    manager = ServerManager(config.install_root)
+    for action in ("start", "stop", "restart"):
+        with pytest.raises(RuntimeError, match="后台启停状态待处理"):
+            manager._control.__wrapped__(manager, action)
+    with pytest.raises(RuntimeError, match="后台启停状态待处理"):
+        manager.stable_config()
+    assert "后台启停状态待处理" in manager.logs("operations")
+    assert startup_state.check_backend_start(config) is False
+
+    class Service:
+        running = False
+        start_fails = True
+
+        def control(self, action, *, verify):
+            assert action == "start" and not verify
+            if self.start_fails:
+                raise RuntimeError("injected SCM start failure")
+            self.running = True
+
+        def wait_ready(self):
+            return False
+
+    service = Service()
+    monkeypatch.setattr(worker, "owned_state", lambda *_, **kw: "running" if service.running else "stopped")
+    monkeypatch.setattr(worker, "set_start_type", lambda *_: None)
+    monkeypatch.setattr(worker, "restore_scm", lambda *_: None)
+    monkeypatch.setattr(worker.database, "restore_upgrade_database", lambda *_: pytest.fail("database restore repeated"))
+    monkeypatch.setattr(worker, "activate_storage", lambda *_: pytest.fail("storage restore repeated"))
+    assert worker.finish_original_service(config, record, service) == 1
+    assert startup_state.read_state(config, startup_state.upgrade_path(config))["service_pending"]
+    service.start_fails = False
+    assert worker.finish_original_service(config, record, service) == 0
+    finished = startup_state.read_state(config, startup_state.upgrade_path(config))
+    assert not finished["service_pending"] and "网页就绪待核对" in finished["detail"]
+    assert manager.stable_config() == config
 
 
 def test_upgrade_commit_point_opens_business_without_offering_rollback(tmp_path):
@@ -281,6 +365,68 @@ def test_upgrade_commit_point_opens_business_without_offering_rollback(tmp_path)
         upgrade_handoff.handoff(config.install_root, rollback=True)
     with pytest.raises(RuntimeError, match="不能回退快照"):
         upgrade_worker.rollback(config, record, work, tmp_path, None)
+
+
+@pytest.mark.skipif(os.environ.get("YINDA_UNIFIED_TEST_CLUSTER") != "1", reason="explicit isolated PG17 only")
+def test_pg17_same_structure_rejects_business_changes_and_restores(tmp_path, monkeypatch, isolated_maintenance_acl):
+    from app.db.session import SessionLocal
+    from app.services import result_submission_service, survey_task_service
+    from deployment import database, upgrade_database as upgrade
+    from deployment.backup_database import create_full_backup
+    from deployment.backup_files import verify
+    from deployment.provision import create_dedicated_database
+    from tests.test_data_recovery import seed_business
+
+    token = uuid4().hex[:8]
+    config = DeploymentConfig(tmp_path / "program", tmp_path / "data", db_port=int(os.environ["DB_PORT"]),
+        db_name="yinda_04br1_" + token, db_user="yinda_04br1_user_" + token,
+        db_password="Only-04BR1-Password-2026!", pg_bin=os.environ["YINDA_TEST_PG_BIN"])
+    config.save()
+    create_dedicated_database(config, {"username": os.environ["DB_USER"], "password": os.environ["DB_PASSWORD"],
+                                       "create_dedicated": True})
+    database.initialize(config, "new", "admin", "Only-04BR1-Admin-2026!")
+    source = {"source_commit": packages.LEGACY, "upgrade": {"alembic": packages.LEGACY_REVISION}}
+    target = source | {"source_commit": "1" * 40}
+    (config.install_root / packages.MANIFEST).write_text(json.dumps(source | {"version": "synthetic source"}), "utf-8")
+    engine = database.connect_engine(config)
+    monkeypatch.setitem(SessionLocal.kw, "bind", engine)
+    monkeypatch.setattr(survey_task_service, "BACKEND_ROOT", config.data_root)
+    monkeypatch.setattr(survey_task_service, "TASK_STORAGE_ROOT", config.storage_dir / "tasks")
+    monkeypatch.setattr(result_submission_service, "BACKEND_ROOT", config.data_root)
+    monkeypatch.setattr(result_submission_service, "STORAGE_ROOT", config.storage_dir)
+    monkeypatch.setattr(result_submission_service, "INCOMING_DIR", config.storage_dir / "incoming")
+    monkeypatch.setattr(result_submission_service, "SUBMISSIONS_DIR", config.storage_dir / "result_submissions")
+    seed_business()
+    before = upgrade.before_upgrade(config, source, offline=True, same_structure=True)
+    backup = create_full_backup(config, purpose="upgrade", expected_revision=packages.LEGACY_REVISION)
+    manifest, digest = verify(backup)
+    record = {"phase": "verifying", "source": source, "target": target, "database": before,
+              "safety": {"name": backup.name, "digest": digest}}
+    assert manifest["business"]["packaged_media"] == 1
+    assert manifest["business"]["table_counts"]["central_survey_records"] > 0
+    assert manifest["business"]["table_counts"]["master_canals"] > 0
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM auth_sessions"))
+    upgrade.verify_target(config, record)
+    assert upgrade.before_upgrade(config, source, offline=True, same_structure=True)["fields"] == before["fields"]
+
+    for change in ("DELETE FROM master_canals", "UPDATE central_survey_records SET payload_json = '{}'::json",
+                   "UPDATE central_inspection_results SET item_code = 'replaced-inspection-key'",
+                   "UPDATE master_offices SET parent_department_uid = repeat('0', 32) "
+                   "WHERE id = (SELECT min(id) FROM master_offices)"):
+        with engine.connect() as connection, connection.begin() as transaction:
+            assert connection.execute(text(change)).rowcount > 0
+            with pytest.raises(RuntimeError, match="关键业务记录"):
+                upgrade.validate_business(connection, config, database.inspect_database(connection), manifest, before, exact=True)
+            transaction.rollback()
+    with engine.begin() as connection:
+        assert connection.execute(text("DELETE FROM central_survey_records")).rowcount > 0
+    with pytest.raises(RuntimeError, match="关键业务记录"):
+        upgrade.verify_target(config, record)
+    record["phase"] = "reverting"
+    upgrade.restore_upgrade_database(config, record, tmp_path)
+    upgrade.verify_original(config, record)
+    engine.dispose()
 
 
 @pytest.mark.skipif(os.environ.get("YINDA_UNIFIED_TEST_CLUSTER") != "1", reason="explicit isolated PG17 only")
@@ -347,6 +493,7 @@ def test_pg17_cross_structure_upgrade_and_transactional_rollback(tmp_path, monke
             assert connection.scalar(text("SELECT short_name FROM projects")) == "原简称"
     else:
         upgrade.migrate(config, record, save_catalog)
+        upgrade.verify_target(config, record)
         with engine.connect() as connection:
             assert connection.execute(text("SELECT project_uid,upgrade_note FROM projects")).one() == (uid, "transformed")
             assert connection.scalar(text("SELECT to_regclass('public.upgrade_probe')")) == "upgrade_probe"

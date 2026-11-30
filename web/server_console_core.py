@@ -11,7 +11,7 @@ from deployment.config import DeploymentConfig, atomic_write, safe_error
 from deployment.backup_files import PENDING, VERIFIED, history, verify_selected
 from deployment.service import ServiceManager, lan_ipv4, probe_health, probe_installation_health, run
 from deployment.startup_state import (ARCHIVE_PENDING, DATA_PENDING, INSTALL_PENDING, NETWORK_PENDING,
-    check_other_maintenance, data_path, install_phase, journal_path, read_state, write_install_phase)
+    check_other_maintenance, check_upgrade_maintenance, data_path, install_phase, journal_path, read_state, write_install_phase)
 from deployment.uninstall_archive import finish_moved, read_archive, result_for
 from deployment.windows_lock import exclusive_maintenance
 from branding import product_version
@@ -72,7 +72,11 @@ class ServerManager:
     @exclusive_maintenance
     def _control(self, action: str) -> str:
         try:
-            config = self.require_config() if action == "stop" else self.stable_config()
+            if action == "stop":
+                config = self.require_config()
+                check_upgrade_maintenance(config)
+            else:
+                config = self.stable_config()
             if action != "stop" and install_phase(config) in {"preparing", "verifying"}:
                 raise RuntimeError(INSTALL_PENDING)
             message = ServiceManager(config).control(action)
@@ -278,7 +282,7 @@ class ServerManager:
         result["network_recovery"] = config.config_file.with_name("network-change.json").is_file()
         result["service_install_pending"] = install_phase(config) in {"preparing", "verifying"}
         from deployment import upgrade_handoff
-        from deployment.startup_state import UPGRADE_PENDING, UPGRADE_TERMINAL
+        from deployment.startup_state import UPGRADE_PENDING, upgrade_maintenance_notice
         from deployment.upgrade_package import MANIFEST, installed_manifest
         result["upgrade"] = upgrade_handoff.status(config)
         result["upgrade_history"] = upgrade_handoff.history(config)
@@ -291,8 +295,11 @@ class ServerManager:
             result.update(web=False, readiness=NETWORK_PENDING if result["network_recovery"] else INSTALL_PENDING)
         if result["archive"] or result["data_recovery"]:
             result.update(web=False, readiness=ARCHIVE_PENDING if result["archive"] else DATA_PENDING)
-        if result["upgrade"] and result["upgrade"]["phase"] not in UPGRADE_TERMINAL:
+        upgrade_notice = upgrade_maintenance_notice(result["upgrade"])
+        if upgrade_notice == UPGRADE_PENDING:
             result.update(web=False, readiness=UPGRADE_PENDING)
+        elif upgrade_notice:
+            result["readiness"] = f"{upgrade_notice} {result['readiness']}"
         try:
             result["database"] = json.loads(manager.server_action("--status"))
         except Exception as exc:

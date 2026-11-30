@@ -15,6 +15,7 @@ INSTALL_PENDING = "Windows 服务安装或防火墙核验尚未完成，请在�
 DATA_PENDING = "上次数据维护尚未完成，请在控制台的“数据与备份”接续处理。"
 ARCHIVE_PENDING = "卸载或归档尚待处理，请在控制台的“设置”接续。"
 UPGRADE_PENDING = "本地升级尚未完成，请使用升级与维护的接续入口。"
+UPGRADE_SERVICE_PENDING = "原程序和数据已恢复，后台启停状态待处理。请在“升级与维护”接续。"
 UPGRADE_TERMINAL = {"committed", "rolled_back"}
 
 
@@ -25,6 +26,20 @@ def upgrade_path(config):
 def upgrade_pending(config):
     record = read_state(config, upgrade_path(config))
     return bool(record and record.get("phase") not in UPGRADE_TERMINAL)
+
+
+def upgrade_maintenance_notice(record):
+    if record and record.get("phase") not in UPGRADE_TERMINAL:
+        return UPGRADE_PENDING
+    if record and record.get("phase") == "rolled_back" and record.get("service_pending"):
+        return UPGRADE_SERVICE_PENDING
+    return ""
+
+
+def check_upgrade_maintenance(config):
+    notice = upgrade_maintenance_notice(read_state(config, upgrade_path(config)))
+    if notice:
+        raise RuntimeError(notice)
 
 
 def journal_path(config):
@@ -157,8 +172,8 @@ def check_backend_start(config):
 
 
 def check_other_maintenance(config, *, allow_data=False, allow_archive=False, allow_upgrade=False):
-    if not allow_upgrade and upgrade_pending(config):
-        raise RuntimeError(UPGRADE_PENDING)
+    if not allow_upgrade:
+        check_upgrade_maintenance(config)
     if not allow_archive and path_present(archive_path(config.install_root)):
         raise RuntimeError(ARCHIVE_PENDING)
     if not allow_data and read_state(config, data_path(config)) is not None:

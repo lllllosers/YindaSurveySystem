@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
 import launcher
@@ -290,6 +290,19 @@ def test_slow_source_console_refresh_keeps_clicks_and_queues_maintenance_once(tm
         assert app.clipboard().text() == config.local_url
         window.copy_url(lan=True)
         assert app.clipboard().text() == "http://192.168.1.5:8000"
+        window.show_status({**snapshot, "service": {"state": "running", "owned": True},
+                            "upgrade": {"phase": "rolled_back", "service_pending": True}})
+        assert not window.operation_buttons["stop"].isEnabled()
+        assert not window.operation_buttons["restart"].isEnabled()
+        assert not window.operation_buttons["backup"].isEnabled()
+        assert window.upgrade_page.resume.isEnabled()
+        assert window.recheck_button.isEnabled()
+        assert window.diagnostic_preflight.isEnabled()
+        assert next(button for button in window.findChildren(QPushButton) if button.text() == "读取日志").isEnabled()
+        refreshed = []
+        monkeypatch.setattr(window, "refresh", lambda: refreshed.append(True))
+        window.recheck_deployment()
+        assert refreshed == [True]
         window.failed("status", "访问被拒绝")
         assert window.current is None and not open_web.isEnabled()
         assert not window.operation_buttons["stop"].isEnabled()

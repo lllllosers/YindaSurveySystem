@@ -21,8 +21,6 @@ from deployment.windows_lock import exclusive_maintenance
 
 def stable(config):
     check_other_maintenance(config)
-    if status(config).get("service_pending"):
-        raise RuntimeError("请先接续恢复原服务状态。")
     if read_state(config, journal_path(config)) is not None or install_phase(config) in {"preparing", "verifying"}:
         raise RuntimeError("请先处理网络设置或服务安装的接续事项。")
 

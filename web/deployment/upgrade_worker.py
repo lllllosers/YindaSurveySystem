@@ -172,13 +172,22 @@ def finish_original_service(config, record, manager):
                 restore_scm(manager, record)
         else:
             restore_scm(manager, record)
-        if record["was_running"] and not manager.wait_ready():
-            raise RuntimeError("旧后台综合就绪待现场核对。")
+            if running and not record["was_running"]:
+                manager.control("stop")
+        if (owned_state(manager, recovering=True) == "running") != record["was_running"]:
+            raise RuntimeError("尚未恢复原后台启停状态。")
     except Exception as exc:
-        save(config, record, "rolled_back", f"原程序和数据已恢复，后台就绪待核对。{safe_error(exc)}")
+        save(config, record, "rolled_back", f"原程序和数据已恢复，后台启停状态待接续。{safe_error(exc)}")
         return 1
     record["service_pending"] = False
-    save(config, record, "rolled_back", "已恢复原程序、数据及服务状态。")
+    detail = "已恢复原程序、数据及服务状态。"
+    if record["was_running"]:
+        try:
+            if not manager.wait_ready():
+                detail += "旧后台网页就绪待核对，可查看健康探测日志。"
+        except Exception as exc:
+            detail += f"旧后台网页就绪待核对。{safe_error(exc)}"
+    save(config, record, "rolled_back", detail)
     return 0
 
 
@@ -228,7 +237,10 @@ def upgrade(config, record, work, scratch, manager):
         raise RuntimeError("交接后程序发生变化。")
     assert_upgrade(record["source"], record["target"])
     check_wrapper(manager)
-    database.migration_path(record["source"]["upgrade"]["alembic"], record["target"]["upgrade"]["alembic"])
+    source_revision = record["source"]["upgrade"]["alembic"]
+    target_revision = record["target"]["upgrade"]["alembic"]
+    same_structure = source_revision == target_revision
+    database.migration_path(source_revision, target_revision)
     before = database.before_upgrade(config, record["source"])
     require_space(work, before["size"] + sum(inventory(config.storage_dir)[1].values()))
     require_space(config.install_root, record["unpacked_size"] * 3)
@@ -244,7 +256,7 @@ def upgrade(config, record, work, scratch, manager):
     record["original_ready"] = True
     save(config, record, "quiescing", "正在隔离旧启动入口并制作完整安全备份")
     suppress_entries(config, scratch)
-    record["database"] = database.before_upgrade(config, record["source"], offline=True)
+    record["database"] = database.before_upgrade(config, record["source"], offline=True, same_structure=same_structure)
     if record["database"]["identity"] != before["identity"]:
         raise RuntimeError("停服前后数据库身份不一致。")
     backup = create_full_backup(config, purpose="upgrade", expected_revision=record["source"]["upgrade"]["alembic"])
@@ -254,13 +266,14 @@ def upgrade(config, record, work, scratch, manager):
     confirm_consoles_closed(config)
     switch_program(config, scratch, target, record["target"])
     verify_runtime(config, record, work)
-    save(config, record, "migrating", "正在核验并执行目标数据库迁移")
+    if not same_structure:
+        save(config, record, "migrating", "正在核验并执行目标数据库迁移")
 
-    def persist_catalog(value):
-        record["target_catalog"] = value
-        save(config, record, "migrating", "目标数据库对象已核验，等待提交迁移")
+        def persist_catalog(value):
+            record["target_catalog"] = value
+            save(config, record, "migrating", "目标数据库对象已核验，等待提交迁移")
 
-    database.migrate(config, record, persist_catalog)
+        database.migrate(config, record, persist_catalog)
     save(config, record, "verifying", "正在核验新版程序及综合就绪")
     if program_identity(config.install_root) != record["target"]:
         raise RuntimeError("新版实际文件核验失败。")
@@ -276,6 +289,9 @@ def upgrade(config, record, work, scratch, manager):
     expected_state = "running" if record["was_running"] else "stopped"
     if owned_state(manager) != expected_state or (record["was_running"] and not manager.wait_ready()):
         raise RuntimeError("升级提交前未能确认后台维持原启停状态。")
+    database.verify_target(config, record)
+    if owned_state(manager) != expected_state:
+        raise RuntimeError("完整性核验期间后台启停状态发生变化。")
     save(config, record, "committed", f"升级成功。完整安全备份：{backup}")
     return 0
 
