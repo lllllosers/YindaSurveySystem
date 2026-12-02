@@ -129,7 +129,14 @@ $probe.ExitCode
 
 授权日常操作人员可直接从控制台打开日志或备份目录，并读取复制日志、备份、任务包、成果和影像。需要发送诊断时，选择 **导出脱敏诊断**。安装和维护只配置本系统专用目录的权限。如果上级目录允许普通账户替换系统目录，控制台会提示选择受保护的位置。R03 实机验证仍需核对管理员、授权日常账户与 LocalService 的实际权限。
 
-开发期遗留事务由维护人员在经审核的新工具中使用 `--first-upgrade`，选择原安装，再点 **核对并处理旧升级记录**。仅当核对确认原程序、服务配置和备份证据均未进入变更时，工具才结束旧记录并保留原始证据。遇到部分变更或证据不一致时保留待恢复状态。此入口用于开发期收口。
+### 清理已明确弃用的开发试用环境
+
+以下步骤仅针对 2026-12-02 的旧试用安装。由现场负责人确认库中仅有合成数据，并确认允许永久删除后操作。
+
+1. 退出旧控制台。在管理员 PowerShell 运行 `sc.exe qc YindaWebCenterService`，核对程序路径属于 `D:\YindaWeb-Devtest\YindaWebCenter`，账户为 `NT AUTHORITY\LocalService`。核对实际数据目录为 `D:\YindaWeb-Devtest\YindaWebData`，从该安装另存需要留作故障证据的日志及 `config\upgrade-state.json`。保管好包含本地路径的证据，避免复制密码配置。
+2. 停止本安装的后台服务 `sc.exe stop YindaWebCenterService`，使用 `sc.exe query YindaWebCenterService` 确认停止后，执行 `sc.exe delete YindaWebCenterService`。关闭占用服务的管理窗口，再核对查询返回 1060。若程序路径或服务状态不符，先停止清理并核实。保留 `postgresql-x64-17`。如果旧安装配置了专属防火墙规则，按旧安装 ID 和完整程序路径核对后，仅删除该规则。
+3. 用 PostgreSQL 管理员连接 `127.0.0.1:5432` 的维护库 `postgres`。先核对 `yinda_web_center` 归属和 `yinda_web_user` 的角色使用情况。确认专用测试库以后执行 `DROP DATABASE yinda_web_center;`。若有连接，先识别来源并关闭后重试。仅当确认账号从未被其他数据库或软件使用时执行 `DROP ROLE yinda_web_user;`。遇到依赖错误请保留该账号并核对。保留 PostgreSQL 实例及其其他数据库。
+4. 分别核对并移除旧程序目录 `D:\YindaWeb-Devtest\YindaWebCenter` 和旧数据目录 `D:\YindaWeb-Devtest\YindaWebData`。旧事务记录及 `config\upgrade-…` 暂存随该数据目录一并清理。检查后可删除专用于失败尝试的 `C:\Program Files\YindaWeb-Upgrade-83c7278e` 解压目录，以及 `D:\YindaWeb-Upgrade` 中对应旧 ZIP 和校验文件。保留同一父目录下其他文件。发现链接或重解析点时先核对目标，勿递归处理。确认服务、库和目录均已清理后，按「第一次使用」安装 A。
 
 ## 开发机构建
 
@@ -140,7 +147,7 @@ web/build/console-native-venv/Scripts/python.exe web/prepare_branding.py
 web/build/console-native-venv/Scripts/python.exe web/build_formal_windows.py --winsw web/build/winsw-readiness-input/WinSW-x64.exe
 ```
 
-构建候选 A 时用 `--trial --fresh-base --upgrade-generation 1`。通过独立源码审查后，从获准源码生成 A。候选 B 在 A 的基础上引入可辨识的软件版本变化，用 `--trial --upgrade-generation 2 --upgrade-source <A完整SHA>=20261024_0214` 声明来向兼容。全新安装 A 后创建合成业务数据，再从 A 的控制台选择 B 的完整 ZIP。核对控制台和后台版本、数据、文件、网络设置、服务启停以及失败回退与中断接续。外部 `.zip.sha256` 仍随包作为交付校验资料。
+候选 A 用 `--trial --fresh-base --upgrade-generation 1` 构建。候选 B 在 A 的基础上引入可辨识的界面变化，用 `--trial --upgrade-generation 2 --upgrade-source <A完整SHA>=20261024_0214` 声明兼容。全新安装 A 后创建合成业务数据，再从 A 的控制台选择 B 的完整 ZIP。核对控制台和后台版本、数据、文件、网络设置及服务启停。外部 `.zip.sha256` 随包提供。
 
 每次输出独立 `web/release/web-center-windows/<时间戳>/YindaWebCenter/` 和 `YindaWebCenter-Windows-x64.zip`，不覆盖历史包。唯一构建实现为 `build_formal_windows.py`，唯一 GUI 源码为 `launcher.py`，运维门面为 `server_console_core.py`。`server_setup.py` 是同一 GUI 内的向导，`server_entry.py` 是后台维护程序。manifest 登记入口与文件哈希。后台 EXE 的构建烟测实际读取正式任务附表 JSON，核对 14 类附表身份、合同版本及原始文件 SHA-256。隔离冻结验收还通过 HTTP 下发和下载新任务，重建 Desktop SQLite 历史任务，并使用 Shared 读取器核对两个任务包。
 

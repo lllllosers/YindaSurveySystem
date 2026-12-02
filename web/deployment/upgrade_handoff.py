@@ -16,7 +16,7 @@ from deployment.service import ServiceManager
 from deployment.upgrade_diagnostics import failure_info, write_failure
 from deployment.startup_state import (UPGRADE_TERMINAL, check_other_maintenance, install_phase,
                                       journal_path, read_state, upgrade_path)
-from deployment.upgrade_package import BACKEND, LEGACY, MANIFEST, PRODUCT_EXE, assert_upgrade, inspect_zip, program_identity, verify_worker
+from deployment.upgrade_package import BACKEND, MANIFEST, PRODUCT_EXE, assert_upgrade, inspect_zip, program_identity, verify_worker
 from deployment.windows_lock import exclusive_maintenance
 
 
@@ -99,73 +99,6 @@ def status(config):
     return record if record else {}
 
 
-def is_legacy_incident(record):
-    return (record.get("handoff_protocol") is None and record.get("phase") == "quiescing"
-            and record.get("source", {}).get("source_commit") == LEGACY
-            and record.get("target", {}).get("source_commit") == "83c7278eea335e8b3cdd5e4f4b89f13d0a57dc8a")
-
-
-@exclusive_maintenance
-def close_legacy_incident(home):
-    """Close only the known development incident before any program/data changes."""
-    from deployment.upgrade_scm import check_wrapper, safety_config
-    from deployment.startup_state import data_path
-
-    safe_path(home / "config/deployment.json")
-    config = DeploymentConfig.load(home)
-    state_path = upgrade_path(config)
-    safe_path(config.config_file)
-    safe_path(state_path)
-    raw = state_path.read_bytes()
-    record = status(config)
-    if not is_legacy_incident(record) or any(key in record for key in ("original_ready", "runtime_hashes", "safety", "database")):
-        raise RuntimeError("无法证明旧升级尚未变更程序或数据。请导出诊断并保留升级记录。")
-    check_other_maintenance(config, allow_upgrade=True)
-    if any(safe_path(path, missing=True) is not None for path in (data_path(config), journal_path(config))) or install_phase(config) in {"preparing", "verifying"}:
-        raise RuntimeError("存在其他维护记录，旧升级仍待处理。")
-    work = paths(config, record)
-    scratch = config.install_root / f".upgrade-{record['token']}"
-    safe_path(work)
-    if safe_path(scratch, missing=True) is not None and any(scratch.iterdir()):
-        raise RuntimeError("发现旧程序快照或替换痕迹，旧升级仍待处理。")
-    known = {"worker", "target", "worker-manifest.json", "handoff.json", "legacy-incident-original.json"}
-    if any(item.name not in known for item in work.iterdir()):
-        raise RuntimeError("发现无法归类的旧暂存证据，旧升级仍待处理。")
-    acknowledgement = work / "handoff.json"
-    if safe_path(acknowledgement).st_size > 16384 or json.loads(acknowledgement.read_text("utf-8")).get("token") != record["token"]:
-        raise RuntimeError("旧升级交接证据不一致。")
-    for candidate in (work / "target", work / "worker"):
-        safe_path(candidate)
-        inventory(candidate)
-    backups = config.data_root / "backups"
-    storage = config.storage_dir
-    cutoff = acknowledgement.stat().st_mtime
-    safe_path(backups)
-    safe_path(storage)
-    if any(safe_path(item).st_mtime >= cutoff for item in backups.iterdir()):
-        raise RuntimeError("发现本次操作期间生成或变动的备份，旧升级仍待处理。")
-    manager = ServiceManager(config)
-    check_wrapper(manager)
-    if (program_identity(home, legacy=True) != record["source"] or network_snapshot(config) != record["network"]
-            or safety_config(manager) != record["scm"] or (owned_state(manager) == "running") != record["was_running"]):
-        raise RuntimeError("原程序、网络或后台设置与升级前不一致，旧升级仍待处理。")
-    evidence = work / "legacy-incident-original.json"
-    if safe_path(evidence, missing=True) is None:
-        atomic_write(evidence, raw, replace_existing=False, durable=True)
-    elif evidence.read_bytes() != raw:
-        raise RuntimeError("旧升级记录与已保留的证据不一致。")
-    from datetime import datetime
-    completed = record | {"phase": "rolled_back", "service_pending": False, "retain_evidence": True,
-                          "detail": "已核对原程序和后台，旧升级在变更前安全结束。",
-                          "updated_at": datetime.now().astimezone().isoformat()}
-    atomic_write(state_path, json.dumps(completed, ensure_ascii=False), durable=True)
-    try:
-        atomic_write(work / "result.json", json.dumps(completed, ensure_ascii=False), durable=True)
-    except OSError as error:
-        write_failure(work, "history", failure_info(error, "rolled_back", "保存升级历史"))
-    return completed["detail"]
-
-
 def history(config):
     rows = []
     current = status(config)
@@ -184,7 +117,7 @@ def history(config):
 def cleanup_finished(home):
     config = DeploymentConfig.load(home)
     for record in history(config):
-        if record.get("service_pending") or record.get("retain_evidence"):
+        if record.get("service_pending"):
             continue
         work = paths(config, record)
         scratch = config.install_root / (".upgrade-" + record["token"])
@@ -205,7 +138,7 @@ def handoff(home, *, rollback=False):
     if not record or (record["phase"] in UPGRADE_TERMINAL and not record.get("service_pending")):
         raise RuntimeError("当前安装没有待接续的升级。")
     if record.get("handoff_protocol") != 2:
-        raise RuntimeError("该事务来自旧版执行程序。请使用新版控制台核对并处理旧升级记录。")
+        raise RuntimeError("这项升级由旧版工具创建。请保留日志并联系维护人员。")
     work = paths(config, record)
     safe_path(work)
     worker = work / "worker/YindaWebServer.exe"

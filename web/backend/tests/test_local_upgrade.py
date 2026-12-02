@@ -18,49 +18,6 @@ from deployment import upgrade_package as packages
 from deployment.config import DeploymentConfig
 
 
-@pytest.mark.parametrize("changed", (False, True))
-def test_legacy_incident_closes_only_unmodified_installation(tmp_path, monkeypatch, changed):
-    from deployment import upgrade_handoff as handoff, upgrade_scm
-    from deployment.network import network_snapshot
-    from deployment.startup_state import upgrade_path
-
-    config = DeploymentConfig(tmp_path / "program", tmp_path / "data", db_password="test-only-secret")
-    config.ensure_directories()
-    config.save()
-    source = {"source_commit": packages.LEGACY}
-    scm = {"start_type": 2, "delayed": True, "failure": {}}
-    record = {"installation_id": config.installation_id, "token": uuid4().hex, "phase": "quiescing",
-              "source": source, "target": {"source_commit": "83c7278eea335e8b3cdd5e4f4b89f13d0a57dc8a"},
-              "scm": scm, "network": network_snapshot(config), "was_running": True}
-    work = handoff.paths(config, record)
-    for name in ("target", "worker"):
-        (work / name).mkdir(parents=True)
-    (work / "handoff.json").write_text(json.dumps({"token": record["token"]}), "utf-8")
-    scratch = config.install_root / f".upgrade-{record['token']}"
-    scratch.mkdir()
-    if changed:
-        (scratch / "suppressed").mkdir()
-    state = upgrade_path(config)
-    state.write_text(json.dumps(record), "utf-8")
-    before = state.read_bytes()
-    monkeypatch.setattr(handoff, "program_identity", lambda *_, **opts: source)
-    monkeypatch.setattr(handoff, "owned_state", lambda _: "running")
-    monkeypatch.setattr(upgrade_scm, "safety_config", lambda _: scm)
-    monkeypatch.setattr(upgrade_scm, "check_wrapper", lambda _: None)
-    monkeypatch.setattr(handoff.ServiceManager, "control", lambda *_: pytest.fail("old service must not be changed"))
-    monkeypatch.setattr(handoff, "spawn_worker", lambda *_: pytest.fail("old worker must not run"))
-    if changed:
-        with pytest.raises(RuntimeError, match="痕迹"):
-            handoff.close_legacy_incident.__wrapped__(config.install_root)
-        assert state.read_bytes() == before
-    else:
-        assert "变更前安全结束" in handoff.close_legacy_incident.__wrapped__(config.install_root)
-        assert handoff.status(config)["phase"] == "rolled_back"
-        assert (work / "legacy-incident-original.json").read_bytes() == before
-        handoff.cleanup_finished.__wrapped__(config.install_root)
-        assert (work / "worker").is_dir() and (work / "target").is_dir()
-
-
 def test_upgrade_progress_output_and_dual_failure_diagnostics(tmp_path, monkeypatch):
     import errno
     from types import SimpleNamespace

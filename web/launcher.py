@@ -31,7 +31,7 @@ from deployment.startup_state import (INSTALL_PENDING, NETWORK_PENDING, UPGRADE_
 
 TASK_LABELS = {
     "upgrade_preview": "检查升级包", "upgrade_handoff": "准备升级", "upgrade_first_status": "检查原安装",
-    "upgrade_legacy_close": "核对旧升级记录", "upgrade_cleanup": "清理升级暂存",
+    "upgrade_cleanup": "清理升级暂存",
     "start": "启动后台服务", "stop": "停止后台服务", "restart": "重启后台服务", "stop_exit": "停止后台并退出",
     "backup": "备份数据", "verify_backup": "检查备份", "restore_data": "恢复数据", "recover_data": "接续数据维护",
     "preflight": "检查运行环境", "deploy": "安装并检查服务", "install": "安装后台服务",
@@ -490,12 +490,6 @@ class ServerConsole(QMainWindow):
                 self.upgrade_page.reset_selection()
                 self.upgrade_page.render(result)
             self.update_controls()
-            return
-        if name == "upgrade_legacy_close":
-            self.active_task = None
-            self.statusBar().showMessage(result)
-            home = self.upgrade_page.home
-            self.submit("upgrade_first_status", lambda: self.upgrade_page.load_installation(home))
             return
         if name == "upgrade_cleanup":
             self.active_task = None

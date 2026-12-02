@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QPushButton, QPlainTextE
 
 from console_dialogs import QMessageBox
 from console_network import card, note
-from console_upgrade_progress import PHASES
+from console_upgrade_progress import PHASES, save_diagnostics
 from branding import display_version
 from deployment import upgrade_handoff
 from deployment.config import DeploymentConfig
@@ -55,8 +55,8 @@ class UpgradePage(QWidget):
         progress.addWidget(self.resume)
         self.rollback = window.button("回退待处理升级", self.confirm_rollback, "danger")
         progress.addWidget(self.rollback)
-        self.close_old = window.button("核对并处理旧升级记录", self.confirm_close_old, "primary")
-        progress.addWidget(self.close_old)
+        self.diagnostics = window.button("导出诊断资料", lambda: save_diagnostics(self, self.home))
+        progress.addWidget(self.diagnostics)
         details = QPushButton("技术详情")
         details.setCheckable(True)
         progress.addWidget(details)
@@ -121,10 +121,10 @@ class UpgradePage(QWidget):
         self.status_technical = f"构建 {current.get('source_commit', '—')}\n数据库结构 {revision}\n{self.home}"
         self.technical.setText(self.status_technical)
         phase = self.record.get("phase")
-        if upgrade_handoff.is_legacy_incident(self.record):
-            self.progress.setText("检测到上次旧版升级未完成。请先核对原系统并处理旧记录。")
-        elif phase in UPGRADE_TERMINAL:
+        if phase in UPGRADE_TERMINAL:
             self.progress.setText(self.record.get("detail", "升级处理已结束。"))
+        elif phase and self.record.get("handoff_protocol") != 2:
+            self.progress.setText("这项升级由旧版工具创建。请保留日志并联系维护人员。")
         elif phase:
             self.progress.setText(self.record.get("failure") or PHASES.get(phase, "请接续上次升级。"))
         else:
@@ -180,12 +180,6 @@ class UpgradePage(QWidget):
         home = self.home
         self.window.submit("upgrade_handoff", lambda: upgrade_handoff.handoff(home))
 
-    def confirm_close_old(self):
-        if QMessageBox.question(self, "核对旧升级记录",
-                                "系统会检查旧升级是否已经变更程序或数据。确认无变更后结束旧记录，原服务继续运行。") == QMessageBox.Yes:
-            home = self.home
-            self.window.submit("upgrade_legacy_close", lambda: upgrade_handoff.close_legacy_incident(home))
-
     def confirm_rollback(self):
         if QMessageBox.question(self, "确认回退",
                 "处理尚未完成的升级，恢复已经保存的原程序及原数据？",
@@ -199,7 +193,6 @@ class UpgradePage(QWidget):
         needs_service = bool(self.record.get("service_pending"))
         blocked = pending or needs_service
         current_worker = self.record.get("handoff_protocol") == 2
-        old_incident = upgrade_handoff.is_legacy_incident(self.record)
         self.pick_home.setEnabled(ready)
         self.pick_zip.setEnabled(ready and not blocked and self.home is not None)
         self.verify_button.setEnabled(ready and not blocked and self.home is not None and self.archive is not None)
@@ -208,5 +201,4 @@ class UpgradePage(QWidget):
         self.resume.setEnabled(ready and blocked and current_worker)
         self.rollback.setVisible(pending and current_worker)
         self.rollback.setEnabled(ready and pending and current_worker)
-        self.close_old.setVisible(old_incident)
-        self.close_old.setEnabled(ready and old_incident)
+        self.diagnostics.setEnabled(self.home is not None)

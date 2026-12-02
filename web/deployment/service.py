@@ -259,9 +259,8 @@ class ServiceManager:
         from deployment.backup_files import safe_path
         root = self.config.data_root
         safe_path(root)
-        if root == root.parent or any(path.name.casefold() not in {"config", "storage", "logs", "backups", "packages"}
-                                      for path in root.iterdir()):
-            raise RuntimeError("请选择本系统专用的数据目录。当前目录包含其他资料。")
+        if root == root.parent:
+            raise RuntimeError("请选择本系统专用的数据目录，不能使用磁盘根目录。")
         protect_config_acl(root, directory=True, reader_sid=current_user_sid(), inherit_read=False)
 
     def check_directory_parents(self):
