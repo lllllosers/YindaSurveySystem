@@ -165,7 +165,10 @@ def deploy(source, config, mode, username, password, *, database_admin=None, pro
         if existing is not None:
             ServiceManager(existing).recover_residual()
         manager.check_port()
+        manager.check_directory_parents()
+        manager.check_program_scope()
         install_payload(source, config.install_root)
+        manager.protect_program_root()
         manager.protect_config()
         config.save()
         write_state = True

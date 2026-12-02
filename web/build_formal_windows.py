@@ -45,6 +45,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--winsw", type=Path, required=True, help="Official WinSW v2.12.0 x64 executable")
     parser.add_argument("--trial", action="store_true", help="Build a Windows x64 trial package")
+    parser.add_argument("--fresh-base", action="store_true", help="Build an installation baseline without incoming upgrade sources")
     parser.add_argument("--upgrade-generation", type=int, default=1)
     parser.add_argument("--upgrade-source", action="append", default=[], metavar="SHA=ALEMBIC")
     args = parser.parse_args()
@@ -82,13 +83,15 @@ def main():
     migrations.set_main_option("script_location", str(migration_assets))
     script = ScriptDirectory.from_config(migrations)
     target_revision = script.get_current_head()
-    sources = {LEGACY: LEGACY_REVISION} if args.upgrade_generation == 1 else {}
+    sources = {LEGACY: LEGACY_REVISION} if args.upgrade_generation == 1 and not args.fresh_base else {}
+    if args.fresh_base and args.upgrade_source:
+        raise SystemExit("全新安装基线不能同时指定来向升级来源。")
     for value in args.upgrade_source:
         source, _, revision = value.partition("=")
         if not SHA.fullmatch(source) or not REVISION.fullmatch(revision) or source == commit:
             raise SystemExit("升级来源必须提供不同构建的完整 SHA 和 Alembic 版本。")
         sources[source] = revision
-    if args.upgrade_generation < 1 or not sources:
+    if args.upgrade_generation < 1 or (not sources and not args.fresh_base):
         raise SystemExit("须指定有效的升级代次及受支持来源。")
     for revision in sources.values():
         list(script.iterate_revisions(target_revision, revision))
@@ -145,7 +148,8 @@ def main():
     (package / "build-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     subprocess.run([str(service / "YindaWebServer" / "YindaWebServer.exe"), "--smoke-test",
                     "--expected-form-contract-sha256", form_contract_sha256], env=env, check=True, timeout=60)
-    subprocess.run([str(package / PRODUCT_EXE), "--smoke-test"], env=env, check=True, timeout=60)
+    subprocess.run([str(package / PRODUCT_EXE), "--smoke-test", "--smoke-worker-exe",
+                    str(service / "YindaWebServer" / "YindaWebServer.exe")], env=env, check=True, timeout=65)
     subprocess.run([str(service / "YindaWebServer" / "YindaWebServer.exe"), "--upgrade-smoke-test"],
                    env=env, check=True, timeout=60)
     archive = output / (f"YindaWebCenter-Windows-x64-trial-{commit[:8]}.zip" if args.trial else PACKAGE_NAME)

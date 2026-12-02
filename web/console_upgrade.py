@@ -2,9 +2,12 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLineEdit, QMessageBox, QPlainTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QPushButton, QPlainTextEdit, QVBoxLayout, QWidget
 
+from console_dialogs import QMessageBox
 from console_network import card, note
+from console_upgrade_progress import PHASES
+from branding import display_version
 from deployment import upgrade_handoff
 from deployment.config import DeploymentConfig
 from deployment.startup_state import UPGRADE_TERMINAL
@@ -31,14 +34,9 @@ class UpgradePage(QWidget):
         package = card(layout, "本地完整升级包")
         self.pick_zip = window.button("选择 ZIP", self.choose_zip)
         package.addWidget(self.pick_zip)
-        self.archive_label = note("请选择负责人认可的升级包，并输入随包发布的 SHA-256。")
+        self.archive_label = note("请选择负责人分发的完整升级包。系统会自动检查。")
         self.archive_label.setTextFormat(Qt.TextFormat.PlainText)
         package.addWidget(self.archive_label)
-        self.checksum = QLineEdit()
-        self.checksum.setMaxLength(64)
-        self.checksum.setPlaceholderText("64 位 ZIP SHA-256")
-        self.checksum.textChanged.connect(self.reset_selection)
-        package.addWidget(self.checksum)
         actions = QHBoxLayout()
         self.verify_button = window.button("核验升级包", self.preview)
         self.upgrade_button = window.button("开始升级", self.confirm, "primary")
@@ -57,6 +55,17 @@ class UpgradePage(QWidget):
         progress.addWidget(self.resume)
         self.rollback = window.button("回退待处理升级", self.confirm_rollback, "danger")
         progress.addWidget(self.rollback)
+        self.close_old = window.button("核对并处理旧升级记录", self.confirm_close_old, "primary")
+        progress.addWidget(self.close_old)
+        details = QPushButton("技术详情")
+        details.setCheckable(True)
+        progress.addWidget(details)
+        self.technical = note("")
+        self.technical.setTextFormat(Qt.TextFormat.PlainText)
+        self.technical.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.technical.hide()
+        details.toggled.connect(self.technical.setVisible)
+        progress.addWidget(self.technical)
         history = card(layout, "历史升级记录")
         self.history = QPlainTextEdit()
         self.history.setReadOnly(True)
@@ -71,7 +80,8 @@ class UpgradePage(QWidget):
         self.update_controls()
 
     def choose_home(self):
-        path = QFileDialog.getExistingDirectory(self, "选择已安装的旧试用版程序目录")
+        path = QFileDialog.getExistingDirectory(self, "选择已安装的旧试用版程序目录",
+                                                options=QFileDialog.ShowDirsOnly | QFileDialog.DontUseNativeDialog)
         if path:
             home = Path(path)
             self.window.submit("upgrade_first_status", lambda: self.load_installation(home))
@@ -106,21 +116,32 @@ class UpgradePage(QWidget):
         self.home = config.install_root
         current = status.get("installed") or {}
         revision = status.get("database", {}).get("revision") or current.get("upgrade", {}).get("alembic", "待核验")
-        self.installed.setText(f"{current.get('version', '程序状态待接续')}\n构建 {current.get('source_commit', '—')}\n"
-                               f"数据库结构 {revision}\n{self.home}")
+        self.installed.setText(self.display_version(current))
         self.record = status.get("upgrade") or {}
-        self.progress.setText(self.record.get("detail", "暂无待处理升级。"))
+        self.status_technical = f"构建 {current.get('source_commit', '—')}\n数据库结构 {revision}\n{self.home}"
+        self.technical.setText(self.status_technical)
+        phase = self.record.get("phase")
+        if upgrade_handoff.is_legacy_incident(self.record):
+            self.progress.setText("检测到上次旧版升级未完成。请先核对原系统并处理旧记录。")
+        elif phase in UPGRADE_TERMINAL:
+            self.progress.setText(self.record.get("detail", "升级处理已结束。"))
+        elif phase:
+            self.progress.setText(self.record.get("failure") or PHASES.get(phase, "请接续上次升级。"))
+        else:
+            self.progress.setText("暂无待处理升级。")
         self.history.setPlainText("\n\n".join(
-            f"{row['updated_at'][:19].replace('T', ' ')}  {row['target']['version']}\n{row.get('detail', '')}"
+            f"{row['updated_at'][:19].replace('T', ' ')}  {self.display_version(row['target'])}\n{row.get('detail', '')}"
             for row in status.get("upgrade_history", [])) or "暂无本地升级记录。")
         self.update_controls()
 
     def choose_zip(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择完整 Web Center ZIP", filter="完整 ZIP (*.zip)")
+        path, _ = QFileDialog.getOpenFileName(self, "选择完整升级包", filter="完整 ZIP (*.zip)",
+                                             options=QFileDialog.DontUseNativeDialog)
         if path:
             self.archive = Path(path)
             self.archive_label.setText(str(self.archive))
             self.reset_selection()
+            self.preview()
 
     def reset_selection(self):
         self.selection = None
@@ -128,14 +149,21 @@ class UpgradePage(QWidget):
         self.update_controls()
 
     def preview(self):
-        home, path, digest = self.home, self.archive, self.checksum.text().strip().lower()
-        self.window.submit("upgrade_preview", lambda: upgrade_handoff.preview(home, path, digest))
+        home, path = self.home, self.archive
+        self.result.setText("正在检查升级包…")
+        self.window.submit("upgrade_preview", lambda: upgrade_handoff.preview(home, path))
+
+    @staticmethod
+    def display_version(build):
+        return display_version(build.get("version") or "程序状态待接续")
 
     def reviewed(self, selection):
         self.selection = selection
         target = selection["target"]
-        self.result.setText(f"已核验 {target['version']}\n构建 {target['source_commit']}\n"
-                            f"数据库结构 {target['upgrade']['alembic']}")
+        self.result.setText(f"可升级到 {self.display_version(target)}。账号、数据和系统设置会保留。")
+        self.technical.setText(f"{self.status_technical}\n目标构建 {target['source_commit']}\n"
+                               f"目标数据库结构 {target['upgrade']['alembic']}\n"
+                               f"ZIP SHA-256 {selection['zip_sha256']}")
 
     def confirm(self):
         if QMessageBox.question(self, "确认本地升级",
@@ -152,6 +180,12 @@ class UpgradePage(QWidget):
         home = self.home
         self.window.submit("upgrade_handoff", lambda: upgrade_handoff.handoff(home))
 
+    def confirm_close_old(self):
+        if QMessageBox.question(self, "核对旧升级记录",
+                                "系统会检查旧升级是否已经变更程序或数据。确认无变更后结束旧记录，原服务继续运行。") == QMessageBox.Yes:
+            home = self.home
+            self.window.submit("upgrade_legacy_close", lambda: upgrade_handoff.close_legacy_incident(home))
+
     def confirm_rollback(self):
         if QMessageBox.question(self, "确认回退",
                 "处理尚未完成的升级，恢复已经保存的原程序及原数据？",
@@ -164,13 +198,15 @@ class UpgradePage(QWidget):
         pending = bool(self.record and self.record.get("phase") not in UPGRADE_TERMINAL)
         needs_service = bool(self.record.get("service_pending"))
         blocked = pending or needs_service
+        current_worker = self.record.get("handoff_protocol") == 2
+        old_incident = upgrade_handoff.is_legacy_incident(self.record)
         self.pick_home.setEnabled(ready)
         self.pick_zip.setEnabled(ready and not blocked and self.home is not None)
-        self.checksum.setEnabled(ready and not blocked)
-        self.verify_button.setEnabled(ready and not blocked and self.home is not None and self.archive is not None
-                                      and len(self.checksum.text().strip()) == 64)
+        self.verify_button.setEnabled(ready and not blocked and self.home is not None and self.archive is not None)
         self.upgrade_button.setEnabled(ready and not blocked and self.selection is not None)
-        self.resume.setVisible(blocked)
-        self.resume.setEnabled(ready and blocked)
-        self.rollback.setVisible(pending)
-        self.rollback.setEnabled(ready and pending)
+        self.resume.setVisible(blocked and current_worker)
+        self.resume.setEnabled(ready and blocked and current_worker)
+        self.rollback.setVisible(pending and current_worker)
+        self.rollback.setEnabled(ready and pending and current_worker)
+        self.close_old.setVisible(old_incident)
+        self.close_old.setEnabled(ready and old_incident)

@@ -18,6 +18,96 @@ from deployment import upgrade_package as packages
 from deployment.config import DeploymentConfig
 
 
+@pytest.mark.parametrize("changed", (False, True))
+def test_legacy_incident_closes_only_unmodified_installation(tmp_path, monkeypatch, changed):
+    from deployment import upgrade_handoff as handoff, upgrade_scm
+    from deployment.network import network_snapshot
+    from deployment.startup_state import upgrade_path
+
+    config = DeploymentConfig(tmp_path / "program", tmp_path / "data", db_password="test-only-secret")
+    config.ensure_directories()
+    config.save()
+    source = {"source_commit": packages.LEGACY}
+    scm = {"start_type": 2, "delayed": True, "failure": {}}
+    record = {"installation_id": config.installation_id, "token": uuid4().hex, "phase": "quiescing",
+              "source": source, "target": {"source_commit": "83c7278eea335e8b3cdd5e4f4b89f13d0a57dc8a"},
+              "scm": scm, "network": network_snapshot(config), "was_running": True}
+    work = handoff.paths(config, record)
+    for name in ("target", "worker"):
+        (work / name).mkdir(parents=True)
+    (work / "handoff.json").write_text(json.dumps({"token": record["token"]}), "utf-8")
+    scratch = config.install_root / f".upgrade-{record['token']}"
+    scratch.mkdir()
+    if changed:
+        (scratch / "suppressed").mkdir()
+    state = upgrade_path(config)
+    state.write_text(json.dumps(record), "utf-8")
+    before = state.read_bytes()
+    monkeypatch.setattr(handoff, "program_identity", lambda *_, **opts: source)
+    monkeypatch.setattr(handoff, "owned_state", lambda _: "running")
+    monkeypatch.setattr(upgrade_scm, "safety_config", lambda _: scm)
+    monkeypatch.setattr(upgrade_scm, "check_wrapper", lambda _: None)
+    monkeypatch.setattr(handoff.ServiceManager, "control", lambda *_: pytest.fail("old service must not be changed"))
+    monkeypatch.setattr(handoff, "spawn_worker", lambda *_: pytest.fail("old worker must not run"))
+    if changed:
+        with pytest.raises(RuntimeError, match="痕迹"):
+            handoff.close_legacy_incident.__wrapped__(config.install_root)
+        assert state.read_bytes() == before
+    else:
+        assert "变更前安全结束" in handoff.close_legacy_incident.__wrapped__(config.install_root)
+        assert handoff.status(config)["phase"] == "rolled_back"
+        assert (work / "legacy-incident-original.json").read_bytes() == before
+        handoff.cleanup_finished.__wrapped__(config.install_root)
+        assert (work / "worker").is_dir() and (work / "target").is_dir()
+
+
+def test_upgrade_progress_output_and_dual_failure_diagnostics(tmp_path, monkeypatch):
+    import errno
+    from types import SimpleNamespace
+    import console_windows
+    import psutil
+    from deployment import upgrade_worker as worker
+    from deployment.upgrade_diagnostics import export_report, step
+
+    config = DeploymentConfig(tmp_path / "program", tmp_path / "data", db_password="test-only-secret")
+    config.ensure_directories()
+    config.save()
+    record = {"installation_id": config.installation_id, "token": uuid4().hex, "phase": "prepared", "handoff_protocol": 2}
+    work, _ = worker.work_paths(config, record)
+    work.mkdir()
+    request = {"pid": 12, "created": 1, "token": record["token"]}
+    (work / "handoff-go.json").write_text(json.dumps(request), "utf-8")
+    monkeypatch.setattr(psutil, "Process", lambda _: SimpleNamespace(create_time=lambda: 1, name=lambda: "python.exe", wait=lambda **_: None))
+    monkeypatch.setattr(console_windows, "ConsoleInstance", lambda: SimpleNamespace(claim=lambda _: None, release=lambda _: None, handles={}))
+    monkeypatch.setattr(worker, "bind_tool_processes", lambda: None)
+    monkeypatch.setattr(worker.ServiceManager, "status", lambda _: {"state": "running", "owned": True})
+
+    def fail_upgrade(cfg, live, *args):
+        worker.save(cfg, live, "quiescing", "准备停止后台")
+        with step("设置服务启动类型"):
+            raise OSError(errno.EINVAL, "password=should-not-be-exported")
+
+    def fail_rollback(cfg, live, *args):
+        worker.save(cfg, live, "reverting", "准备回退")
+        with step("核对服务配置"):
+            raise RuntimeError("session=should-not-be-exported")
+
+    monkeypatch.setattr(worker, "upgrade", fail_upgrade)
+    monkeypatch.setattr(worker, "rollback", fail_rollback)
+    with monkeypatch.context() as broken_output:
+        broken_output.setattr("builtins.print", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EINVAL, "broken output")))
+        worker.save(config, record, "prepared")
+        assert worker.run_worker.__wrapped__(config, request) == 1
+    final = worker.read_state(config, worker.upgrade_path(config))
+    assert final["first_failure"]["errno"] == errno.EINVAL
+    assert final["recovery_failure"]["kind"] == "readback"
+    assert final["first_failure"]["location"]
+    report = tmp_path / "diagnostics.json"
+    export_report(config.install_root, report)
+    raw = report.read_text("utf-8")
+    assert "should-not-be-exported" not in raw and config.db_password not in raw
+    assert len(json.loads(raw)["events"]) == 2
+
 def package_manifest(files, *, source="1" * 40, generation=1):
     return {"product_name": packages.PRODUCT_NAME + " Web Center", "gui_executable": packages.PRODUCT_EXE,
             "layout": 2, "version": "04-B test", "source_commit": source, "winsw_sha256": packages.WIN_SW_SHA,
@@ -52,7 +142,8 @@ def test_zip_roundtrip_and_version_contract(tmp_path, payload):
     staging = tmp_path / "stage"
     staging.mkdir()
     digest = write_package(path, payload, package_manifest(payload))
-    target, _, size = packages.inspect_zip(path, digest, destination=staging)
+    target, _, size, archive_sha = packages.inspect_zip(path, destination=staging)
+    assert archive_sha == digest
     assert size and packages.program_identity(staging)["source_commit"] == target["source_commit"]
     legacy = {"source_commit": packages.LEGACY, "upgrade": {"alembic": packages.LEGACY_REVISION}}
     packages.assert_upgrade(legacy, target)
@@ -200,7 +291,7 @@ def test_program_switch_and_rollback_preserve_runtime(tmp_path, payload, monkeyp
         state["scm"].update(start_type=4, delayed=False)
 
     monkeypatch.setattr(w, "stop_installation", settle)
-    monkeypatch.setattr(w, "confirm_consoles_closed", lambda _: None)
+    monkeypatch.setattr(w, "confirm_consoles_closed", lambda *_: None)
     monkeypatch.setattr(w, "restore_scm", lambda *_: state.update(scm=record["scm"].copy()))
     monkeypatch.setattr(w, "set_start_type", lambda _, kind: state["scm"].update(start_type=kind, delayed=False))
     monkeypatch.setattr(w.database, "migration_path", lambda *_: None)
@@ -262,7 +353,9 @@ def test_program_switch_and_rollback_preserve_runtime(tmp_path, payload, monkeyp
                 with (program / packages.PRODUCT_EXE).open("rb"), pytest.raises(OSError):
                     w.upgrade(config, record, work, scratch, manager)
             else:
-                message = "业务文件 SHA-256" if failure == "changed-file" else "业务目录" if file_fault else "synthetic"
+                messages = {"changed-file": "业务文件 SHA-256", "missing-file": "业务目录",
+                            "extra-file": "业务目录", "snapshot": "制作原程序快照"}
+                message = messages.get(failure, "synthetic")
                 with pytest.raises((RuntimeError, OSError), match=message):
                     w.upgrade(config, record, work, scratch, manager)
         assert startup_state.upgrade_pending(config)

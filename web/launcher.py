@@ -8,24 +8,38 @@ import json
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QLibraryInfo, QLocale, QObject, Qt, QTimer, QTranslator, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame, QGridLayout,
-    QHBoxLayout, QLabel, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+    QHBoxLayout, QLabel, QListWidget, QMainWindow, QMenu, QPlainTextEdit,
     QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "backend"))
 from server_console_core import CONSOLE_VERSION, ServerManager, safe_error
 from server_setup import SetupWizard, DeploymentProgress
-from branding import PRODUCT_NAME, asset
+from branding import PRODUCT_NAME, asset, display_version
 from console_windows import ConsoleAlreadyOpen, ConsoleInstance, request_elevation
 from console_network import LABELS, MODES, NetworkPage, active_mode, card as section_card, note
+from console_dialogs import QMessageBox
 from console_upgrade import UpgradePage
+from console_upgrade_progress import UpgradeProgress, save_diagnostics
 from deployment.network import access_addresses, network_snapshot
 from deployment.backup_files import DAMAGED, INCOMPLETE, LEGACY
 from deployment.service import ServiceManager, describe_probe, probe_installation_health
 from deployment.startup_state import (INSTALL_PENDING, NETWORK_PENDING, UPGRADE_SERVICE_PENDING, install_phase, journal_path,
                                       read_state, upgrade_maintenance_notice)
+
+TASK_LABELS = {
+    "upgrade_preview": "检查升级包", "upgrade_handoff": "准备升级", "upgrade_first_status": "检查原安装",
+    "upgrade_legacy_close": "核对旧升级记录", "upgrade_cleanup": "清理升级暂存",
+    "start": "启动后台服务", "stop": "停止后台服务", "restart": "重启后台服务", "stop_exit": "停止后台并退出",
+    "backup": "备份数据", "verify_backup": "检查备份", "restore_data": "恢复数据", "recover_data": "接续数据维护",
+    "preflight": "检查运行环境", "deploy": "安装并检查服务", "install": "安装后台服务",
+    "install_autostart": "设置开机自启", "retry_startup": "接续启动",
+    "uninstall": "卸载后台服务", "retry_archive": "接续归档", "repair_data_permissions": "修复资料访问",
+    "network_scan": "检查网络", "setup_network": "检查安装网络", "network_apply": "更新网络设置",
+    "network_recover": "恢复网络设置", "network_record": "记录网络验证", "logs": "读取日志",
+}
 
 STYLE = """
 QWidget { color:#243b59; font-family:'Microsoft YaHei UI'; font-size:14px; }
@@ -250,7 +264,7 @@ class ServerConsole(QMainWindow):
             headings.addWidget(hint)
             header.addLayout(headings)
             header.addStretch()
-            version = QLabel(CONSOLE_VERSION)
+            version = QLabel(display_version(CONSOLE_VERSION))
             version.setObjectName("version")
             header.addWidget(version)
             layout.addLayout(header)
@@ -333,6 +347,11 @@ class ServerConsole(QMainWindow):
             self.log_choice.addItem(label, value)
         log_toolbar.addWidget(self.log_choice)
         log_toolbar.addWidget(self.button("读取日志", self.read_logs, configured=True))
+        log_toolbar.addWidget(self.button("打开日志目录",
+                                          lambda: self.current and self.open_folder(self.current.data_root / "logs"),
+                                          configured=True))
+        log_toolbar.addWidget(self.button("导出脱敏诊断",
+                                          lambda: save_diagnostics(self, self.manager.home), configured=True))
         diagnostic_layout.addLayout(log_toolbar)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -440,7 +459,8 @@ class ServerConsole(QMainWindow):
         else:
             self.active_task = name
             self.update_controls()
-            self.statusBar().showMessage("操作已接受，状态检查结束后开始…" if self.status_pending else "正在处理，请稍候…")
+            label = TASK_LABELS.get(name, "维护本系统")
+            self.statusBar().showMessage(f"操作已接受，状态检查结束后开始{label}…" if self.status_pending else f"正在{label}…")
 
         def worker():
             try:
@@ -456,6 +476,8 @@ class ServerConsole(QMainWindow):
     def finished(self, name, result):
         if self.closing:
             return
+        if name in TASK_LABELS:
+            self.statusBar().showMessage(f"{TASK_LABELS[name]}已完成")
         if name in {"upgrade_preview", "upgrade_handoff", "upgrade_first_status"}:
             self.active_task = None
             if name == "upgrade_handoff":
@@ -468,6 +490,12 @@ class ServerConsole(QMainWindow):
                 self.upgrade_page.reset_selection()
                 self.upgrade_page.render(result)
             self.update_controls()
+            return
+        if name == "upgrade_legacy_close":
+            self.active_task = None
+            self.statusBar().showMessage(result)
+            home = self.upgrade_page.home
+            self.submit("upgrade_first_status", lambda: self.upgrade_page.load_installation(home))
             return
         if name == "upgrade_cleanup":
             self.active_task = None
@@ -507,6 +535,7 @@ class ServerConsole(QMainWindow):
             return
         elif name == "logs":
             self.log_view.setPlainText(str(result))
+            self.statusBar().showMessage("日志已读取")
         elif name in {"uninstall", "retry_archive"}:
             retry_archive = self.show_archive_result(result)
         elif name in {"backup", "verify_backup", "restore_data", "recover_data"}:
@@ -554,7 +583,7 @@ class ServerConsole(QMainWindow):
         self.backup_history = QTreeWidget()
         self.backup_history.setRootIsDecorated(False)
         self.backup_history.setUniformRowHeights(True)
-        self.backup_history.setHeaderLabels(["备份时间", "大小", "完整性", "软件版本", "数据库结构"])
+        self.backup_history.setHeaderLabels(["备份时间", "大小", "完整性", "软件版本", "数据兼容性"])
         self.backup_history.setColumnWidth(0, 176)
         self.backup_history.setColumnWidth(1, 85)
         self.backup_history.setColumnWidth(2, 145)
@@ -602,9 +631,10 @@ class ServerConsole(QMainWindow):
             for backup in status.get("backups", ()):
                 stamp = backup.get("created_at") or backup["name"]
                 stamp = stamp[:19].replace("T", " ")
-                build = (backup.get("build") or {}).get("version", "—")
+                build = display_version((backup.get("build") or {}).get("version") or "—")
+                same_structure = backup.get("alembic") == status.get("database", {}).get("revision")
                 item = QTreeWidgetItem([stamp, self.backup_size(backup.get("size")), backup["integrity"],
-                                       build, backup.get("alembic") or "—"])
+                                       build, ("可用于本安装" if same_structure and backup.get("recoverable") else "查看详情")])
                 item.setData(0, Qt.ItemDataRole.UserRole, backup)
                 self.backup_history.addTopLevelItem(item)
                 if backup["name"] == name:
@@ -735,7 +765,7 @@ class ServerConsole(QMainWindow):
             self.url_label.setText("完成安装后显示访问地址")
             self.url_hint.setText("尚未配置网络")
             self.autostart_state.setText("开机自启 · 未确认")
-            self.settings.setText(f"版本：{CONSOLE_VERSION}\n程序目录：{self.manager.home}\n\n请使用完整交付包。旧版数据接续需由维护人员先制定离线备份方案，本向导不会自动搬迁真实业务数据。")
+            self.settings.setText(f"版本：{display_version(CONSOLE_VERSION)}\n程序目录：{self.manager.home}\n\n请使用完整交付包。旧版数据接续请联系维护人员。")
         else:
             config = self.current
             state = result["service"]
@@ -753,7 +783,9 @@ class ServerConsole(QMainWindow):
                                     result["web"])
             database = result["database"]
             revision = database.get("revision")
-            self.database_card.set_state("连接正常" if connected else "未连接", f"{config.db_host}:{config.db_port}\n结构：" + ("当前版本" if revision and revision == database.get("head") else "未确认") , connected)
+            self.database_card.set_state("连接正常" if connected else "未连接",
+                                         "数据版本匹配" if revision and revision == database.get("head") else "请检查数据连接和版本",
+                                         connected)
             backup = result["backup"]
             self.backup_card.set_state("已有完整备份" if backup else "暂无完整备份",
                                        backup.get("created_at") or "可在“数据与备份”创建完整备份", bool(backup))
@@ -761,9 +793,9 @@ class ServerConsole(QMainWindow):
             self.url_label.setText("\n".join(f"{LABELS[key]} · {address.splitlines()[0]}" for key, address in addresses.items()))
             self.url_hint.setText("当前模式 · " + active_mode(config) +
                                   (" · 外机可达性见网络检查" if "office" in addresses else ""))
-            self.overview_detail.setText(f"版本 {CONSOLE_VERSION}   /   数据盘剩余 {result['disk']}   /   PostgreSQL 服务：{result['postgres_service']}\n环境检查：" + ("通过" if result["preflight"].get("ok") else "尚未执行或需处理"))
-            self.settings.setText(f"{CONSOLE_VERSION}\n程序：{config.install_root}\n数据：{config.data_root}\n"
-                                  f"服务：{service_label} · {state.get('account', '账户未确认')}")
+            self.overview_detail.setText(f"版本 {display_version(CONSOLE_VERSION)}   /   数据盘剩余 {result['disk']}\n环境检查：" + ("通过" if result["preflight"].get("ok") else "尚未执行或需处理"))
+            self.settings.setText(f"{display_version(CONSOLE_VERSION)}\n程序：{config.install_root}\n数据：{config.data_root}\n"
+                                  f"后台服务：{service_label}")
             autostart = "未确认或未启用"
             if state.get("automatic") and state.get("owned"):
                 autostart = "自动延迟启动" if state.get("delayed") else "自动启动"
@@ -810,6 +842,8 @@ class ServerConsole(QMainWindow):
                 QTimer.singleShot(0, self.setup)
             return
         self.statusBar().showMessage(message)
+        if name == "upgrade_preview":
+            self.upgrade_page.result.setText("未能核验升级包。请确认文件来自负责人后重新选择。")
         self.log_view.setPlainText(message)
         if name in {"backup", "verify_backup", "restore_data", "recover_data"}:
             self.data_progress.setText(message)
@@ -1062,6 +1096,7 @@ class ServerConsole(QMainWindow):
         stop = choices.addButton("停止服务并退出控制台", QMessageBox.DestructiveRole)
         stop.setEnabled(self.tray_operations["stop_exit"].isEnabled())
         cancel = choices.addButton(QMessageBox.Cancel)
+        cancel.setText("取消")
         choices.setDefaultButton(tray if tray.isEnabled() else leave)
         choices.setEscapeButton(cancel)
         self.close_prompt_open = True
@@ -1101,11 +1136,25 @@ def diagnose_health(manager, output):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--home", type=Path)
+    parser.add_argument("--smoke-worker-exe", type=Path)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--smoke-test", action="store_true")
     modes.add_argument("--probe-health", type=Path, metavar="NEW_JSON")
     modes.add_argument("--first-upgrade", action="store_true")
+    modes.add_argument("--upgrade-progress", type=Path)
     args = parser.parse_args()
+    if args.smoke_worker_exe:
+        if not args.smoke_test:
+            parser.error("--smoke-worker-exe requires --smoke-test")
+        from deployment.upgrade_handoff import spawn_worker
+        if sys.platform == "win32":
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            if not kernel.SetStdHandle(-11, None) or not kernel.SetStdHandle(-12, None):
+                return 1
+        child = spawn_worker([str(args.smoke_worker_exe), "--upgrade-smoke-test"], args.smoke_worker_exe.parent)
+        child.communicate(b"{}", timeout=45)
+        if child.returncode != 0:
+            return 1
     manager = ServerManager(args.home)
     if args.probe_health:
         return diagnose_health(manager, args.probe_health)
@@ -1114,6 +1163,8 @@ def main():
     if sys.platform == "win32":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("YindaSurvey.WebCenter")
         admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        if args.upgrade_progress and frozen and not admin:
+            return 1
         if frozen and not args.smoke_test and not admin:
             if (request_elevation(manager.home, first_upgrade=True) if args.first_upgrade else request_elevation(manager.home)):
                 return 0
@@ -1121,9 +1172,22 @@ def main():
                                              "Web Center", 0x30)
             return 1
     app = QApplication(sys.argv)
+    QLocale.setDefault(QLocale("zh_CN"))
+    translator = QTranslator(app)
+    if translator.load("qtbase_zh_CN", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+        app.installTranslator(translator)
     app.setApplicationName(PRODUCT_NAME + " Web Center")
     app.setWindowIcon(icon())
     app.setStyleSheet(STYLE)
+    if args.upgrade_progress:
+        try:
+            progress = UpgradeProgress(manager.home, args.upgrade_progress)
+            progress.show()
+            progress.confirm_visible()
+        except (OSError, ValueError, RuntimeError, KeyError):
+            QMessageBox.warning(None, "升级窗口未打开", "请返回控制台查看升级状态和诊断。")
+            return 1
+        return app.exec()
     instance = ConsoleInstance(source=not admin) if sys.platform == "win32" and not args.smoke_test else None
     try:
         if instance:
@@ -1137,6 +1201,8 @@ def main():
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
             window.nav.setCurrentRow(5)
             window.update_controls()
+            if args.home and (manager.home / "config/deployment.json").is_file():
+                window.submit("upgrade_first_status", lambda: window.upgrade_page.load_installation(manager.home))
         elif frozen and admin and not args.smoke_test:
             from deployment.upgrade_handoff import cleanup_finished
             if (manager.home / "config/deployment.json").is_file():

@@ -83,7 +83,7 @@ def read_manifest(raw, *, legacy=False):
         if (not isinstance(upgrade, dict) or upgrade.get("protocol") != 1
                 or upgrade.get("platform") != "windows-x64"
                 or not REVISION.fullmatch(str(upgrade.get("alembic", "")))
-                or not isinstance(upgrade.get("sources"), dict) or not upgrade["sources"]
+                or not isinstance(upgrade.get("sources"), dict)
                 or type(upgrade.get("generation")) is not int or upgrade["generation"] < 1
                 or any(not SHA.fullmatch(sha) or not REVISION.fullmatch(str(rev))
                        for sha, rev in upgrade["sources"].items())):
@@ -137,14 +137,15 @@ def zip_contents(archive):
     return entries
 
 
-def inspect_zip(path, expected_sha, *, destination=None):
-    if not isinstance(expected_sha, str) or not DIGEST.fullmatch(expected_sha):
-        raise ValueError("请输入负责人提供的完整 ZIP SHA-256。")
+def inspect_zip(path, expected_sha=None, *, destination=None):
+    if expected_sha is not None and (not isinstance(expected_sha, str) or not DIGEST.fullmatch(expected_sha)):
+        raise ValueError("升级包核验值格式错误。")
     if safe_path(path).st_size > MAX_PACKAGE:
         raise ValueError("升级 ZIP 超过支持的大小。")
     with path.open("rb") as stream:
-        if sha256_stream(stream) != expected_sha:
-            raise ValueError("ZIP 的 SHA-256 与已认可的校验值不符。")
+        archive_sha = sha256_stream(stream)
+        if expected_sha is not None and archive_sha != expected_sha:
+            raise ValueError("升级包已变化，请重新选择并核验。")
         stream.seek(0)
         with ZipFile(stream) as archive:
             entries = zip_contents(archive)
@@ -177,7 +178,7 @@ def inspect_zip(path, expected_sha, *, destination=None):
                         raise ValueError(f"升级包文件 SHA-256 不符：{name}")
             if destination:
                 (destination / MANIFEST).write_bytes(raw)
-    return manifest, sha256(raw).hexdigest(), size
+    return manifest, sha256(raw).hexdigest(), size, archive_sha
 
 
 def check_x64(source):

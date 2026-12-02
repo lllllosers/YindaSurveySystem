@@ -8,7 +8,8 @@ from xml.etree import ElementTree
 
 from deployment.network_change import owned_state
 from deployment.backup_files import safe_path
-from deployment.service import SERVICE_ID
+from deployment.service import SERVICE_ID, ServiceError
+from deployment.upgrade_diagnostics import step
 from deployment.upgrade_package import PRODUCT_EXE
 from deployment.windows_lock import api
 
@@ -34,6 +35,10 @@ def safety_config(manager):
     current = manager.status()
     if not current["owned"] or current.get("account", "").casefold() not in {"localservice", r"nt authority\localservice"}:
         raise RuntimeError("无法确认本安装的 LocalService 后台归属。")
+    if current.get("query_exit") or current.get("state") == "unknown":
+        error = ServiceError("无法确认 Windows 后台服务状态。", status=current)
+        error.returncode = current.get("query_exit")
+        raise error
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{SERVICE_ID}") as key:
         failure = {}
         for name in ("FailureActions", "FailureActionsOnNonCrashFailures"):
@@ -47,13 +52,15 @@ def safety_config(manager):
 
 def set_start_type(manager, start_type, delayed=None):
     text = {2: "delayed-auto" if delayed else "auto", 3: "demand", 4: "disabled"}[start_type]
-    manager.checked(["sc.exe", "config", SERVICE_ID, "start=", text], "无法设置升级期间的服务启动类型。")
-    actual = safety_config(manager)
-    if delayed is not None and actual["delayed"] != delayed:
-        set_delayed_start(delayed)
+    with step("设置服务启动类型"):
+        manager.checked(["sc.exe", "config", SERVICE_ID, "start=", text], "无法设置升级期间的服务启动类型。")
+    with step("核对服务配置"):
         actual = safety_config(manager)
-    if actual["start_type"] != start_type or (delayed is not None and actual["delayed"] != delayed):
-        raise RuntimeError("服务启动类型回读与预期不符。")
+        if delayed is not None and actual["delayed"] != delayed:
+            set_delayed_start(delayed)
+            actual = safety_config(manager)
+        if actual["start_type"] != start_type or (delayed is not None and actual["delayed"] != delayed):
+            raise RuntimeError("服务启动类型回读与预期不符。")
     return actual
 
 
@@ -91,8 +98,9 @@ def restore_scm(manager, record):
 
 
 def stop_installation(manager, record):
-    if safety_config(manager)["failure"] != record["scm"]["failure"]:
-        raise RuntimeError("原 SCM 故障重启配置已变化。")
+    with step("读取原服务配置"):
+        if safety_config(manager)["failure"] != record["scm"]["failure"]:
+            raise RuntimeError("原 SCM 故障重启配置已变化。")
     set_start_type(manager, 4)
     if owned_state(manager, recovering=True) != "stopped":
         manager.control("stop")
@@ -101,7 +109,7 @@ def stop_installation(manager, record):
     manager.recover_residual()
 
 
-def confirm_consoles_closed(config):
+def confirm_consoles_closed(config, viewer=None):
     import psutil
     for process in psutil.process_iter(["name"]):
         if (process.info["name"] or "").casefold() != PRODUCT_EXE.casefold():
@@ -109,6 +117,8 @@ def confirm_consoles_closed(config):
         try:
             executable = Path(process.exe())
             arguments = process.cmdline()
+            if executable == viewer and "--upgrade-progress" in arguments:
+                continue
             homes = [Path(arg) for flag, arg in zip(arguments, arguments[1:]) if flag == "--home"]
             if executable == config.install_root / PRODUCT_EXE or config.install_root in homes:
                 raise RuntimeError("安装控制台仍在运行，请关闭后再接续。")

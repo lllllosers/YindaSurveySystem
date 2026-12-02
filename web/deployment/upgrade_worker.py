@@ -15,6 +15,7 @@ from deployment.data_maintenance import activate_storage, move_storage, stage_st
 from deployment.network import network_snapshot
 from deployment.network_change import owned_state
 from deployment.service import ServiceManager
+from deployment.upgrade_diagnostics import failure_info, step, write_failure
 from deployment.upgrade_scm import check_wrapper, confirm_consoles_closed, restore_scm, safety_config, set_start_type, stop_installation
 from deployment.startup_state import (UPGRADE_TERMINAL, check_other_maintenance, install_phase, journal_path,
                                       one_start_permit, read_state, upgrade_path)
@@ -41,9 +42,8 @@ def save(config, record, phase, detail=""):
         work, _ = work_paths(config, record)
         try:
             atomic_write(work / "result.json", json.dumps(record, ensure_ascii=False), durable=True)
-        except OSError:
-            print("升级状态已提交，历史副本暂未能写入。", flush=True)
-    print(detail or phase, flush=True)
+        except OSError as error:
+            write_failure(work, "history", failure_info(error, phase, "保存升级历史"))
 
 
 def file_hash(path):
@@ -200,8 +200,10 @@ def rollback(config, record, work, scratch, manager):
     if record["phase"] == "rollback_release":
         return release_original(config, record, work, scratch, manager)
     save(config, record, "reverting", "正在回退原程序、数据库与业务文件")
-    stop_installation(manager, record)
-    confirm_consoles_closed(config)
+    with step("停止后台服务"):
+        stop_installation(manager, record)
+    with step("确认原程序已退出"):
+        confirm_consoles_closed(config, work / "target" / PRODUCT_EXE)
     if record.get("safety"):
         folder, manifest = database.exact_safety(config, record)
         verify_runtime(config, record, work, restore=True)
@@ -248,11 +250,13 @@ def upgrade(config, record, work, scratch, manager):
     if safety_config(manager) != record["scm"] or (owned_state(manager) == "running") != record["was_running"]:
         raise RuntimeError("交接后 SCM 的配置或运行状态发生变化。")
     save(config, record, "quiescing", "正在停服并制作可验证的原程序快照")
-    stop_installation(manager, record)
-    confirm_consoles_closed(config)
-    record["runtime_hashes"] = copy_runtime(config, work / "runtime")
-    if copy_program(config.install_root, scratch / "original", legacy=True) != record["source"]:
-        raise RuntimeError("原程序快照无法通过校验。")
+    with step("停止后台服务"):
+        stop_installation(manager, record)
+    with step("制作原程序快照"):
+        confirm_consoles_closed(config, work / "target" / PRODUCT_EXE)
+        record["runtime_hashes"] = copy_runtime(config, work / "runtime")
+        if copy_program(config.install_root, scratch / "original", legacy=True) != record["source"]:
+            raise RuntimeError("原程序快照无法通过校验。")
     record["original_ready"] = True
     save(config, record, "quiescing", "正在隔离旧启动入口并制作完整安全备份")
     suppress_entries(config, scratch)
@@ -263,7 +267,7 @@ def upgrade(config, record, work, scratch, manager):
     _, digest = verify_selected(config, backup.name)
     record["safety"] = {"name": backup.name, "digest": digest}
     save(config, record, "replacing", "安全备份核验通过，正在替换指定程序组件")
-    confirm_consoles_closed(config)
+    confirm_consoles_closed(config, work / "target" / PRODUCT_EXE)
     switch_program(config, scratch, target, record["target"])
     verify_runtime(config, record, work)
     if not same_structure:
@@ -302,7 +306,8 @@ def run_worker(config, request):
     import psutil
 
     record = read_state(config, upgrade_path(config))
-    if not record or record["token"] != request.get("token") or (record["phase"] in UPGRADE_TERMINAL and not record.get("service_pending")):
+    if (not record or record.get("handoff_protocol") != 2 or record["token"] != request.get("token")
+            or (record["phase"] in UPGRADE_TERMINAL and not record.get("service_pending"))):
         raise RuntimeError("没有可执行的对应升级事务。")
     check_other_maintenance(config, allow_upgrade=True)
     if read_state(config, journal_path(config)) is not None or install_phase(config) in {"preparing", "verifying"}:
@@ -320,6 +325,9 @@ def run_worker(config, request):
     bind_tool_processes()
     atomic_write(work / "handoff.json", json.dumps(request), durable=True)
     parent.wait(timeout=60)
+    go = work / "handoff-go.json"
+    if safe_path(go, missing=True) is None or json.loads(go.read_text("utf-8")) != request:
+        raise RuntimeError("控制台退出前未确认升级窗口已接管。")
     instance = ConsoleInstance()
     instance.claim(config.install_root)
     manager = ServiceManager(config)
@@ -337,11 +345,20 @@ def run_worker(config, request):
                 if stored and stored.get("phase") in UPGRADE_TERMINAL:
                     return 1
                 record = stored or record
-                record["failure"] = safe_error(exc)
+                evidence = failure_info(exc, record["phase"], "升级")
+                record.setdefault("first_failure", evidence)
+                write_failure(work, "upgrade", evidence)
+                record["failure"] = f"{evidence['operation']}失败。请查看升级结果和诊断资料。"
                 save(config, record, record["phase"], record["failure"])
         return rollback(config, record, work, scratch, manager)
     except Exception as exc:
-        save(config, record, record["phase"], "升级待接续。" + safe_error(exc))
+        stored = read_state(config, upgrade_path(config))
+        if stored is not None:
+            record = stored
+        evidence = failure_info(exc, record["phase"], "接续处理")
+        record["recovery_failure"] = evidence
+        write_failure(work, "recovery", evidence)
+        save(config, record, record["phase"], f"{evidence['operation']}失败。请保留安全备份并打开控制台接续。")
         return 1
     finally:
         instance.release(instance.handles)

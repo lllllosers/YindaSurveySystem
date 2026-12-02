@@ -291,7 +291,7 @@ def test_slow_source_console_refresh_keeps_clicks_and_queues_maintenance_once(tm
         window.copy_url(lan=True)
         assert app.clipboard().text() == "http://192.168.1.5:8000"
         window.show_status({**snapshot, "service": {"state": "running", "owned": True},
-                            "upgrade": {"phase": "rolled_back", "service_pending": True}})
+                            "upgrade": {"phase": "rolled_back", "service_pending": True, "handoff_protocol": 2}})
         assert not window.operation_buttons["stop"].isEnabled()
         assert not window.operation_buttons["restart"].isEnabled()
         assert not window.operation_buttons["backup"].isEnabled()

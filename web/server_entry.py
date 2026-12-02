@@ -284,7 +284,16 @@ def main() -> int:
         os.environ["YINDA_CONFIG_FILE"] = str(args.config)
         if args.upgrade_worker:
             from deployment.upgrade_worker import run_worker
-            return run_worker(config, json.loads(sys.stdin.read(16384)))
+            from deployment.upgrade_diagnostics import failure_info, write_failure
+            from deployment.upgrade_handoff import paths, status
+            request = json.loads(sys.stdin.read(16384))
+            try:
+                return run_worker(config, request)
+            except Exception as error:
+                record = status(config)
+                if record.get("token") == request.get("token"):
+                    write_failure(paths(config, record), "entry", failure_info(error, record["phase"], "启动升级执行程序"))
+                return 1
         if args.stop:
             return stop_server(config)
         from deployment.database import initialize, preflight

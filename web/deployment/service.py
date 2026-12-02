@@ -257,8 +257,68 @@ class ServiceManager:
 
     def protect_data_root(self):
         from deployment.backup_files import safe_path
-        safe_path(self.config.data_root)
-        protect_config_acl(self.config.data_root, directory=True, reader_sid=current_user_sid(), inherit_read=False)
+        root = self.config.data_root
+        safe_path(root)
+        if root == root.parent or any(path.name.casefold() not in {"config", "storage", "logs", "backups", "packages"}
+                                      for path in root.iterdir()):
+            raise RuntimeError("请选择本系统专用的数据目录。当前目录包含其他资料。")
+        protect_config_acl(root, directory=True, reader_sid=current_user_sid(), inherit_read=False)
+
+    def check_directory_parents(self):
+        """Conservatively reject broad delete/ACL rights on parent directories."""
+        if os.name != "nt":
+            return
+        from deployment.backup_files import safe_path
+        script = r"""
+$ErrorActionPreference = 'Stop'
+$sid = $env:YINDA_OPERATOR_SID
+$unprivileged = @($sid, 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545')
+foreach ($root in @($env:YINDA_PROGRAM_ROOT, $env:YINDA_DATA_ROOT)) {
+    $parent = [IO.Directory]::GetParent($root)
+    while ($null -ne $parent) {
+        if ($parent.Exists -and $parent.FullName -ne $env:YINDA_PROGRAM_ROOT) {
+            $acl = Get-Acl -LiteralPath $parent.FullName
+            if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $sid) { exit 2 }
+            $rights = 64 -bor 262144 -bor 524288
+            if ($null -ne $parent.Parent) { $rights = $rights -bor 65536 }
+            foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                if ($rule.AccessControlType -eq 'Allow' -and !$rule.PropagationFlags.HasFlag([Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                    $unprivileged -contains $rule.IdentityReference.Value -and ($rule.FileSystemRights -band $rights)) { exit 2 }
+            }
+        }
+        $parent = $parent.Parent
+    }
+}
+"""
+        for root in (self.config.install_root, self.config.data_root):
+            if root == root.parent:
+                raise RuntimeError("请选择本系统专用目录，不能使用磁盘根目录。")
+            safe_path(root, missing=True)
+        env = os.environ | {"YINDA_OPERATOR_SID": current_user_sid(), "YINDA_PROGRAM_ROOT": str(self.config.install_root),
+                            "YINDA_DATA_ROOT": str(self.config.data_root)}
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        result = run([powershell, "-NoProfile", "-NonInteractive", "-Command", script], env=env, timeout=20)
+        if result.returncode == 2:
+            raise RuntimeError("当前上级目录允许普通账号替换系统目录。请选择受保护的程序和数据位置。")
+        if result.returncode:
+            raise ServiceError("无法确认程序和数据上级目录的保护。", result=result)
+
+    def check_program_scope(self):
+        from deployment.backup_files import safe_path
+        from deployment.upgrade_package import COMPONENTS
+        root = self.config.install_root
+        allowed = {name.split("/")[0].casefold() for name in COMPONENTS} | {"config", "releases"}
+        if self.config.data_root.is_relative_to(root) and self.config.data_root != root:
+            allowed.add(self.config.data_root.relative_to(root).parts[0].casefold())
+        if safe_path(root, missing=True) is not None and any(
+            item.name.casefold() not in allowed and not re.fullmatch(r"\.upgrade-[0-9a-f]{32}", item.name)
+            for item in root.iterdir()
+        ):
+            raise RuntimeError("请选择本系统专用的程序目录。当前目录包含其他程序或文件。")
+
+    def protect_program_root(self):
+        self.check_program_scope()
+        protect_config_acl(self.config.install_root, directory=True, reader_sid=current_user_sid())
 
     def repair_data_permissions(self):
         if not ctypes.windll.shell32.IsUserAnAdmin():
@@ -584,10 +644,7 @@ class ServiceManager:
             raise RuntimeError("缺少正式交付程序或 WinSW，请使用完整交付包。")
         self.server_action("--check")
         self.repair_data_permissions()
-        self.checked(["icacls.exe", self.config.install_root, "/grant", "*S-1-5-19:RX", "/Q"],
-                     "程序目录访问权限设置失败。")
-        self.checked(["icacls.exe", self.wrapper.parent, "/grant", "*S-1-5-19:(OI)(CI)RX", "/Q"],
-                     "服务程序读取权限设置失败。")
+        self.protect_program_root()
         write_install_phase(self.config, "preparing")
         if status["state"] == "stopped":
             self.checked(["sc.exe", "config", SERVICE_ID, "start=", "demand"], "无法暂停安装期间的自动启动。")

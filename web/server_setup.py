@@ -5,10 +5,11 @@ import secrets
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog,
-    QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar,
+    QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
     QPushButton, QScrollArea, QTextEdit, QVBoxLayout, QWidget, QWizard, QWizardPage)
 
 from branding import PRODUCT_NAME, asset
+from console_dialogs import QMessageBox
 from deployment.config import DeploymentConfig, safe_error, validate_admin
 from deployment.installer import STEPS
 from deployment.postgres import installation_status
@@ -59,7 +60,8 @@ class SetupWizard(QWizard):
                 row.addWidget(edit)
                 button = QPushButton("选择文件夹")
                 def choose():
-                    value = QFileDialog.getExistingDirectory(self, label, edit.text())
+                    value = QFileDialog.getExistingDirectory(self, label, edit.text(),
+                                                             QFileDialog.ShowDirsOnly | QFileDialog.DontUseNativeDialog)
                     if value:
                         edit.setText(value)
                 button.clicked.connect(choose)
