@@ -2,7 +2,9 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -103,11 +105,23 @@ def history(config):
     rows = []
     current = status(config)
     for folder in config.config_file.parent.glob("upgrade-*"):
+        name = re.fullmatch(r"upgrade-([0-9a-f]{32})", folder.name)
+        if name is None:
+            continue
         report = folder / "result.json"
-        if safe_path(report, missing=True) is not None:
+        try:
+            info = safe_path(report, missing=True)
+            if info is None or not stat.S_ISREG(info.st_mode):
+                continue
             record = read_state(config, report)
-            if record and record.get("phase") in UPGRADE_TERMINAL and record.get("token") != current.get("token"):
-                rows.append(record)
+        except (OSError, RuntimeError):
+            continue  # An unreadable historical copy must not hide the live state.
+        if not record or record.get("token") != name[1] or name[1] == current.get("token"):
+            continue
+        phase, target = record.get("phase"), record.get("target")
+        if (isinstance(phase, str) and phase in UPGRADE_TERMINAL and isinstance(record.get("updated_at"), str)
+                and isinstance(target, dict) and isinstance(target.get("version"), str)):
+            rows.append(record)
     if current.get("phase") in UPGRADE_TERMINAL:
         rows.append(current)
     return sorted(rows, key=lambda row: row["updated_at"], reverse=True)

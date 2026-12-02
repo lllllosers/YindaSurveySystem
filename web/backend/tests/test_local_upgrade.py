@@ -18,6 +18,31 @@ from deployment import upgrade_package as packages
 from deployment.config import DeploymentConfig
 
 
+def test_upgrade_history_ignores_invalid_entries_and_keeps_current_state(tmp_path):
+    from deployment import upgrade_handoff as handoff
+    from deployment.startup_state import upgrade_path
+
+    config = DeploymentConfig(tmp_path / "program", tmp_path / "data", db_password="test-only-secret")
+    config.save()
+    current = {"installation_id": config.installation_id, "token": uuid4().hex, "phase": "committed",
+               "updated_at": "2026-12-02T10:00:00+08:00", "target": {"version": "试用版 2"}}
+    upgrade_path(config).write_text(json.dumps(current), encoding="utf-8")
+    historical = current | {"token": uuid4().hex, "updated_at": "2026-12-01T10:00:00+08:00"}
+    old_work = handoff.paths(config, historical)
+    old_work.mkdir()
+    (old_work / "result.json").write_text(json.dumps(historical), encoding="utf-8")
+    assert handoff.history(config) == [current, historical]
+
+    malformed_work = old_work.with_name(f"upgrade-{uuid4().hex}")
+    malformed_work.mkdir()
+    (malformed_work / "result.json").write_text("{", encoding="utf-8")
+    malformed_file = old_work.with_name(f"upgrade-{uuid4().hex}")
+    malformed_file.touch()
+
+    assert handoff.history(config) == [current, historical]
+    assert handoff.status(config) == current
+
+
 def test_upgrade_progress_output_and_dual_failure_diagnostics(tmp_path, monkeypatch):
     import errno
     from types import SimpleNamespace
