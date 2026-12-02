@@ -66,7 +66,8 @@ def main():
     stage.mkdir(parents=True, exist_ok=False)
     package.mkdir(parents=True, exist_ok=False)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    version = "Web Center · " + ("试用版 · " if args.trial else "") + stamp[:8] + " · " + commit[:8]
+    trial_version = "试用版" if args.upgrade_generation == 1 else f"试用版 {args.upgrade_generation}"
+    version = "Web Center · " + (trial_version + " · " if args.trial else "") + stamp[:8] + " · " + commit[:8]
     gui_assets = stage / "gui-assets"
     shutil.copytree(WEB / "assets", gui_assets)
     (gui_assets / "build-info.json").write_text(json.dumps({"version": version, "source_commit": commit}, ensure_ascii=False), encoding="utf-8")
