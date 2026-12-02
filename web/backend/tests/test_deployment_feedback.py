@@ -52,8 +52,8 @@ def test_close_choices_and_stop_result(monkeypatch, choice):
             return "服务已停止"
 
     monkeypatch.setattr(launcher.QSystemTrayIcon, "isVisible", lambda *_: True)
-    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
-    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+    monkeypatch.setattr(launcher.QMessageBox, "question", lambda *args: QMessageBox.Yes)
+    monkeypatch.setattr(launcher.QMessageBox, "warning", lambda *args: None)
     window = ServerConsole(Manager(), smoke=True)
     window.current = object()
     window.last_status = {"service": {"owned": True, "state": "running"}}

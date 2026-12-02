@@ -47,11 +47,16 @@ def test_first_registration_write_preserves_competing_file(tmp_path):
     assert list(tmp_path.iterdir()) == [path]
 
 
-@pytest.mark.parametrize("update", [dict(data_root=Path("relative")), dict(data_root=Path("E:/")),
+@pytest.mark.parametrize("update", [dict(data_root=Path("relative")),
     dict(web_port=0), dict(allowed_hosts="*"), dict(listen_host="8.8.8.8"), dict(db_password="short")])
 def test_config_rejects_invalid_values(config, update):
     with pytest.raises(ValueError):
         replace(config, **update).validate()
+
+
+def test_config_rejects_program_volume_root_as_data_directory(config):
+    with pytest.raises(ValueError):
+        replace(config, data_root=Path(config.install_root.anchor)).validate()
 
 
 def test_no_persistent_directory_inside_release(config):
