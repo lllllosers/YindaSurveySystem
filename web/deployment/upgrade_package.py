@@ -193,7 +193,7 @@ def check_x64(source):
 
 def check_build_info(raw, manifest):
     info = json.loads(raw)
-    if not isinstance(info, dict) or any(info.get(name) != manifest[name] for name in ("version", "source_commit")):
+    if not isinstance(info, dict) or any(info.get(name) != manifest.get(name) for name in ("version", "source_commit", "built_at")):
         raise ValueError("控制台实际构建身份与交付清单不一致。")
 
 

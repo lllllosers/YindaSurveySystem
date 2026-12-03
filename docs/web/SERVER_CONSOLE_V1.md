@@ -2,9 +2,9 @@
 
 正式交付为完整 Web Center，包含业务后端、Vue 正式页面、Shared 协议和资料、Alembic、14 类正式 Excel 模板、Windows 服务及统一控制台。正常使用无需 Python、Node、Git 或 pgAdmin。PostgreSQL 17 仍需独立安装。
 
-## 03-B 试用安装
+## 试用安装
 
-使用 `YindaWebCenter-Windows-x64-trial-<源码短 SHA>.zip` 和随包校验值。试用包须解压到新目录，选择独立程序目录、数据根和专用数据库。04 阶段完成升级维护前，试用更新须先受控备份与独立验证，禁止以新包覆盖在用程序或数据目录。
+使用 `YindaWebCenter-v0.9.0-windows-x64.zip` 和随包校验文件。首次试用请在新目录解压，使用专用数据库和独立数据目录。已有受支持版本时从控制台升级。请使用模拟数据。简明操作见 ZIP 同级的 `RELEASE-NOTES.md`。
 
 双击冻结控制台后会请求 Windows 管理员权限，用于首次安装、启停、备份和设置自启。拒绝 UAC 时本次打开结束。后台服务继续使用 LocalService。部署和日常使用按下文操作。[Windows 实机验收步骤](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md)
 
@@ -144,11 +144,11 @@ $probe.ExitCode
 
 ```powershell
 web/build/console-native-venv/Scripts/python.exe web/prepare_branding.py
-web/build/console-native-venv/Scripts/python.exe web/build_formal_windows.py --winsw web/build/winsw-readiness-input/WinSW-x64.exe
+web/build/console-native-venv/Scripts/python.exe web/build_formal_windows.py --winsw web/build/winsw-readiness-input/WinSW-x64.exe --trial --upgrade-generation 4 --upgrade-source 4a2d474647da61d4319f2ebed4a02ed33779e1ae=20261024_0214
 ```
 
-候选 A 用 `--trial --fresh-base --upgrade-generation 1` 构建。候选 B 在 A 的基础上引入可辨识的界面变化，用 `--trial --upgrade-generation 2 --upgrade-source <A完整SHA>=20261024_0214` 声明兼容。全新安装 A 后创建合成业务数据，再从 A 的控制台选择 B 的完整 ZIP。核对控制台和后台版本、数据、文件、网络设置及服务启停。外部 `.zip.sha256` 随包提供。
+构建使用 `web/branding.py` 中的 `WEB_VERSION`。`--rc 1` 等参数可为开发候选添加后缀。软件版本用于显示和命名，升级代次必须大于受支持的来源代次，来源仍按完整源码 SHA 和相应 Alembic 版本核验。v0.9.0 的代次为 4，允许从实机验收的 C 版升级，也支持全新安装。
 
-每次输出独立 `web/release/web-center-windows/<时间戳>/YindaWebCenter/` 和 `YindaWebCenter-Windows-x64.zip`，不覆盖历史包。唯一构建实现为 `build_formal_windows.py`，唯一 GUI 源码为 `launcher.py`，运维门面为 `server_console_core.py`。`server_setup.py` 是同一 GUI 内的向导，`server_entry.py` 是后台维护程序。manifest 登记入口与文件哈希。后台 EXE 的构建烟测实际读取正式任务附表 JSON，核对 14 类附表身份、合同版本及原始文件 SHA-256。隔离冻结验收还通过 HTTP 下发和下载新任务，重建 Desktop SQLite 历史任务，并使用 Shared 读取器核对两个任务包。
+交付目录为 `web/release/web-center-windows/<版本>_YYYYMMDD/`，使用实际构建日期。目录内交付完整 ZIP、`.zip.sha256` 和 `RELEASE-NOTES.md`。同名目录存在时构建明确停止。ZIP 内仍以 `YindaWebCenter/` 为根目录。完整 Git SHA 及带时区的构建时间记录在清单和控制台升级页的 **技术详情**。
 
 实际结果见 [验收记录](SERVER_CONSOLE_V1_ACCEPTANCE.md)。非开发电脑需要按 [人工步骤](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md) 完成管理员服务、注销、重启和其他电脑 LAN 验收，并填写 [空白记录模板](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE_RECORD.md)。自动测试或独立进程运行不代表真实 Windows Service 已通过。

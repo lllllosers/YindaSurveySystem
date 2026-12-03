@@ -6,7 +6,7 @@ import sys
 
 PRODUCT_NAME = "引大调查数据采集系统"
 PRODUCT_EXE = "引大调查Web中心.exe"
-PACKAGE_NAME = "YindaWebCenter-Windows-x64.zip"
+WEB_VERSION = "0.9.0"
 
 
 def asset(name: str) -> Path:
@@ -16,7 +16,7 @@ def asset(name: str) -> Path:
 
 def product_version():
     info = asset("build-info.json")
-    return json.loads(info.read_text(encoding="utf-8"))["version"] if info.is_file() else "Web Center · 开发版本"
+    return json.loads(info.read_text(encoding="utf-8"))["version"] if info.is_file() else f"Web Center v{WEB_VERSION} · 开发版本"
 
 
 def display_version(version):

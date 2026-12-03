@@ -12,8 +12,8 @@ import subprocess
 import sys
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from branding import PRODUCT_NAME, PRODUCT_EXE, PACKAGE_NAME
-from deployment.upgrade_package import LEGACY, LEGACY_REVISION, REVISION, SHA, WIN_SW_SHA, inspect_zip
+from branding import PRODUCT_NAME, PRODUCT_EXE, WEB_VERSION
+from deployment.upgrade_package import REVISION, SHA, WIN_SW_SHA, inspect_zip
 
 WEB = Path(__file__).resolve().parent
 ROOT = WEB.parent
@@ -45,8 +45,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--winsw", type=Path, required=True, help="Official WinSW v2.12.0 x64 executable")
     parser.add_argument("--trial", action="store_true", help="Build a Windows x64 trial package")
+    parser.add_argument("--rc", type=int, help="Candidate number for the current software version")
     parser.add_argument("--fresh-base", action="store_true", help="Build an installation baseline without incoming upgrade sources")
-    parser.add_argument("--upgrade-generation", type=int, default=1)
+    parser.add_argument("--upgrade-generation", type=int, required=True)
     parser.add_argument("--upgrade-source", action="append", default=[], metavar="SHA=ALEMBIC")
     args = parser.parse_args()
     if sys.platform != "win32" or sys.maxsize <= 2**32:
@@ -59,18 +60,22 @@ def main():
         raise SystemExit("WinSW 构建输入目录缺少官方 LICENSE.txt。")
     if not (WEB / "frontend" / "dist" / "index.html").is_file():
         raise SystemExit("请先执行 npm ci && npm run build。")
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    if args.rc is not None and args.rc < 1:
+        parser.error("--rc must be a positive integer")
+    built_at = datetime.now().astimezone()
+    stamp = built_at.strftime("%Y%m%d-%H%M%S-%f")
+    version_tag = f"v{WEB_VERSION}" + (f"-rc{args.rc}" if args.rc is not None else "")
     stage = WEB / "build" / "formal-v1" / stamp
-    output = WEB / "release" / "web-center-windows" / stamp
-    package = output / "YindaWebCenter"
-    stage.mkdir(parents=True, exist_ok=False)
+    output = WEB / "release" / "web-center-windows" / f"{version_tag}_{built_at:%Y%m%d}"
+    if output.exists():
+        raise SystemExit(f"交付目录已存在：{output}。请保留已有产物，候选构建可使用新的 --rc 编号。")
+    package = stage / "YindaWebCenter"
     package.mkdir(parents=True, exist_ok=False)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    trial_version = "试用版" if args.upgrade_generation == 1 else f"试用版 {args.upgrade_generation}"
-    version = "Web Center · " + (trial_version + " · " if args.trial else "") + stamp[:8] + " · " + commit[:8]
+    build = {"version": f"Web Center {version_tag}", "source_commit": commit, "built_at": built_at.isoformat()}
     gui_assets = stage / "gui-assets"
     shutil.copytree(WEB / "assets", gui_assets)
-    (gui_assets / "build-info.json").write_text(json.dumps({"version": version, "source_commit": commit}, ensure_ascii=False), encoding="utf-8")
+    (gui_assets / "build-info.json").write_text(json.dumps(build, ensure_ascii=False), encoding="utf-8")
     migration_assets = stage / "migration-assets"
     shutil.copytree(WEB / "backend" / "alembic", migration_assets, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     env = clean_build_environment()
@@ -84,7 +89,7 @@ def main():
     migrations.set_main_option("script_location", str(migration_assets))
     script = ScriptDirectory.from_config(migrations)
     target_revision = script.get_current_head()
-    sources = {LEGACY: LEGACY_REVISION} if args.upgrade_generation == 1 and not args.fresh_base else {}
+    sources = {}
     if args.fresh_base and args.upgrade_source:
         raise SystemExit("全新安装基线不能同时指定来向升级来源。")
     for value in args.upgrade_source:
@@ -134,7 +139,7 @@ def main():
     shutil.copy2(ROOT / "docs" / "web" / "SERVER_CONSOLE_V1.md", package / "部署说明.md")
     for name in ("SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md", "SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE_RECORD.md", "SERVER_CONSOLE_UNIFICATION.md"):
         shutil.copy2(ROOT / "docs" / "web" / name, package / name)
-    manifest = {"product_name": PRODUCT_NAME + " Web Center", "version": version, "source_commit": commit, "layout": 2,
+    manifest = {**build, "product_name": PRODUCT_NAME + " Web Center", "layout": 2,
                 "gui_entry": "launcher.py", "gui_executable": PRODUCT_EXE, "operations_entry": "server_console_core.py", "winsw": "2.12.0", "winsw_sha256": WINSW_SHA256,
                 "upgrade": {"protocol": 1, "platform": "windows-x64", "generation": args.upgrade_generation,
                             "alembic": target_revision, "sources": sources},
@@ -153,16 +158,21 @@ def main():
                     str(service / "YindaWebServer" / "YindaWebServer.exe")], env=env, check=True, timeout=65)
     subprocess.run([str(service / "YindaWebServer" / "YindaWebServer.exe"), "--upgrade-smoke-test"],
                    env=env, check=True, timeout=60)
-    archive = output / (f"YindaWebCenter-Windows-x64-trial-{commit[:8]}.zip" if args.trial else PACKAGE_NAME)
-    with ZipFile(archive, "w", ZIP_DEFLATED) as zipped:
+    archive = stage / f"YindaWebCenter-{version_tag}-windows-x64.zip"
+    with ZipFile(archive, "x", ZIP_DEFLATED) as zipped:
         for path in package.rglob("*"):
             if path.is_file():
                 zipped.write(path, Path(package.name) / path.relative_to(package))
     with archive.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
     inspect_zip(archive, digest)
-    archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
-    print(f"交付目录：{package}\n交付包：{archive}")
+    notes = (ROOT / "docs/web/USER_TRIAL_GUIDE.md").read_text(encoding="utf-8")
+    output.mkdir(parents=True, exist_ok=False)
+    shutil.move(archive, output / archive.name)
+    (output / (archive.name + ".sha256")).write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+    technical = f"构建源码 `{commit}`，构建时间 `{build['built_at']}`。"
+    (output / "RELEASE-NOTES.md").write_text(f"# {build['version']}\n\n{notes}\n{technical}\n", encoding="utf-8")
+    print(f"交付包：{output / archive.name}")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,9 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 - 后端回归从仓库根执行 `run_tests.py web`。全量回归包含 Qt 控制台测试，使用同时安装后端测试和控制台依赖的解释器，例如现有 `web/build/console-native-venv/Scripts/python.exe`。显式配置隔离 PostgreSQL。前端在 `web/frontend` 执行 `npm test` 和 `npm run build`。
 - 源码依赖 `shared/` 和 `templates/excel/`。任务和成果仍按双端兼容协议交换，保留 Desktop 历史任务与成果接续。
 
-## Windows 候选包和运维
+## Windows 试用交付和运维
+
+首个甲方试用版为 Web Center v0.9.0，请使用模拟数据。简明说明随 ZIP 的校验文件一同交付，也可查阅[试用指南](../docs/web/USER_TRIAL_GUIDE.md)。
 
 唯一正式部署路线是长期运行的 Windows 电脑、独立 PostgreSQL 17、以 LocalService 运行的 WinSW 后台服务和统一图形控制台。使用冻结包根目录的 `引大调查Web中心.exe` 管理。正式持久化目录直接包含 `config/`、`storage/`、`backups/`、`logs/` 和 `packages/`。候选包使用独立 Windows x64 Python 3.12 构建环境、官方 WinSW 2.12.0 x64 及许可证。生成前端 `dist` 后执行唯一构建入口 `web/build_formal_windows.py --winsw <WinSW-x64.exe>`。源码交付、便携构建及旧控制台兼容构建命令已退役。[部署操作说明](../docs/web/SERVER_CONSOLE_V1.md)
 
@@ -32,9 +34,7 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 | 03-B | 完善统一控制台，验证隔离运行并构建 Windows x64 试用包。 |
 | 03-C1 | DEP-002 和 DEF-002 的软件整改已通过定向源码审查。现场原 `FileNotFoundError` 调用位置及真实服务综合就绪仍待核对。 |
 | 03-C2 | R08、R09 软件整改通过定向复审。真实 Windows 防火墙、服务切换和甲方路由器复测留待隔离实机。 |
-| 04-A | 完整备份、同安装恢复及卸载归档接续的软件复审通过，R10、R11 已关闭。实际服务和权限待综合实机验证。 |
-| 04-B | 本地 ZIP 升级及失败回退。R12、R13、R14 定向整改和候选包见验收记录，投用须经独立复审、综合实机验收与负责人放行。 |
-| 04-C | 修复冻结升级交接，增加中文进度和诊断导出，选择 ZIP 后自动核验。实机使用全新安装 A、控制台升级至 B 的路线。旧试用环境按部署说明清理。 |
+| 04 | 控制台专项完成。03-C 综合实机通过全新安装、本机及局域网访问、备份恢复、A→B→C 升级与重启自启。DEF-005 已关闭。跨办公室访问待甲方现场验证。 |
 | 05 | 根据试用反馈完善业务并持续迭代。原计划的入库规则、任务模块、主数据、Shared 合同和前端组件重构暂缓。 |
 | 06 | 正式生产验收与负责人放行。 |
 
@@ -45,4 +45,4 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 | R03 · 实机访问权限 | 在目标 Windows 环境核对 LocalService 和日常用户的 ACL，确认运行配置、成果、备份及日志各有正确权限。 |
 | R04 · 卸载与归档状态 | 核对卸载、数据归档、失败重试以及控制台重新启动后显示的状态与实际一致。 |
 
-试用构建由唯一入口加 `--trial` 生成，ZIP 名和控制台版本带试用标识，manifest 记录完整源码 SHA 和获准接续来源。初次使用 04-B 接续须从候选包打开同一控制台的首次升级入口。禁止直接覆盖在用程序与数据。[试用安装与现场验收](../docs/web/SERVER_CONSOLE_V1.md#03-b-试用安装)
+Web 软件版本以 `web/branding.py` 的 `WEB_VERSION` 为准。修复递增修订号，较大功能调整递增次版本。Desktop 和调查数据协议各自独立。构建参数显式声明升级代次和受支持的来源构建，正式投产再确定 v1.0.0。[构建及打包步骤](../docs/web/SERVER_CONSOLE_V1.md#开发机构建)
