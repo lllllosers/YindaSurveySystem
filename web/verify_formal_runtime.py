@@ -21,13 +21,45 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from backend.tests.task_fixtures import write_desktop_task_history
+from deployment.backup_database import business_snapshot
+from deployment.backup_files import file_info, inventory
 from deployment.config import DeploymentConfig
+from deployment.database import connect_engine, inspect_database
 from deployment.installer import install_payload
+from deployment.upgrade_database import business_fields
 from branding import PRODUCT_EXE
 from server_console_core import lan_ipv4
 from shared.forms.engineering.registry import get_engineering_form_definitions
 from shared.protocol.constants import CURRENT_TASK_SCHEMA_VERSION, SURVEY_TASK_PACKAGE_KIND
 from shared.protocol.task_package_reader import load_survey_task_package
+
+
+def capture_backup_inputs(config):
+    directories, paths = inventory(config.storage_dir)
+    files = {name: file_info(config.data_root / name) for name in paths}
+    engine = connect_engine(config)
+    try:
+        with engine.connect() as connection:
+            tables = inspect_database(connection)["tables"]
+            records = business_snapshot(connection, tables, files, config.storage_dir)
+            return directories, files, records, business_fields(connection)
+    finally:
+        engine.dispose()
+
+
+def verify_running_backup_rejected(config, process, call):
+    backups = config.data_root / "backups"
+    before = {path.name for path in backups.iterdir()}
+    inputs = capture_backup_inputs(config)
+    attempt = call("--backup")
+    assert attempt.returncode != 0, "Direct CLI backup succeeded while the backend was running."
+    assert process.poll() is None, "The running backend exited during the backup attempt."
+    for route in ("/api/v1/health", "/api/v1/health/database"):
+        response = httpx.get(config.local_url + route, trust_env=False, timeout=2)
+        assert response.status_code == 200
+        assert response.json()["installation_id"] == config.installation_id
+    assert {path.name for path in backups.iterdir()} == before, "Rejected backup created an output entry."
+    assert capture_backup_inputs(config) == inputs, "Rejected backup changed business data or storage."
 
 
 def verify_task_download(client, root, detail, contract, scope, filename):
@@ -293,9 +325,7 @@ def main():
         assert duplicate.returncode != 0
         assert httpx.get(config.local_url + "/api/v1/health", trust_env=False).status_code == 200
         checks.append("duplicate_instance_rejected_original_survives")
-        active_backup = call("--backup")
-        assert active_backup.returncode != 0 and "正在运行" in active_backup.stdout, active_backup.stdout
-        assert not list((config.data_root / "backups").iterdir())
+        verify_running_backup_rejected(config, process, call)
         checks.append("backup_refused_while_web_can_write")
         sentinel = config.storage_dir / "runtime-retention.bin"
         sentinel.write_bytes(b"must-survive-restart")

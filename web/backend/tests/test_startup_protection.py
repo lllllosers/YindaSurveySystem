@@ -1,5 +1,7 @@
 """Regression for independent service starts and interrupted installation."""
+from contextlib import nullcontext
 import ctypes
+import faulthandler
 import json
 import os
 from pathlib import Path
@@ -7,12 +9,13 @@ import subprocess
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
+from xml.etree import ElementTree
 
 import pytest
 
 WEB = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(WEB))
-from deployment import startup_state, windows_network
+from deployment import service, startup_state, windows_lock, windows_network
 from deployment.config import DeploymentConfig
 from deployment.network import Adapter, network_snapshot, network_values
 from deployment.service import SERVICE_ID, ServiceManager
@@ -66,7 +69,7 @@ def test_network_start_permit_is_one_use_cross_process_and_bound_to_staged_confi
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows service installation path")
-@pytest.mark.parametrize("managed, already_registered", [(True, False), (True, True), (False, False)])
+@pytest.mark.parametrize("managed, already_registered", [(True, False), (True, True), (False, False), (False, True)])
 def test_install_and_resume_share_rule_gate_and_enable_autostart_after_readiness(config, monkeypatch, managed,
                                                                                 already_registered):
     adapter = Adapter("7e99934d-8f71-408e-a858-cd2a5c65b924", "Synthetic", "192.168.1.103", 24,
@@ -86,22 +89,32 @@ def test_install_and_resume_share_rule_gate_and_enable_autostart_after_readiness
                 "start_type": state["start_type"], "delayed": state["start_type"] == 2}
 
     def checked(self, args, message, **kwargs):
-        if args[-1] == "install":
-            assert "<startmode>Manual</startmode>" in self.wrapper.with_suffix(".xml").read_text(encoding="utf-8")
+        if args == [self.wrapper, "install"]:
+            assert ElementTree.parse(self.wrapper.with_suffix(".xml")).findtext("startmode") == "Manual"
             assert not managed or state["rule"]["active"]
             observed.append("registered-manual")
             state.update(state="stopped", start_type=3)
-        elif args[-1] == "demand":
+        elif args == ["sc.exe", "config", SERVICE_ID, "start=", "demand"]:
             observed.append("set-manual")
             state["start_type"] = 3
-        elif args[-1] == "delayed-auto":
+        elif args == ["sc.exe", "config", SERVICE_ID, "start=", "delayed-auto"]:
             assert observed[-1] == "ready"
+            xml = ElementTree.parse(self.wrapper.with_suffix(".xml"))
+            assert xml.findtext("startmode") == "Automatic"
+            assert xml.findtext("delayedAutoStart") == "true"
             observed.append("enable-auto")
             state["start_type"] = 2
+        else:
+            pytest.fail(f"unexpected service command: {args!r}")
         return SimpleNamespace(returncode=0)
 
     def control(self, action, **kwargs):
         assert action == "start" and state["start_type"] == 3
+        xml = ElementTree.parse(self.wrapper.with_suffix(".xml"))
+        assert xml.findtext("id") == SERVICE_ID
+        assert xml.findtext("startmode") == "Manual"
+        assert xml.find("delayedAutoStart") is None
+        assert xml.findtext("serviceaccount/user") == "LocalService"
         startup_state.check_backend_start(self.config)
         assert not managed or state["rule"]["active"]
         observed.append("ready")
@@ -116,35 +129,66 @@ def test_install_and_resume_share_rule_gate_and_enable_autostart_after_readiness
             return state["rule"]
 
         def write(self, rule):
+            observed.append("firewall-write" if rule else "firewall-rollback")
             state["rule"] = rule | {"active": True} if rule else None
             if rule and state["fail"]:
                 raise RuntimeError("synthetic firewall error after write")
             return state["rule"]
 
+    def repair_data_permissions(self):
+        assert self.config.data_root == config.data_root
+        assert self.config.config_file.is_file()
+        observed.append("protect-data")
+
+    def protect_program_root(self):
+        assert self.config.install_root == config.install_root
+        assert self.wrapper == manager.wrapper and self.wrapper.is_file()
+        observed.append("protect-program")
+
+    def reject_native_operation(*args, **kwargs):
+        pytest.fail("simulated installation must not perform native permission or service changes")
+
     monkeypatch.setattr(ctypes.windll.shell32, "IsUserAnAdmin", lambda: True)
+    monkeypatch.setattr(windows_lock, "maintenance_lock", nullcontext)
+    monkeypatch.setattr(service, "protect_config_acl", reject_native_operation)
+    monkeypatch.setattr(service, "run", reject_native_operation)
+    monkeypatch.setattr(windows_network, "powershell", reject_native_operation)
     monkeypatch.setattr(windows_network, "Firewall", Firewall)
     monkeypatch.setattr(windows_network, "network_adapters", lambda: [adapter])
     monkeypatch.setattr(ServiceManager, "status", status)
     monkeypatch.setattr(ServiceManager, "checked", checked)
     monkeypatch.setattr(ServiceManager, "control", control)
-    for method in ("check_port", "server_action", "repair_data_permissions", "recover_residual", "legacy_task"):
+    monkeypatch.setattr(ServiceManager, "repair_data_permissions", repair_data_permissions)
+    monkeypatch.setattr(ServiceManager, "protect_program_root", protect_program_root)
+    for method in ("check_port", "server_action", "recover_residual", "legacy_task"):
         monkeypatch.setattr(ServiceManager, method, lambda *_, **__: None)
 
     console = ServerManager(config.install_root)
     before = config.config_file.read_bytes()
-    if managed:
-        with pytest.raises(RuntimeError, match="synthetic firewall"):
-            console.install()
-        assert state["rule"] is None and "registered-manual" not in observed
-        assert state["state"] == ("stopped" if already_registered else "absent")
-        assert not already_registered or state["start_type"] == 3
-        with pytest.raises(RuntimeError, match="接续安装"):
-            console.start()
-        with pytest.raises(RuntimeError, match="接续安装"):
-            startup_state.check_backend_start(config)
-        state["fail"] = False
-    assert console.retry_startup() == "ready"
-    assert observed[-2:] == ["ready", "enable-auto"]
+    protection = ["protect-data", "protect-program"] + (["set-manual"] if already_registered else [])
+    # A stuck native file operation must leave a traceback and fail the test run.
+    faulthandler.dump_traceback_later(30, exit=True)
+    try:
+        if managed:
+            with pytest.raises(RuntimeError, match="synthetic firewall"):
+                console.install()
+            assert observed == protection + ["firewall-write", "firewall-rollback"]
+            assert state["rule"] is None
+            assert state["state"] == ("stopped" if already_registered else "absent")
+            assert not already_registered or state["start_type"] == 3
+            with pytest.raises(RuntimeError, match="接续安装"):
+                console.start()
+            with pytest.raises(RuntimeError, match="接续安装"):
+                startup_state.check_backend_start(config)
+            assert observed == protection + ["firewall-write", "firewall-rollback"]
+            observed.clear()
+            state["fail"] = False
+        assert console.retry_startup() == "ready"
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    firewall = ["firewall-write"] if managed else []
+    registration = [] if already_registered else ["registered-manual"]
+    assert observed == protection + firewall + registration + ["ready", "enable-auto"]
     assert state["start_type"] == 2 and startup_state.install_phase(config) == "complete"
     assert config.config_file.read_bytes() == before
 
