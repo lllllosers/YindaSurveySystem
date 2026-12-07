@@ -163,10 +163,10 @@ Socket `10049` 表示监听地址当前不可用，`10048` 表示地址或端口
 
 ```powershell
 web/build/console-native-venv/Scripts/python.exe web/prepare_branding.py
-web/build/console-native-venv/Scripts/python.exe web/build_formal_windows.py --winsw web/build/winsw-readiness-input/WinSW-x64.exe --trial --upgrade-generation 5 --upgrade-source ced4bfc99cd75e66460f02482ab9bcf82536322e=20261024_0214
+web/build/console-native-venv/Scripts/python.exe web/build_formal_windows.py --winsw web/build/winsw-readiness-input/WinSW-x64.exe --trial --upgrade-generation 6 --upgrade-source ced4bfc99cd75e66460f02482ab9bcf82536322e=20261024_0214
 ```
 
-构建使用 `web/branding.py` 中的 `WEB_VERSION`。`--rc 1` 等参数可为开发候选添加后缀。软件版本用于显示和命名，升级代次必须大于受支持的来源代次，来源仍按完整源码 SHA 和相应 Alembic 版本核验。v0.9.1 的代次为 5，支持从 v0.9.0 升级及全新安装。
+构建使用 `web/branding.py` 中的 `WEB_VERSION`。`--rc 1` 等参数可为开发候选添加后缀。软件版本用于显示和命名，升级代次必须大于受支持的来源代次，来源仍按完整源码 SHA 和相应 Alembic 版本核验。v0.9.2 的代次为 6，支持从 v0.9.0 升级及全新安装。v0.9.1 已停止分发。
 
 交付目录为 `web/release/web-center-windows/<版本>_YYYYMMDD/`，使用实际构建日期。目录内交付完整 ZIP、`.zip.sha256` 和 `RELEASE-NOTES.md`。同名目录存在时构建明确停止。ZIP 内仍以 `YindaWebCenter/` 为根目录。完整 Git SHA 及带时区的构建时间记录在清单和控制台升级页的 **技术详情**。
 

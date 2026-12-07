@@ -13,7 +13,7 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 
 ## Windows 试用交付和运维
 
-Web Center v0.9.1 简化了内网访问，可从 v0.9.0 直接升级。简明操作随 ZIP 一同交付，也可查阅[试用指南](../docs/web/USER_TRIAL_GUIDE.md)。
+当前试用交付为 Web Center v0.9.2，支持从 v0.9.0 直接升级和全新安装。v0.9.1 已停止分发，旧包与故障记录归档保留。简明操作随 ZIP 一同交付，也可查阅[试用指南](../docs/web/USER_TRIAL_GUIDE.md)。
 
 唯一正式部署路线是长期运行的 Windows 电脑、独立 PostgreSQL 17、以 LocalService 运行的 WinSW 后台服务和统一图形控制台。使用冻结包根目录的 `引大调查Web中心.exe` 管理。正式持久化目录直接包含 `config/`、`storage/`、`backups/`、`logs/` 和 `packages/`。候选包使用独立 Windows x64 Python 3.12 构建环境、官方 WinSW 2.12.0 x64 及许可证。生成前端 `dist` 后执行唯一构建入口 `web/build_formal_windows.py --winsw <WinSW-x64.exe>`。源码交付、便携构建及旧控制台兼容构建命令已退役。[部署操作说明](../docs/web/SERVER_CONSOLE_V1.md)
 
