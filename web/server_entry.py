@@ -5,9 +5,11 @@ import argparse
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict
+from datetime import datetime
 import ctypes
 from ctypes import wintypes
 import json
+import logging
 import os
 from pathlib import Path
 import socket
@@ -34,12 +36,20 @@ def exclusive_instance(config):
         if mutex:
             kernel.CloseHandle(mutex)
         if mutex_error == 183:
-            raise RuntimeError("本安装的后台服务或备份正在运行，请等待其退出。")
+            raise RuntimeError(f"启动互斥锁已存在（请求进程 PID {os.getpid()}）。请等待本安装的后台或备份退出。")
         raise RuntimeError(f"无法创建部署互斥锁，Windows 错误 {mutex_error}。")
     try:
         yield
     finally:
         kernel.CloseHandle(mutex)
+
+
+def log_bind_failure(config, host, stage, error):
+    from deployment.service import ServiceManager
+
+    logging.getLogger(__name__).error("%s 监听失败 · 阶段 %s · %s:%s · 请求进程 PID %s · errno=%s · winerror=%s · %s",
+        datetime.now().astimezone().isoformat(timespec="seconds"), stage, host, config.web_port, os.getpid(),
+        error.errno, getattr(error, "winerror", None), ServiceManager(config).port_owners())
 
 
 def serve(config) -> int:
@@ -51,7 +61,7 @@ def serve(config) -> int:
         raise RuntimeError("启动期间运行配置已有变化，请重新启动。")
     maintenance_start = check_backend_start(config)
     from deployment.database import preflight
-    from deployment.service import event_name, port_available
+    from deployment.service import event_name, port_bind_error
     import uvicorn
     from app.core.config import settings
 
@@ -65,8 +75,10 @@ def serve(config) -> int:
         preflight(config)
         if not (settings.frontend_dist / "index.html").is_file():
             raise RuntimeError("缺少正式 Vue 页面。")
-        if not all(port_available(host, config.web_port) for host in config.listen_addresses):
-            raise RuntimeError("监听端口已被其他程序占用。")
+        for host in config.listen_addresses:
+            if (error := port_bind_error(host, config.web_port)) is not None:
+                log_bind_failure(config, host, "启动预检", error)
+                raise RuntimeError("无法绑定 Web 监听地址，请查看服务日志中的端口和进程信息。")
         class SecurityAttributes(ctypes.Structure):
             _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
 
@@ -88,7 +100,7 @@ def serve(config) -> int:
         from app.main import app
         if config.network_mode == "lan":
             from deployment.network import OfficeSourceFilter
-            app = OfficeSourceFilter(app, config)
+            app = OfficeSourceFilter(app)
         if maintenance_start:
             if maintenance_start == "upgrade":
                 app = health_only_until_complete(app, pending=lambda: upgrade_pending(config))
@@ -116,8 +128,12 @@ def serve(config) -> int:
                         listener = sockets_stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
                         if sys.platform == "win32":
                             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                        listener.bind((host, config.web_port))
-                        listener.listen(2048)
+                        try:
+                            listener.bind((host, config.web_port))
+                            listener.listen(2048)
+                        except OSError as error:
+                            log_bind_failure(config, host, "实际监听", error)
+                            raise
                         sockets.append(listener)
                 server.run(sockets=sockets)
         finally:

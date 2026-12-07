@@ -6,7 +6,7 @@ import sys
 
 PRODUCT_NAME = "引大调查数据采集系统"
 PRODUCT_EXE = "引大调查Web中心.exe"
-WEB_VERSION = "0.9.0"
+WEB_VERSION = "0.9.1"
 
 
 def asset(name: str) -> Path:

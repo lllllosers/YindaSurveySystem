@@ -168,17 +168,19 @@ def describe_probe(probe: dict) -> str:
                                                 probe.get("error"), probe.get("origin")) if value is not None)
 
 
-def port_available(host: str, port: int) -> bool:
-    sock = socket.socket()
+def port_bind_error(host: str, port: int) -> OSError | None:
     try:
-        if os.name == "nt":
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        sock.bind((host, port))
-        return True
-    except OSError:
-        return False
-    finally:
-        sock.close()
+        with socket.socket() as sock:
+            if os.name == "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind((host, port))
+    except OSError as error:
+        return error
+    return None
+
+
+def port_available(host: str, port: int) -> bool:
+    return port_bind_error(host, port) is None
 
 
 def current_user_sid():

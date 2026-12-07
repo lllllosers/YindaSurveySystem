@@ -911,14 +911,12 @@ class ServerConsole(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "请检查网络配置", str(exc))
             return
-        message = (f"当前监听 {', '.join(config.listen_addresses)}:{config.web_port}\n"
-                   f"新配置 {'127.0.0.1' + (', ' + values['office_ip'] if values['office_ip'] else '')}:{values['web_port']}\n"
-                   f"允许 Host {values['allowed_hosts']}\n")
+        mode = "局域网访问" if values["office_ip"] else "仅本机访问"
+        message = f"新设置：{mode}，地址 {values['office_ip'] or '127.0.0.1'}，Web 端口 {values['web_port']}。\n"
         if values["router_wan"]:
-            message += f"跨办公室 {values['router_wan']}:{values['external_port']} · 授权网段 {values['upstream_subnet']}\n"
+            message += f"路由器访问地址 http://{values['router_wan']}:{values['external_port']}\n"
         if values["network_firewall"]:
-            message += (f"专属规则 Windows {values['network_profile']} · 端口 TCP {values['web_port']} · "
-                        f"来源 {values['office_subnet']} {values['forward_source']}\n")
+            message += "将自动配置本安装的 Windows 防火墙规则，允许内网访问 Web 端口。\n"
         elif config.network_firewall or (repair and self.network.snapshot.get("rule_present")):
             message += "将移除本安装的专属防火墙规则。\n"
         message += "运行中的服务会短暂停止并重新验证就绪，其他网页用户将暂时断开。"

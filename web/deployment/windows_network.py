@@ -4,7 +4,7 @@ import json
 from ipaddress import ip_network
 from uuid import UUID
 
-from deployment.network import Adapter, matching_adapter, private_network
+from deployment.network import PRIVATE, Adapter, matching_adapter
 from deployment.service import run
 
 
@@ -109,12 +109,9 @@ def rule_spec(config, adapters):
     if (not adapter or adapter.profile != config.network_profile or not adapter.alias
             or any(char in adapter.alias for char in "*?[]")):
         raise ValueError("Windows 网络配置文件或接口身份已变化。请刷新并重新确认专属规则。")
-    sources = [config.office_subnet]
-    if config.forward_source and not private_network(config.forward_source).subnet_of(private_network(config.office_subnet)):
-        sources.append(config.forward_source)
     return {"direction": "Inbound", "action": "Allow", "enabled": "True", "edge": "Block", "profile": adapter.profile,
             "protocol": "TCP", "port": [str(config.web_port)], "remote_port": ["Any"],
-            "local": [adapter.address], "remote": sources, "interface": [adapter.alias]}
+            "local": [adapter.address], "remote": [str(network) for network in PRIVATE], "interface": [adapter.alias]}
 
 
 def same_rule(left, right):

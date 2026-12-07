@@ -22,6 +22,7 @@ from deployment.startup_state import (UPGRADE_TERMINAL, check_other_maintenance,
 from deployment.upgrade_package import (ALEMBIC_ROOT, BACKEND, COMPONENTS, PRODUCT_EXE, assert_upgrade,
                                         program_identity, require_space, verify_worker)
 from deployment.windows_lock import bind_tool_processes, exclusive_maintenance
+from deployment.windows_network import Firewall, network_adapters, rule_spec, same_rule
 
 
 def now():
@@ -159,6 +160,33 @@ def publish_rollback(config, record, manager):
     return finish_original_service(config, record, manager)
 
 
+def apply_upgrade_firewall(config, record, manager):
+    if not config.network_firewall:
+        return
+    firewall = Firewall(config, manager.server)
+    expected = rule_spec(config, network_adapters())
+    before = firewall.read()
+    actual = before
+    if not same_rule(before, expected):
+        record["firewall_before"] = before
+        save(config, record, "verifying", "正在更新本安装的 Windows 防火墙规则")
+        actual = firewall.write(expected)
+    if not actual or not actual.get("active"):
+        raise RuntimeError("Windows 未确认本安装的防火墙规则生效。")
+
+
+def restore_upgrade_firewall(config, record, manager):
+    if "firewall_before" not in record:
+        return
+    firewall = Firewall(config, manager.server)
+    before = record["firewall_before"]
+    actual = firewall.read()
+    if not same_rule(actual, before):
+        actual = firewall.write(before)
+    if before and before.get("active") and (not actual or not actual.get("active")):
+        raise RuntimeError("Windows 未确认原防火墙规则重新生效。")
+
+
 def finish_original_service(config, record, manager):
     # A reopened rollback may only reconcile SCM. An old service may already
     # have accepted writes since the data rollback committed.
@@ -204,6 +232,8 @@ def rollback(config, record, work, scratch, manager):
         stop_installation(manager, record)
     with step("确认原程序已退出"):
         confirm_consoles_closed(config, work / "target" / PRODUCT_EXE)
+    with step("恢复原防火墙规则"):
+        restore_upgrade_firewall(config, record, manager)
     if record.get("safety"):
         folder, manifest = database.exact_safety(config, record)
         verify_runtime(config, record, work, restore=True)
@@ -282,6 +312,8 @@ def upgrade(config, record, work, scratch, manager):
     if program_identity(config.install_root) != record["target"]:
         raise RuntimeError("新版实际文件核验失败。")
     verify_runtime(config, record, work)
+    with step("核验本安装的防火墙规则"):
+        apply_upgrade_firewall(config, record, manager)
     # Test the frozen server against the registered LocalService service, even
     # when its original state was stopped. Business requests remain blocked.
     set_start_type(manager, 3)

@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, 
 from deployment.network import network_snapshot, network_values, verification_key
 
 
-MODES = {"local": "仅本机访问", "lan": "局域网访问", "public": "公网访问"}
+MODES = {"local": "仅本机访问", "lan": "局域网访问"}
 LABELS = {"local": "本机", "office": "本办公室", "cross": "跨办公室", "public": "公网"}
 
 
@@ -34,7 +34,7 @@ def active_mode(config):
     if not config:
         return "尚未安装"
     mode = config.network_mode or ("local" if config.listen_host == "127.0.0.1" else "lan")
-    return MODES[mode] + (" · 跨办公室" if config.router_wan else "") + (" · 旧配置" if not config.network_mode else "")
+    return MODES[mode] + (" · 旧配置" if not config.network_mode else "")
 
 
 def mapping(values):
@@ -53,7 +53,7 @@ class NetworkEditor(QWidget):
         self.form.addRow("编辑模式", self.mode)
         self.port = QSpinBox()
         self.port.setRange(1, 65535)
-        self.form.addRow("Web 内部端口", self.port)
+        self.form.addRow("Web 端口", self.port)
         self.lan = QWidget()
         fields = QFormLayout(self.lan)
         fields.setContentsMargins(0, 0, 0, 0)
@@ -63,46 +63,22 @@ class NetworkEditor(QWidget):
         fields.addRow("活动 IPv4 网卡", self.adapter)
         self.adapter_detail = note()
         fields.addRow(self.adapter_detail)
-        self.cross = QCheckBox("允许跨办公室访问")
-        fields.addRow(self.cross)
-        self.cross_fields = QWidget()
-        cross_form = QFormLayout(self.cross_fields)
-        cross_form.setContentsMargins(0, 0, 0, 0)
+        self.firewall = QCheckBox("自动配置 Windows 防火墙")
+        fields.addRow(self.firewall)
+        fields.addRow(note("仅为本安装的网卡 IP 和 Web TCP 端口放行内网访问。"))
         self.wan = QLineEdit()
         self.wan.setPlaceholderText("路由器管理页显示的私有 WAN IPv4")
         self.outside = QLineEdit()
         self.outside.setPlaceholderText("留空时与内部端口相同")
-        self.upstream = QLineEdit()
-        self.upstream.setPlaceholderText("例如 192.168.140.0/24")
-        cross_form.addRow("路由器 WAN IPv4", self.wan)
-        cross_form.addRow("路由器外部端口", self.outside)
-        cross_form.addRow("授权上级网段", self.upstream)
-        self.advanced = QCheckBox("高级设置 · 核对 NAT 转发来源")
-        cross_form.addRow(self.advanced)
-        self.source_fields = QWidget()
-        advanced = QFormLayout(self.source_fields)
-        advanced.setContentsMargins(0, 0, 0, 0)
-        self.source_mode = QComboBox()
-        for title, value in (("未确认，只保留办公室来源范围", ""), ("已确认保留上级客户端 IP", "upstream"),
-                             ("已确认转换为单一服务器侧 IP", "translated")):
-            self.source_mode.addItem(title, value)
-        self.source_ip = QLineEdit()
-        advanced.addRow("服务器看到的来源", self.source_mode)
-        advanced.addRow("已核实的转换 IPv4", self.source_ip)
-        advanced.addRow(note("若路由器转换来源，须在路由器端限制授权上级网段。软件无法从转换后的 IP 识别原客户端。"))
-        cross_form.addRow(self.source_fields)
-        fields.addRow(self.cross_fields)
-        self.firewall = QCheckBox("授权配置本安装的 Windows 防火墙规则")
-        fields.addRow(self.firewall)
-        fields.addRow(note("只作用于所选网卡、当前 Windows 网络配置文件及 Web TCP 端口。其他防火墙规则由管理员管理。"))
+        fields.addRow("路由器 WAN 地址（选填）", self.wan)
+        fields.addRow("路由器外部端口（选填）", self.outside)
         self.form.addRow(self.lan)
         self.detail = note()
         self.form.addRow(self.detail)
-        for widget in (self.mode, self.adapter, self.source_mode):
+        for widget in (self.mode, self.adapter):
             widget.currentIndexChanged.connect(self.refresh)
-        for widget in (self.cross, self.advanced, self.firewall):
-            widget.toggled.connect(self.refresh)
-        for widget in (self.wan, self.outside, self.upstream, self.source_ip):
+        self.firewall.toggled.connect(self.refresh)
+        for widget in (self.wan, self.outside):
             widget.textChanged.connect(self.refresh)
         self.port.valueChanged.connect(self.refresh)
         self.load(current, adapters)
@@ -117,13 +93,7 @@ class NetworkEditor(QWidget):
         self.mode.setCurrentIndex(self.mode.findData(mode))
         self.port.setValue(config.web_port if config else 8000)
         self.wan.setText(config.router_wan if config else "")
-        self.upstream.setText(config.upstream_subnet if config else "")
         self.outside.setText(str(config.external_port) if config and config.external_port else "")
-        self.cross.setChecked(bool(config and config.router_wan))
-        source = config.forward_source if config else ""
-        self.source_mode.setCurrentIndex(0 if not source else 1 if source == config.upstream_subnet else 2)
-        self.source_ip.setText(source.removesuffix("/32") if source else "")
-        self.advanced.setChecked(bool(source))
         self.firewall.setChecked(bool(config and config.network_firewall))
         self.refresh()
 
@@ -142,37 +112,21 @@ class NetworkEditor(QWidget):
 
     def values(self):
         mode = self.mode.currentData()
-        if mode != "lan" or not self.cross.isChecked():
-            return network_values(mode, self.port.value(), self.adapter.currentData(), firewall=self.firewall.isChecked())
-        source = self.source_mode.currentData()
-        if source == "translated":
-            source = self.source_ip.text().strip()
-            if not source:
-                raise ValueError("请填写已核实的转换来源 IPv4，或将转发来源设为未确认。")
-        wan, upstream = self.wan.text().strip(), self.upstream.text().strip()
-        if not wan or not upstream:
-            raise ValueError("跨办公室访问需填写路由器 WAN 地址和授权上级网段。")
-        external_port = int(self.outside.text()) if self.outside.text().strip() else self.port.value()
-        if not 1 <= external_port <= 65535:
-            raise ValueError("外部端口须为 1 至 65535。")
-        return network_values(mode, self.port.value(), self.adapter.currentData(), wan=wan,
-                              external_port=external_port, upstream=upstream, source=source, firewall=self.firewall.isChecked())
+        if mode != "lan":
+            return network_values(mode, self.port.value())
+        outside = self.outside.text().strip()
+        if outside and (not outside.isascii() or not outside.isdecimal() or len(outside) > 5 or int(outside) == 0):
+            raise ValueError("路由器外部端口须为 1 至 65535。")
+        return network_values(mode, self.port.value(), self.adapter.currentData(), wan=self.wan.text().strip(),
+                              external_port=int(outside) if outside else 0, firewall=self.firewall.isChecked())
 
     def refresh(self):
         mode = self.mode.currentData()
-        self.port.setEnabled(mode != "public")
         self.lan.setVisible(mode == "lan")
-        self.cross_fields.setVisible(self.cross.isChecked())
-        self.source_fields.setVisible(self.advanced.isChecked())
-        self.source_ip.setEnabled(self.source_mode.currentData() == "translated")
         adapter = self.adapter.currentData()
-        self.adapter_detail.setText(f"子网 {adapter.subnet} · 掩码 {adapter.netmask} · 网关 {adapter.gateway or '无'} · "
-                                    f"{'DHCP' if adapter.dhcp == 'Dhcp' else '固定' if adapter.dhcp == 'Manual' else adapter.dhcp} · "
-                                    f"Windows {adapter.profile or '未识别'}" if adapter else "请选择本服务使用的一个接口。")
-        message = "本机模式只监听 127.0.0.1。" if mode == "local" else ""
-        if mode == "public":
-            message = "公网访问需 HTTPS 及独立安全部署，本期不可启用。"
-        elif mode == "lan" and self.cross.isChecked():
+        self.adapter_detail.setText(f"本机地址 {adapter.address}" if adapter else "请选择连接办公室网络的网卡。")
+        message = "网页仅可在本机打开。" if mode == "local" else ""
+        if mode == "lan" and self.wan.text().strip():
             try:
                 values = self.values()
                 if values["router_wan"]:
@@ -215,7 +169,7 @@ class NetworkPage(QWidget):
         self.apply.setObjectName("primary")
         editor.addWidget(self.apply)
         router = card(layout, "路由器端口转发")
-        self.router = note("启用跨办公室访问后，在自己的路由器上手动设置虚拟服务器。")
+        self.router = note("需要跨办公室访问时，由网络管理员设置路由器端口转发。")
         router.addWidget(self.router)
         self.copy_router = QPushButton("复制待应用转发参数")
         self.copy_router.clicked.connect(self.copy_mapping)
@@ -252,9 +206,7 @@ class NetworkPage(QWidget):
         scope = ""
         if config and config.office_subnet:
             scope = (f"\nWeb TCP {config.web_port} · 所选接口 {config.office_ip} · Windows {config.network_profile or '规则未授权'}"
-                     f"\n办公室来源 {config.office_subnet}")
-            if config.router_wan:
-                scope += f" · 转发来源 {config.forward_source or '尚未确认'}"
+                     "\n允许私有 IPv4 内网来源")
         self.firewall.setText(result.get("firewall", "未安装。") + scope)
         self.router.setText((mapping(network_snapshot(config)) + "\n" if config and config.router_wan else "") +
                             "在路由器的虚拟服务器或端口转发页面手动填写。为服务器设置 DHCP 地址保留或固定地址。")
@@ -265,7 +217,7 @@ class NetworkPage(QWidget):
         owned = available and config and state.get("owned") and state.get("state") in {"running", "stopped"}
         stable = bool(owned and not self.snapshot.get("recovery") and not self.snapshot.get("install_pending"))
         self.scan.setEnabled(available)
-        self.apply.setEnabled(stable and self.editor.mode.currentData() != "public")
+        self.apply.setEnabled(stable)
         self.repair.setEnabled(bool(stable and (config.network_firewall or self.snapshot.get("rule_present"))))
         self.recover.setVisible(bool(self.snapshot.get("recovery")))
         self.recover.setEnabled(bool(available and config and state.get("owned")

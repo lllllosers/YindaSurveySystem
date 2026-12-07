@@ -48,7 +48,7 @@ class Adapter:
         return str(IPv4Interface(f"{self.address}/{self.prefix}").netmask)
 
 
-def network_values(mode, port, adapter=None, *, wan="", external_port=0, upstream="", source="", firewall=False):
+def network_values(mode, port, adapter=None, *, wan="", external_port=0, firewall=False):
     if mode not in {"local", "lan"}:
         raise ValueError("公网访问需另行配置 HTTPS，本期无法启用。")
     if not 1 <= port <= 65535 or port == 5432:
@@ -67,27 +67,16 @@ def network_values(mode, port, adapter=None, *, wan="", external_port=0, upstrea
     values.update(listen_host="0.0.0.0", network_adapter=str(UUID(adapter.guid)), office_ip=adapter.address,
                   office_subnet=str(subnet), allowed_hosts=values["allowed_hosts"] + "," + adapter.address,
                   network_firewall="enabled" if firewall else "", network_profile=adapter.profile if firewall else "")
-    if wan or upstream or external_port or source:
-        if not (wan and upstream):
-            raise ValueError("跨办公室访问需填写路由器 WAN 地址和授权上级网段。")
-        upper = private_network(upstream)
-        if subnet.overlaps(upper):
-            raise ValueError("上级网段须与服务器所在办公室网段分开。")
-        private_host(wan, upper)
-        outside = external_port or port
-        if not 1 <= outside <= 65535:
-            raise ValueError("外部端口须为 1 至 65535。")
-        if source == "upstream":
-            source = str(upper)
-        elif source:
-            if "/" not in source:
-                source = str(private_host(source, subnet if IPv4Address(source) in subnet else upper)) + "/32"
-            authorized = private_network(source)
-            if authorized != upper and not (authorized.prefixlen == 32 and
-                                            (authorized.subnet_of(subnet) or authorized.subnet_of(upper))):
-                raise ValueError("转发来源须是授权上级网段，或服务器侧已核实的单一转换来源 IPv4。")
-        values.update(router_wan=wan, external_port=outside, upstream_subnet=str(upper), forward_source=source,
-                      allowed_hosts=values["allowed_hosts"] + "," + wan)
+    if external_port and not 1 <= external_port <= 65535:
+        raise ValueError("路由器外部端口须为 1 至 65535。")
+    if wan:
+        address = IPv4Address(wan)
+        if not any(address in network for network in PRIVATE):
+            raise ValueError("请输入路由器的私有 WAN IPv4 地址。")
+        values.update(router_wan=str(address), external_port=external_port or port,
+                      allowed_hosts=values["allowed_hosts"] + "," + str(address))
+    else:
+        values["external_port"] = external_port
     return values
 
 
@@ -105,9 +94,12 @@ def validate_network(config):
         if adapter.subnet != config.office_subnet:
             raise ValueError("网卡 IPv4 与办公室网段不一致。")
     expected = network_values(config.network_mode, config.web_port, adapter, wan=config.router_wan,
-        external_port=config.external_port, upstream=config.upstream_subnet, source=config.forward_source,
-        firewall=bool(config.network_firewall))
-    if network_snapshot(config) != expected:
+        external_port=config.external_port, firewall=bool(config.network_firewall))
+    actual = network_snapshot(config)
+    if config.network_mode == "lan":
+        # Read v0.9.0 settings byte-for-byte so upgrade rollback can use the old runtime file.
+        actual.update(upstream_subnet="", forward_source="")
+    if actual != expected:
         raise ValueError("运行配置中的监听地址、Host 或网络字段不一致，请使用统一网络设置。")
 
 
@@ -152,10 +144,11 @@ def verification_key(config, adapters):
 
 
 class OfficeSourceFilter:
-    """Apply the configured source boundary independently of unmanaged Windows rules."""
-    def __init__(self, app, config):
+    """Use the same private IPv4 scope as the firewall, plus local probes."""
+    networks = (IPv4Network("127.0.0.0/8"), *PRIVATE)
+
+    def __init__(self, app):
         self.app = app
-        self.networks = [IPv4Network(v) for v in ("127.0.0.0/8", config.office_subnet, config.forward_source) if v]
 
     async def __call__(self, scope, receive, send):
         if scope["type"] in {"http", "websocket"}:
