@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
@@ -39,23 +38,37 @@ def durable_move(source: Path, target: Path, *, replace_existing=False):
 
 def atomic_write(path: Path, content: str | bytes, *, replace_existing: bool = True, durable=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".yinda-")
+    # Retry name collisions, but let actual Windows access errors return immediately.
+    for attempt in range(16):
+        temporary = path.parent / f".yinda-{uuid4().hex}"
+        try:
+            output = open(temporary, "xb", opener=lambda name, flags: os.open(name, flags, 0o600))
+            break
+        except FileExistsError:
+            if attempt == 15:
+                raise
     try:
-        with os.fdopen(fd, "wb") as output:
-            output.write(content.encode("utf-8") if isinstance(content, str) else content)
-            output.flush()
-            os.fsync(output.fileno())
+        with output as stream:
+            stream.write(content.encode("utf-8") if isinstance(content, str) else content)
+            stream.flush()
+            os.fsync(stream.fileno())
         if durable and (replace_existing or os.name == "nt"):
-            durable_move(Path(name), path, replace_existing=replace_existing)
+            durable_move(temporary, path, replace_existing=replace_existing)
         elif replace_existing:
-            os.replace(name, path)
+            os.replace(temporary, path)
         elif os.name == "nt":
             # Windows rename fails if a competing first installation already wrote the file.
-            os.rename(name, path)
+            os.rename(temporary, path)
         else:
-            os.link(name, path)
-    finally:
-        Path(name).unlink(missing_ok=True)
+            os.link(temporary, path)
+    except BaseException as error:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            error.add_note(f"Temporary file cleanup failed: {cleanup_error}")
+        raise
+    else:
+        temporary.unlink(missing_ok=True)
 
 
 @dataclass

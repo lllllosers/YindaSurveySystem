@@ -290,7 +290,18 @@ def main() -> int:
         print("Web Server binary/resources smoke test passed.")
         return 0
     from deployment.config import DeploymentConfig, safe_error
+    from deployment.windows_lock import MaintenancePermissionError, require_maintenance_admin
     try:
+        action = next((name for name in ("backup", "data-preflight", "data-backup", "data-restore", "data-validate")
+                       if getattr(args, name.replace("-", "_"))), None)
+        if action:
+            if action != "data-preflight":
+                require_maintenance_admin()
+            raw = sys.stdin.read(16384) if action != "backup" else ""
+            payload = json.loads(raw) if raw else {}
+            # Checking a selected archive writes a schema snapshot in the private config directory.
+            if action == "data-preflight" and "name" in payload:
+                require_maintenance_admin()
         if not args.config or not args.config.is_absolute() or not args.config.is_file():
             raise ValueError("缺少正式运行配置。")
         install_root = Path(sys.executable).resolve().parents[2] if getattr(sys, "frozen", False) and not args.upgrade_worker else None
@@ -328,10 +339,8 @@ def main() -> int:
         elif args.diagnose:
             from deployment.diagnostics import diagnose
             print(json.dumps(diagnose(config), ensure_ascii=False))
-        elif action := next((name for name in ("backup", "data-preflight", "data-backup", "data-restore", "data-validate")
-                             if getattr(args, name.replace("-", "_"))), None):
-            payload = sys.stdin.read(16384)
-            maintenance_action(config, action, json.loads(payload) if payload else {})
+        elif action:
+            maintenance_action(config, action, payload)
         elif args.provision:
             from deployment.startup_state import check_other_maintenance
             from deployment.provision import create_dedicated_database
@@ -350,6 +359,9 @@ def main() -> int:
             with exclusive_instance(config):
                 return serve(config)
         return 0
+    except MaintenancePermissionError as exc:
+        print(str(exc))
+        return 1
     except Exception as exc:
         print(safe_error(exc))
         return 1
