@@ -168,6 +168,8 @@ web/build/console-native-venv/Scripts/python.exe web/build_formal_windows.py --w
 
 构建使用 `web/branding.py` 中的 `WEB_VERSION`。`--rc 1` 等参数可为开发候选添加后缀。软件版本用于显示和命名，升级代次必须大于受支持的来源代次，来源仍按完整源码 SHA 和相应 Alembic 版本核验。v0.9.2 的代次为 6，支持从 v0.9.0 升级及全新安装。v0.9.1 已停止分发。
 
+v0.9.2 人工试用验收已收口。实际交付包、校验值及现场升级时出现的空目录阻断见 [05-A3 验收记录](SERVER_CONSOLE_V1_ACCEPTANCE.md#05-a3-v092-试用验收及阶段收口)。
+
 交付目录为 `web/release/web-center-windows/<版本>_YYYYMMDD/`，使用实际构建日期。目录内交付完整 ZIP、`.zip.sha256` 和 `RELEASE-NOTES.md`。同名目录存在时构建明确停止。ZIP 内仍以 `YindaWebCenter/` 为根目录。完整 Git SHA 及带时区的构建时间记录在清单和控制台升级页的 **技术详情**。
 
 实际结果见 [验收记录](SERVER_CONSOLE_V1_ACCEPTANCE.md)。非开发电脑需要按 [人工步骤](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md) 完成管理员服务、注销、重启和其他电脑 LAN 验收，并填写 [空白记录模板](SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE_RECORD.md)。自动测试或独立进程运行不代表真实 Windows Service 已通过。
