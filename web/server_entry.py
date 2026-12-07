@@ -47,9 +47,30 @@ def exclusive_instance(config):
 def log_bind_failure(config, host, stage, error):
     from deployment.service import ServiceManager
 
-    logging.getLogger(__name__).error("%s 监听失败 · 阶段 %s · %s:%s · 请求进程 PID %s · errno=%s · winerror=%s · %s",
-        datetime.now().astimezone().isoformat(timespec="seconds"), stage, host, config.web_port, os.getpid(),
-        error.errno, getattr(error, "winerror", None), ServiceManager(config).port_owners())
+    failure = ServiceManager(config).bind_failure(host, error)
+    logging.getLogger(__name__).error("%s 监听失败 · 阶段 %s · 请求进程 PID %s · errno=%s · winerror=%s · %s",
+        datetime.now().astimezone().isoformat(timespec="seconds"), stage, os.getpid(),
+        failure.errno, failure.winerror, failure)
+
+
+def open_lan_listeners(config, stack):
+    sockets = []
+    for host in config.listen_addresses:
+        listener = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+        try:
+            if sys.platform == "win32":
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            listener.bind((host, config.web_port))
+            listener.listen(2048)
+        except OSError as error:
+            log_bind_failure(config, host, "实际监听", error)
+            listener.close()
+            if host != config.office_ip:
+                raise
+            logging.getLogger(__name__).warning("局域网监听未建立，本机网页继续提供服务。")
+        else:
+            sockets.append(listener)
+    return sockets
 
 
 def serve(config) -> int:
@@ -75,10 +96,9 @@ def serve(config) -> int:
         preflight(config)
         if not (settings.frontend_dist / "index.html").is_file():
             raise RuntimeError("缺少正式 Vue 页面。")
-        for host in config.listen_addresses:
-            if (error := port_bind_error(host, config.web_port)) is not None:
-                log_bind_failure(config, host, "启动预检", error)
-                raise RuntimeError("无法绑定 Web 监听地址，请查看服务日志中的端口和进程信息。")
+        if config.network_mode != "lan" and (error := port_bind_error(config.listen_host, config.web_port)) is not None:
+            log_bind_failure(config, config.listen_host, "启动预检", error)
+            raise RuntimeError("无法绑定 Web 监听地址，请查看服务日志中的端口和进程信息。")
         class SecurityAttributes(ctypes.Structure):
             _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
 
@@ -121,20 +141,7 @@ def serve(config) -> int:
         watcher.start()
         try:
             with ExitStack() as sockets_stack:
-                sockets = None
-                if config.network_mode == "lan":
-                    sockets = []
-                    for host in config.listen_addresses:
-                        listener = sockets_stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
-                        if sys.platform == "win32":
-                            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                        try:
-                            listener.bind((host, config.web_port))
-                            listener.listen(2048)
-                        except OSError as error:
-                            log_bind_failure(config, host, "实际监听", error)
-                            raise
-                        sockets.append(listener)
+                sockets = open_lan_listeners(config, sockets_stack) if config.network_mode == "lan" else None
                 server.run(sockets=sockets)
         finally:
             finished.set()

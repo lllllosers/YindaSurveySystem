@@ -150,7 +150,7 @@ def test_repeated_start_and_busy_port(config, monkeypatch):
     monkeypatch.setattr(manager, "status", lambda: {"state": "stopped", "owned": True})
     monkeypatch.setattr(manager, "legacy_task", lambda: False)
     monkeypatch.setattr(manager, "server_action", lambda action: "ok")
-    monkeypatch.setattr(service, "port_available", lambda *a: False)
+    monkeypatch.setattr(service, "port_bind_error", lambda *a: OSError(10048, "synthetic busy port"))
     with pytest.raises(RuntimeError, match="端口"):
         manager.control("start")
 
@@ -522,7 +522,7 @@ def test_listener_must_descend_from_registered_wrapper(config, monkeypatch, belo
     monkeypatch.setattr(psutil, "Process", {200: wrapper, 400: listener}.__getitem__)
     monkeypatch.setattr(psutil, "net_connections", lambda kind: [socket])
     assert manager.listener_identity({"pid": 200, "account": r"NT AUTHORITY\LocalService"}) == (
-        ((400, 2), (200, 1)) if belongs else None)
+        (((400, 2), (200, 1)), ("0.0.0.0",)) if belongs else None)
 
 
 def test_console_status_uses_shared_readiness(config, monkeypatch):

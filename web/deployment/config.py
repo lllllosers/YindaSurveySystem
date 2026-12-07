@@ -236,7 +236,7 @@ class DeploymentConfig:
 def safe_error(exc: Exception) -> str:
     if isinstance(exc, PermissionError):
         return "Windows 拒绝读取配置或访问目录。请右键主程序，选择“以管理员身份运行”，并核对安装目录权限。"
-    if type(exc).__name__ == "ServiceError" and type(exc).__module__ == "deployment.service":
+    if type(exc).__name__ in {"ServiceError", "ListenerBindError"} and type(exc).__module__ == "deployment.service":
         return str(exc)
     if type(exc).__name__ == "DeploymentError" and type(exc).__module__ == "deployment.installer":
         return str(exc)

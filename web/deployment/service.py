@@ -5,6 +5,7 @@ from ctypes import wintypes
 import csv
 from dataclasses import dataclass
 from datetime import datetime
+import errno
 import hashlib
 from http.client import HTTPConnection, HTTPSConnection, HTTPException, IncompleteRead
 import ipaddress
@@ -181,6 +182,42 @@ def port_bind_error(host: str, port: int) -> OSError | None:
 
 def port_available(host: str, port: int) -> bool:
     return port_bind_error(host, port) is None
+
+
+def excluded_ipv4_port(port):
+    if os.name != "nt":
+        return None
+    try:
+        result = run(["netsh.exe", "interface", "ipv4", "show", "excludedportrange", "protocol=tcp"], timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    ranges = re.findall(r"(?m)^\s*(\d+)\s+(\d+)\s*\*?\s*$", result.stdout)
+    return next((f"{first}–{last}" for first, last in ranges if int(first) <= port <= int(last)), None)
+
+
+class ListenerBindError(RuntimeError):
+    def __init__(self, address, port, error, owners, reserved=None):
+        self.address, self.port = address, port
+        self.errno, self.winerror = error.errno, getattr(error, "winerror", None)
+        code = self.winerror or self.errno
+        if code in {10049, errno.EADDRNOTAVAIL}:
+            self.bind_reason = "address_unavailable"
+            reason = "此监听地址当前不在本机网卡上。请检查网络连接或重新选择网卡。"
+        elif reserved:
+            self.bind_reason = "excluded_port"
+            reason = f"端口落在 Windows 排除范围 {reserved}。请由管理员核对系统保留设置。"
+        elif code in {10048, errno.EADDRINUSE} or (code in {10013, errno.EACCES} and owners):
+            self.bind_reason = "address_in_use"
+            reason = "地址或端口当前无法独占。请核对监听进程，或等待连接关闭后重试。"
+        elif code in {10013, errno.EACCES}:
+            self.bind_reason = "access_denied"
+            reason = "系统拒绝绑定。请核对保留端口、系统策略及监听进程。"
+        else:
+            self.bind_reason = "other"
+            reason = "请查看服务日志并核对网卡状态和 Windows 网络设置。"
+        super().__init__(f"Web 无法监听 {address}:{port}（Socket 错误 {code}）。{reason}{owners}")
 
 
 def current_user_sid():
@@ -364,7 +401,9 @@ foreach ($root in @($env:YINDA_PROGRAM_ROOT, $env:YINDA_DATA_ROOT)) {
                 result["reason"] = "健康检查未通过：" + "；".join(failures)
             else:
                 result["ready"] = True
-                result["reason"] = "本安装的 Web 和数据库已就绪。"
+                result["lan_ready"] = self.config.network_mode != "lan" or self.config.office_ip in before[1]
+                result["reason"] = ("本安装的 Web 和数据库已就绪。" if result["lan_ready"] else
+                                    "本机网页可用。局域网未监听，请在网络访问中检查网卡后应用设置。")
         except (OSError, psutil.Error, subprocess.TimeoutExpired, ValueError) as exc:
             result["reason"] = f"无法完成安装实例就绪检查（{type(exc).__name__}）。"
         return result
@@ -391,34 +430,45 @@ foreach ($root in @($env:YINDA_PROGRAM_ROOT, $env:YINDA_DATA_ROOT)) {
                     return False
                 time.sleep(interval)
 
-    def check_port(self):
-        cfg = self.config
-        if not all(port_available(host, cfg.web_port) for host in cfg.listen_addresses):
-            owner = self.port_owners()
-            raise RuntimeError(f"Web 监听端口 {cfg.web_port} 已被占用或无法绑定。{owner}请在高级设置更换端口，或联系占用程序的管理员。")
+    def bind_failure(self, host, error):
+        code = getattr(error, "winerror", None) or error.errno
+        owners = self.listener_owners(host)
+        reserved = excluded_ipv4_port(self.config.web_port) if code in {10013, errno.EACCES} and not owners else None
+        return ListenerBindError(host, self.config.web_port, error, owners, reserved)
 
-    def port_owners(self):
+    def check_port(self, *, allow_lan_fallback=False):
+        for host in self.config.listen_addresses:
+            if allow_lan_fallback and self.config.network_mode == "lan" and host == self.config.office_ip:
+                continue  # The backend tries the office address independently of loopback.
+            if (error := port_bind_error(host, self.config.web_port)) is not None:
+                raise self.bind_failure(host, error)
+
+    def listener_owners(self, host=None):
         import psutil
 
         try:
             sockets = psutil.net_connections(kind="tcp")
         except (OSError, psutil.Error):
-            return "无法查询监听进程。"
+            return ""
         owners = set()
+        addresses = {host} if host else set(self.config.listen_addresses)
         for connection in sockets:
             if connection.status != psutil.CONN_LISTEN or connection.laddr.port != self.config.web_port:
                 continue
             address = connection.laddr.ip
-            if self.config.listen_host != "0.0.0.0" and address not in {self.config.listen_host, "0.0.0.0", "::"}:
+            if "0.0.0.0" not in addresses and address not in addresses | {"0.0.0.0", "::"}:
                 continue
             pid = connection.pid
             if pid is None:
                 continue
             try:
-                owners.add(f"{psutil.Process(pid).name()}（PID {pid}）")
+                owners.add(f"{address} {psutil.Process(pid).name()}（PID {pid}）")
             except (psutil.NoSuchProcess, psutil.AccessDenied):
-                owners.add(f"PID {pid}")
-        return "监听进程：" + "、".join(sorted(owners)) + "。" if owners else "未找到可识别的监听进程。"
+                owners.add(f"{address} PID {pid}")
+        return "监听进程：" + "、".join(sorted(owners)) + "。" if owners else ""
+
+    def port_owners(self):
+        return self.listener_owners() or "未找到可识别的监听进程。"
 
     def listener_identity(self, state: dict) -> tuple | None:
         import psutil
@@ -437,12 +487,16 @@ foreach ($root in @($env:YINDA_PROGRAM_ROOT, $env:YINDA_DATA_ROOT)) {
         listeners = [(item.laddr.ip, item.pid) for item in psutil.net_connections(kind="tcp4")
                      if item.status == psutil.CONN_LISTEN and item.laddr.port == self.config.web_port
                      and item.laddr.ip in addresses | {"0.0.0.0"}]
-        if self.config.network_mode and {ip for ip, _ in listeners} != addresses:
-            return None
-        pids = {pid for _, pid in listeners}
+        if self.config.network_mode:
+            if any(ip == "0.0.0.0" for ip, _ in listeners):
+                return None
+            pids = {pid for ip, pid in listeners if ip == "127.0.0.1"}
+        else:
+            pids = {pid for _, pid in listeners}
         if len(pids) != 1 or None in pids:
             return None
-        listener = psutil.Process(pids.pop())
+        pid = pids.pop()
+        listener = psutil.Process(pid)
         args = listener.cmdline()
         if (Path(listener.exe()) != self.server or len(args) != 4 or args[1] != "--config"
                 or Path(args[2]) != self.config.config_file or args[3] != "--serve"):
@@ -451,8 +505,8 @@ foreach ($root in @($env:YINDA_PROGRAM_ROOT, $env:YINDA_DATA_ROOT)) {
         if wrapper not in ancestry or not listener.is_running() or not wrapper.is_running():
             return None
         # Birth times disambiguate reused PIDs. Include intermediate frozen launcher processes.
-        return tuple((proc.pid, proc.create_time()) for proc in (
-            listener, *ancestry[:ancestry.index(wrapper) + 1]))
+        lineage = tuple((proc.pid, proc.create_time()) for proc in (listener, *ancestry[:ancestry.index(wrapper) + 1]))
+        return lineage, tuple(sorted(ip for ip, owner in listeners if owner == pid))
 
     def residual_processes(self):
         import psutil
@@ -723,7 +777,7 @@ foreach ($root in @($env:YINDA_PROGRAM_ROOT, $env:YINDA_DATA_ROOT)) {
         if action == "start":
             if status["state"] == "stopped":
                 self.recover_residual()
-                self.check_port()
+                self.check_port(allow_lan_fallback=True)
             elif status["state"] != "starting":
                 raise ServiceError("无法确认服务已停止，请刷新后重试。", status=status, log_dir=self.log_dir)
             self.server_action("--check")
@@ -741,10 +795,16 @@ foreach ($root in @($env:YINDA_PROGRAM_ROOT, $env:YINDA_DATA_ROOT)) {
                 if action == "stop":
                     self.recover_residual()
                     for _ in range(10):
-                        if all(port_available(host, self.config.web_port) for host in self.config.listen_addresses):
+                        errors = [(host, error) for host in self.config.listen_addresses
+                                  if (error := port_bind_error(host, self.config.web_port)) is not None]
+                        blocking = [(host, error) for host, error in errors if
+                                    (getattr(error, "winerror", None) or error.errno) not in {10049, errno.EADDRNOTAVAIL}]
+                        if not blocking:
+                            if errors:
+                                return "服务已停止。原局域网地址当前不在本机网卡上。"
                             return "服务已停止，监听端口已释放。"
                         time.sleep(0.5)
-                    return f"本安装服务与后台进程已停止，端口 {self.config.web_port} 仍无法绑定。{self.port_owners()}"
+                    return f"本安装服务与后台进程已停止。{self.bind_failure(*blocking[0])}"
                 return self._confirm_started() if verify else "Windows 服务已运行。"
             if action == "start" and status["state"] == "stopped" and status.get("win32_exit"):
                 break

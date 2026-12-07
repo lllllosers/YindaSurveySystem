@@ -22,6 +22,27 @@ from deployment.installer import STEPS
 from deployment.service import UninstallResult
 
 
+def test_service_recovery_console_keeps_read_only_diagnostics_available(tmp_path, monkeypatch):
+    QApplication.instance() or QApplication([])
+    config = DeploymentConfig(tmp_path / "program", tmp_path / "data")
+    window = ServerConsole(launcher.ServerManager(config.install_root), smoke=True)
+    try:
+        monkeypatch.setattr(window, "refresh", lambda: None)
+        window.upgrade_page.set_first_upgrade()
+        for index in range(5):
+            item = window.nav.item(index)
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+        window.active_task = "upgrade_first_status"
+        window.finished("upgrade_first_status", {"config": config, "installed": {"version": "Web Center v0.9.0"},
+                        "upgrade": {"phase": "rolled_back", "service_pending": True, "handoff_protocol": 2}})
+        assert all(window.nav.item(index).flags() & Qt.ItemFlag.ItemIsEnabled for index in (1, 2))
+        assert window.network.scan.isEnabled() and window.diagnostic_preflight.isEnabled()
+        assert not window.network.apply.isEnabled() and not window.operation_buttons["start"].isEnabled()
+        assert window.upgrade_page.resume.isEnabled() and "已安装 Web Center v0.9.0" in window.upgrade_page.installed.text()
+    finally:
+        window.exit_console()
+
+
 def test_readiness_progress_keeps_completed_steps_and_shows_error_once():
     app = QApplication.instance() or QApplication([])
     dialog = DeploymentProgress()

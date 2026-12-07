@@ -20,6 +20,18 @@ OFFICE = Adapter("7e99934d-8f71-408e-a858-cd2a5c65b924", "办公室以太网", "
 WAN = {"wan": "192.168.140.196", "external_port": 8000}
 
 
+def test_windows_inventory_executes_network_adapter_filter(monkeypatch):
+    from dataclasses import asdict
+
+    rows = [asdict(OFFICE), asdict(replace(OFFICE, address="203.0.113.2"))]
+    def inventory(script):
+        assert script == windows_network.INVENTORY
+        return rows
+
+    monkeypatch.setattr(windows_network, "powershell", inventory)
+    assert windows_network.network_adapters() == [OFFICE]
+
+
 @pytest.fixture
 def config(tmp_path):
     original = DeploymentConfig(tmp_path / "program", tmp_path / "data", db_password="unique-network-test-secret",
@@ -145,6 +157,10 @@ def test_v090_config_is_preserved_and_upgrade_reconciles_only_owned_firewall(con
     assert windows_network.same_rule(state["rule"], expected)
     upgrade_worker.restore_upgrade_firewall(old, record, manager)
     assert state["rule"] == previous and old.config_file.read_bytes() == before
+    monkeypatch.setattr(upgrade_worker, "network_adapters", lambda: [])
+    deferred = {}
+    upgrade_worker.apply_upgrade_firewall(old, deferred, manager)
+    assert deferred.get("network_warning") and "firewall_before" not in deferred and state["rule"] == previous
     assert network_values("lan", 8000, OFFICE, wan=WAN["wan"])["external_port"] == 8000
     assert network_values("lan", 8000, OFFICE, external_port=8080)["allowed_hosts"].endswith(OFFICE.address)
 
@@ -166,6 +182,95 @@ def test_startup_diagnostics_record_busy_local_port(config, caplog):
         log_bind_failure(replace(config, web_port=port), "127.0.0.1", "启动预检", error)
     assert f"127.0.0.1:{port}" in caplog.text and f"PID {os.getpid()}" in caplog.text
     assert f"errno={error.errno}" in caplog.text and "启动预检" in caplog.text
+
+
+def test_missing_office_address_does_not_stop_real_loopback_listener(config, caplog):
+    from contextlib import ExitStack
+    import socket
+    from deployment.service import lan_ipv4
+    from server_entry import open_lan_listeners
+
+    missing = next(address for address in ("192.0.2.1", "198.51.100.1") if address not in lan_ipv4())
+    with socket.socket() as initial:
+        initial.bind(("127.0.0.1", 0))
+        port = initial.getsockname()[1]
+    config = replace(config, network_mode="lan", office_ip=missing, web_port=port)
+    with ExitStack() as cleanup:
+        listeners = open_lan_listeners(config, cleanup)
+        assert [listener.getsockname() for listener in listeners] == [("127.0.0.1", port)]
+        with socket.create_connection(("127.0.0.1", port), timeout=3):
+            pass
+    assert "实际监听" in caplog.text and "本机网页继续" in caplog.text
+
+
+def test_readiness_uses_owned_loopback_when_office_address_is_unavailable(config, monkeypatch):
+    import psutil
+    from deployment import service
+
+    config = replace(config, **network_values("lan", 8000, OFFICE))
+    manager = service.ServiceManager(config)
+    wrapper = SimpleNamespace(pid=200, exe=lambda: str(manager.wrapper), is_running=lambda: True, create_time=lambda: 1)
+    listener = SimpleNamespace(pid=400, exe=lambda: str(manager.server), is_running=lambda: True, create_time=lambda: 2,
+        cmdline=lambda: [str(manager.server), "--config", str(config.config_file), "--serve"], parents=lambda: [wrapper])
+    def socket_for(address, pid):
+        return SimpleNamespace(status=psutil.CONN_LISTEN, laddr=SimpleNamespace(ip=address, port=8000), pid=pid)
+    monkeypatch.setattr(psutil, "Process", {200: wrapper, 400: listener}.__getitem__)
+    monkeypatch.setattr(psutil, "net_connections", lambda kind: [socket_for("127.0.0.1", 400), socket_for(OFFICE.address, 999)])
+    monkeypatch.setattr(manager, "status", lambda: {"pid": 200, "owned": True, "state": "running", "account": "LocalService"})
+    monkeypatch.setattr(service, "probe_installation_health", lambda _: [{"ok": True}, {"ok": True}])
+    result = manager.check_readiness()
+    assert result["ready"] and result["lan_ready"] is False and "本机网页可用" in result["reason"]
+
+
+@pytest.mark.parametrize(("winerror", "reason"), [(10049, "address_unavailable"), (10048, "address_in_use"),
+                                                 (10013, "excluded_port"), (10022, "other")])
+def test_rollback_service_resumes_locally_only_for_missing_address(config, monkeypatch, winerror, reason):
+    from deployment import service, upgrade_worker
+    from deployment.startup_state import upgrade_path
+    from uuid import uuid4
+
+    config = replace(config, **network_values("lan", 8000, OFFICE, **WAN))
+    config.save()
+    storage = config.data_root / "storage" / "keep.dat"
+    storage.parent.mkdir(exist_ok=True)
+    storage.write_bytes(b"keep")
+    error = OSError(winerror, "synthetic bind error")
+    error.winerror = winerror
+    monkeypatch.setattr(service, "port_bind_error", lambda address, _: error if address == OFFICE.address else None)
+    monkeypatch.setattr(service, "excluded_ipv4_port", lambda _: "8000–8099")
+    monkeypatch.setattr(service.ServiceManager, "listener_owners", lambda *_: "")
+    state = {"running": False}
+
+    class Manager(service.ServiceManager):
+        def recover_residual(self):
+            pass
+
+        def protect_config(self):
+            pass
+
+        def control(self, action, *, verify):
+            assert action == "start" and self.config.network_mode == "local"
+            state["running"] = True
+
+        def wait_ready(self):
+            return True
+
+    monkeypatch.setattr(upgrade_worker, "ServiceManager", Manager)
+    monkeypatch.setattr(upgrade_worker, "owned_state", lambda *_, **__: "running" if state["running"] else "stopped")
+    monkeypatch.setattr(upgrade_worker, "set_start_type", lambda *_: None)
+    monkeypatch.setattr(upgrade_worker, "restore_scm", lambda *_: None)
+    record = {"token": uuid4().hex, "installation_id": config.installation_id, "phase": "rolled_back", "was_running": True,
+              "service_pending": True, "network": network_snapshot(config)}
+    work, _ = upgrade_worker.work_paths(config, record)
+    work.mkdir()
+    expected_to_start = winerror == 10049
+    assert upgrade_worker.finish_original_service(config, record, Manager(config)) == (0 if expected_to_start else 1)
+    saved = json.loads(upgrade_path(config).read_text(encoding="utf-8"))
+    assert saved["phase"] == "rolled_back" and saved["service_pending"] is not expected_to_start
+    assert saved["recovery_failure"]["winerror"] == winerror and saved["recovery_failure"]["bind_reason"] == reason
+    actual = DeploymentConfig.load(config.install_root)
+    assert actual == (replace(config, **network_values("local", 8000)) if expected_to_start else config)
+    assert storage.read_bytes() == b"keep"
 
 
 @pytest.mark.parametrize("running, failure", [(True, ""), (False, ""), (True, "port"), (True, "save"),

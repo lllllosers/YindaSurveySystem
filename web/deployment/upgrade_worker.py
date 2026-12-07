@@ -1,5 +1,6 @@
 """Isolated Windows upgrade coordinator running outside the installed image."""
 from datetime import datetime
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -12,10 +13,10 @@ from deployment.backup_database import create_full_backup
 from deployment.backup_files import check_storage, file_info, inventory, make_private, safe_path, verify_selected
 from deployment.config import DeploymentConfig, atomic_write, durable_move, safe_error
 from deployment.data_maintenance import activate_storage, move_storage, stage_storage
-from deployment.network import network_snapshot
-from deployment.network_change import owned_state
-from deployment.service import ServiceManager
-from deployment.upgrade_diagnostics import failure_info, step, write_failure
+from deployment.network import matching_adapter, network_snapshot, network_values
+from deployment.network_change import owned_state, save_network
+from deployment.service import ListenerBindError, ServiceManager
+from deployment.upgrade_diagnostics import UpgradeStepError, failure_info, step, write_failure
 from deployment.upgrade_scm import check_wrapper, confirm_consoles_closed, restore_scm, safety_config, set_start_type, stop_installation
 from deployment.startup_state import (UPGRADE_TERMINAL, check_other_maintenance, install_phase, journal_path,
                                       one_start_permit, read_state, upgrade_path)
@@ -163,8 +164,12 @@ def publish_rollback(config, record, manager):
 def apply_upgrade_firewall(config, record, manager):
     if not config.network_firewall:
         return
+    adapters = network_adapters()
+    if not matching_adapter(config, adapters):
+        record["network_warning"] = "原局域网地址或网卡已变化，请在网络访问中重新选择并应用。"
+        return  # The old scoped rule remains unchanged while local access is restored.
     firewall = Firewall(config, manager.server)
-    expected = rule_spec(config, network_adapters())
+    expected = rule_spec(config, adapters)
     before = firewall.read()
     actual = before
     if not same_rule(before, expected):
@@ -184,18 +189,43 @@ def restore_upgrade_firewall(config, record, manager):
     if not same_rule(actual, before):
         actual = firewall.write(before)
     if before and before.get("active") and (not actual or not actual.get("active")):
-        raise RuntimeError("Windows 未确认原防火墙规则重新生效。")
+        record["network_warning"] = "已恢复原防火墙规则，请在网络访问中检查 Windows 是否已启用。"
+
+
+def recover_original_listener(config, record, manager):
+    manager.recover_residual()
+    try:
+        manager.check_port()
+    except ListenerBindError as error:
+        if error.address != config.office_ip or error.bind_reason != "address_unavailable":
+            raise
+        record["recovery_local_only"] = True
+        record["recovery_failure"] = failure_info(error, "rolled_back", "检查原后台监听地址")
+        work, _ = work_paths(config, record)
+        write_failure(work, "recovery", record["recovery_failure"])
+        save(config, record, "rolled_back", "原局域网地址已失效，正在恢复本机网页。")
+    if record.get("recovery_local_only"):
+        local = replace(config, **network_values("local", config.web_port))
+        manager.protect_config()
+        save_network(local)
+        return ServiceManager(local)
+    return manager
 
 
 def finish_original_service(config, record, manager):
     # A reopened rollback may only reconcile SCM. An old service may already
     # have accepted writes since the data rollback committed.
     try:
-        running = owned_state(manager, recovering=True) == "running"
+        state = owned_state(manager, recovering=True)
+        running = state == "running"
         if record["was_running"] and not running:
             set_start_type(manager, 3)
             try:
-                manager.control("start", verify=False)
+                if state == "stopped" and config.network_mode == "lan":
+                    with step("检查原后台监听地址"):
+                        manager = recover_original_listener(config, record, manager)
+                with step("启动原后台服务"):
+                    manager.control("start", verify=False)
             finally:
                 restore_scm(manager, record)
         else:
@@ -205,10 +235,19 @@ def finish_original_service(config, record, manager):
         if (owned_state(manager, recovering=True) == "running") != record["was_running"]:
             raise RuntimeError("尚未恢复原后台启停状态。")
     except Exception as exc:
-        save(config, record, "rolled_back", f"原程序和数据已恢复，后台启停状态待接续。{safe_error(exc)}")
+        evidence = failure_info(exc, "rolled_back", "恢复原后台服务")
+        record["recovery_failure"] = evidence
+        work, _ = work_paths(config, record)
+        write_failure(work, "recovery", evidence)
+        error = exc.error if isinstance(exc, UpgradeStepError) else exc
+        save(config, record, "rolled_back", f"原程序和数据已恢复，后台启停状态待接续。{safe_error(error)}")
         return 1
     record["service_pending"] = False
     detail = "已恢复原程序、数据及服务状态。"
+    if record.get("recovery_local_only"):
+        detail += "原局域网地址已失效，现可从本机打开网页。请在网络访问中重新选择网卡并应用。"
+    elif record.get("network_warning"):
+        detail += record["network_warning"]
     if record["was_running"]:
         try:
             if not manager.wait_ready():
@@ -328,7 +367,8 @@ def upgrade(config, record, work, scratch, manager):
     database.verify_target(config, record)
     if owned_state(manager) != expected_state:
         raise RuntimeError("完整性核验期间后台启停状态发生变化。")
-    save(config, record, "committed", f"升级成功。完整安全备份：{backup}")
+    warning = record.get("network_warning", "")
+    save(config, record, "committed", f"升级成功。{warning}完整安全备份：{backup}")
     return 0
 
 
@@ -400,4 +440,5 @@ def smoke_test():
     from alembic.script import ScriptDirectory
     from deployment.database import migration_config
     assert ScriptDirectory.from_config(migration_config()).get_current_head()
-    print("Windows upgrade worker and migration resources smoke test passed.")
+    adapters = network_adapters()
+    print(f"Windows upgrade worker smoke test passed (migration resources, {len(adapters)} private IPv4 adapters).")

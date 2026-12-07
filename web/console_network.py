@@ -109,6 +109,10 @@ class NetworkEditor(QWidget):
                 self.adapter.setCurrentIndex(self.adapter.count() - 1)
         if not any(selection or ()) and len(adapters) == 1:
             self.adapter.setCurrentIndex(1)
+        elif selection and self.adapter.currentIndex() == 0:
+            same_nic = [index for index, item in enumerate(adapters, 1) if item.guid == selection[0]]
+            if len(same_nic) == 1:
+                self.adapter.setCurrentIndex(same_nic[0])
 
     def values(self):
         mode = self.mode.currentData()
@@ -192,7 +196,10 @@ class NetworkPage(QWidget):
                   "verifying_apply": "新配置的启动验证尚未完成", "verifying_restore": "原配置的复服验证尚未完成"}
         recovery = ("\n待恢复 · " + phases.get(result.get("recovery_phase"), "存在未完成的恢复记录")) if result.get("recovery") else ""
         self.current.setText(active_mode(config) + (f" · Web {config.web_port}\n当前端口监听 {', '.join(result['sockets']) if result.get('sockets') else '无或未核实'}"
-                             if config else "") + recovery + ("\n选定网卡的 IPv4 或网段已变化，请重新确认。" if result.get("stale") else ""))
+                             if config else "") + recovery + ("\n网卡地址变化，请重新选择并应用。" if result.get("stale") else "")
+                             + ("\n本机网页可用，局域网未监听。" if result.get("lan_ready") is False else "")
+                             + "".join(f"\n{text}" for text in ([result["adapter_error"]] if result.get("adapter_error") else [])
+                                       + result.get("binding_errors", [])))
         for key, (value, _, _) in self.address_rows.items():
             address = result.get("addresses", {}).get(key)
             record = result.get("verification", {}).get(key)
@@ -211,12 +218,12 @@ class NetworkPage(QWidget):
         self.router.setText((mapping(network_snapshot(config)) + "\n" if config and config.router_wan else "") +
                             "在路由器的虚拟服务器或端口转发页面手动填写。为服务器设置 DHCP 地址保留或固定地址。")
 
-    def enable_actions(self, available):
+    def enable_actions(self, available, *, read_only=False):
         config = self.snapshot.get("config")
         state = self.snapshot.get("service", {})
         owned = available and config and state.get("owned") and state.get("state") in {"running", "stopped"}
         stable = bool(owned and not self.snapshot.get("recovery") and not self.snapshot.get("install_pending"))
-        self.scan.setEnabled(available)
+        self.scan.setEnabled(available or read_only)
         self.apply.setEnabled(stable)
         self.repair.setEnabled(bool(stable and (config.network_firewall or self.snapshot.get("rule_present"))))
         self.recover.setVisible(bool(self.snapshot.get("recovery")))

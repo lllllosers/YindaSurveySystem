@@ -275,9 +275,10 @@ class ServerManager:
         manager = ServiceManager(config)
         readiness = manager.check_readiness()
         rows = history(config)
-        result.update(service=readiness["service"], web=readiness["ready"], readiness=readiness["reason"],
+        result.update(service=readiness["service"], web=readiness["ready"], readiness=readiness["reason"], lan_ready=readiness.get("lan_ready"),
             probes=readiness.get("probes", []),
-            backup=self.backup_status(config, rows), backups=rows, urls=self.access_urls(config, result["addresses"]))
+            backup=self.backup_status(config, rows), backups=rows,
+            urls=[] if readiness.get("lan_ready") is False else self.access_urls(config, result["addresses"]))
         result["data_recovery"] = read_state(config, data_path(config))
         result["network_recovery"] = config.config_file.with_name("network-change.json").is_file()
         result["service_install_pending"] = install_phase(config) in {"preparing", "verifying"}
@@ -333,12 +334,17 @@ class ServerManager:
 
     def network_status(self):
         from deployment.network import access_addresses, matching_adapter, verification_key
+        from deployment.service import port_bind_error
         from deployment.windows_network import Firewall, network_adapters, rule_spec, same_rule
         import psutil
 
-        adapters = network_adapters()
         config = self.config
-        result = {"adapters": adapters, "config": config}
+        result = {"adapters": [], "config": config}
+        try:
+            adapters = result["adapters"] = network_adapters()
+        except (OSError, RuntimeError, ValueError) as exc:
+            adapters = []
+            result["adapter_error"] = safe_error(exc)
         if not config:
             return result
         manager = ServiceManager(config)
@@ -354,6 +360,13 @@ class ServerManager:
             result["sockets"] = None
         health = manager.check_readiness()
         result["service"] = health["service"]
+        result["lan_ready"] = health.get("lan_ready")
+        if health.get("lan_ready") is False:
+            for key in ("office", "cross"):
+                result["addresses"].pop(key, None)
+        if health["service"].get("owned") and health["service"].get("state") == "stopped":
+            result["binding_errors"] = [str(manager.bind_failure(host, error)) for host in config.listen_addresses
+                                        if (error := port_bind_error(host, config.web_port)) is not None]
         result["local_ok"] = all(probe["ok"] for probe in (health["probes"] or probe_installation_health(config)))
         try:
             actual = Firewall(config, manager.server).read()

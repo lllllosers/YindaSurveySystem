@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QPushButton, QPlainTextE
 from console_dialogs import QMessageBox
 from console_network import card, note
 from console_upgrade_progress import PHASES, save_diagnostics
-from branding import display_version
+from branding import display_version, product_version
 from deployment import upgrade_handoff
 from deployment.config import DeploymentConfig
 from deployment.startup_state import UPGRADE_TERMINAL
@@ -116,9 +116,9 @@ class UpgradePage(QWidget):
         self.home = config.install_root
         current = status.get("installed") or {}
         revision = status.get("database", {}).get("revision") or current.get("upgrade", {}).get("alembic", "待核验")
-        self.installed.setText(self.display_version(current))
+        self.installed.setText(f"已安装 {self.display_version(current)}")
         self.record = status.get("upgrade") or {}
-        self.status_technical = (f"构建 {current.get('source_commit', '—')}\n"
+        self.status_technical = (f"当前控制台 {display_version(product_version())}\n安装构建 {current.get('source_commit', '—')}\n"
                                  f"构建时间 {current.get('built_at', '—')}\n数据库结构 {revision}\n{self.home}")
         self.technical.setText(self.status_technical)
         phase = self.record.get("phase")

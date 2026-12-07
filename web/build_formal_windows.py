@@ -45,6 +45,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--winsw", type=Path, required=True, help="Official WinSW v2.12.0 x64 executable")
     parser.add_argument("--trial", action="store_true", help="Build a Windows x64 trial package")
+    parser.add_argument("--smoke-only", action="store_true", help="Freeze and verify executables without writing a release ZIP")
     parser.add_argument("--rc", type=int, help="Candidate number for the current software version")
     parser.add_argument("--fresh-base", action="store_true", help="Build an installation baseline without incoming upgrade sources")
     parser.add_argument("--upgrade-generation", type=int, required=True)
@@ -67,7 +68,7 @@ def main():
     version_tag = f"v{WEB_VERSION}" + (f"-rc{args.rc}" if args.rc is not None else "")
     stage = WEB / "build" / "formal-v1" / stamp
     output = WEB / "release" / "web-center-windows" / f"{version_tag}_{built_at:%Y%m%d}"
-    if output.exists():
+    if not args.smoke_only and output.exists():
         raise SystemExit(f"交付目录已存在：{output}。请保留已有产物，候选构建可使用新的 --rc 编号。")
     package = stage / "YindaWebCenter"
     package.mkdir(parents=True, exist_ok=False)
@@ -158,6 +159,9 @@ def main():
                     str(service / "YindaWebServer" / "YindaWebServer.exe")], env=env, check=True, timeout=65)
     subprocess.run([str(service / "YindaWebServer" / "YindaWebServer.exe"), "--upgrade-smoke-test"],
                    env=env, check=True, timeout=60)
+    if args.smoke_only:
+        print(f"冻结验证目录：{package}")
+        return
     archive = stage / f"YindaWebCenter-{version_tag}-windows-x64.zip"
     with ZipFile(archive, "x", ZIP_DEFLATED) as zipped:
         for path in package.rglob("*"):

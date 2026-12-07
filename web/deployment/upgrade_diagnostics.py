@@ -9,7 +9,8 @@ import traceback
 
 def diagnostic_fields(event):
     """Do not copy arbitrary fields from an older or damaged journal."""
-    allowed = ("event", "time", "phase", "operation", "kind", "type", "errno", "winerror", "returncode")
+    allowed = ("event", "time", "phase", "operation", "kind", "type", "errno", "winerror", "returncode",
+               "address", "port", "bind_reason")
     result = {key: event[key] for key in allowed if key in event and isinstance(event[key], (str, int, type(None)))}
     locations = event.get("location")
     if isinstance(locations, list):
@@ -47,6 +48,7 @@ def failure_info(error, phase, operation):
     return {"time": datetime.now().astimezone().isoformat(), "phase": phase, "operation": operation,
             "kind": kind, "type": type(error).__name__, "errno": getattr(error, "errno", None),
             "winerror": getattr(error, "winerror", None), "returncode": code,
+            **{key: getattr(error, key) for key in ("address", "port", "bind_reason") if hasattr(error, key)},
             "location": [{"module": Path(frame.filename).name, "line": frame.lineno, "call": frame.name}
                          for frame in frames]}
 

@@ -2,9 +2,11 @@
 from base64 import b64encode
 import json
 from ipaddress import ip_network
+import os
+from pathlib import Path
 from uuid import UUID
 
-from deployment.network import PRIVATE, Adapter, matching_adapter
+from deployment.network import PRIVATE, Adapter, matching_adapter, private_network
 from deployment.service import run
 
 
@@ -80,7 +82,8 @@ if ($null -eq $result) { 'null' } else { ConvertTo-Json -InputObject $result -Co
 def powershell(script, payload=None):
     setup = "$ErrorActionPreference = 'Stop'; [Console]::InputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8;\n"
     command = b64encode((setup + script).encode("utf-16-le")).decode("ascii")
-    result = run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
+    executable = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = run([executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
                  encoding="utf-8", input=json.dumps(payload), timeout=20)
     if result.returncode:
         raise RuntimeError("Windows 网络或防火墙查询/配置失败。请核对管理员权限、规则归属和本机策略。")

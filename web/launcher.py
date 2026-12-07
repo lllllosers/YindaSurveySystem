@@ -215,7 +215,8 @@ class ServerConsole(QMainWindow):
         self.recheck_button.setEnabled(bool(running and diagnostics_available))
         self.repair_acl_button.setEnabled(bool(maintenance_available and stable_network and configured and (owned or state == "absent")))
         self.uninstall_button.setEnabled(bool(maintenance_available and stable_network and configured and (running or stopped or state == "absent")))
-        self.network.enable_actions(maintenance_available and not self.status_error)
+        self.network.enable_actions(maintenance_available and not self.status_error,
+                                    read_only=diagnostics_available and configured)
 
     def _build(self):
         workspace = QWidget()
@@ -264,7 +265,7 @@ class ServerConsole(QMainWindow):
             headings.addWidget(hint)
             header.addLayout(headings)
             header.addStretch()
-            version = QLabel(display_version(CONSOLE_VERSION))
+            version = QLabel(f"控制台 · {display_version(CONSOLE_VERSION)}")
             version.setObjectName("version")
             header.addWidget(version)
             layout.addLayout(header)
@@ -489,6 +490,15 @@ class ServerConsole(QMainWindow):
             else:
                 self.upgrade_page.reset_selection()
                 self.upgrade_page.render(result)
+                config = result.get("config")
+                if (self.upgrade_page.first and config and config.install_root == self.manager.home
+                        and upgrade_maintenance_notice(result.get("upgrade")) == UPGRADE_SERVICE_PENDING):
+                    self.current = config
+                    self.last_status["upgrade"] = result["upgrade"]
+                    for index in (1, 2):
+                        item = self.nav.item(index)
+                        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEnabled)
+                    QTimer.singleShot(0, self.refresh)
             self.update_controls()
             return
         if name == "upgrade_cleanup":
@@ -783,7 +793,8 @@ class ServerConsole(QMainWindow):
             backup = result["backup"]
             self.backup_card.set_state("已有完整备份" if backup else "暂无完整备份",
                                        backup.get("created_at") or "可在“数据与备份”创建完整备份", bool(backup))
-            addresses = access_addresses(config, self.addresses)
+            addresses = ({"local": config.local_url} if result.get("lan_ready") is False else
+                         access_addresses(config, self.addresses))
             self.url_label.setText("\n".join(f"{LABELS[key]} · {address.splitlines()[0]}" for key, address in addresses.items()))
             self.url_hint.setText("当前模式 · " + active_mode(config) +
                                   (" · 外机可达性见网络检查" if "office" in addresses else ""))
@@ -871,6 +882,8 @@ class ServerConsole(QMainWindow):
                 value = self.current.local_url
             elif lan:
                 value = "\n".join(self.last_status.get("urls", []))
+            elif self.last_status.get("lan_ready") is False:
+                value = self.current.local_url
             else:
                 addresses = access_addresses(self.current, self.addresses)
                 value = next((addresses[key].splitlines()[0] for key in ("cross", "office", "local") if key in addresses), "")
@@ -879,6 +892,7 @@ class ServerConsole(QMainWindow):
 
     def open_web(self, checked=False, *, local=False):
         if self.current:
+            local = local or self.last_status.get("lan_ready") is False
             QDesktopServices.openUrl(QUrl(self.current.local_url if local else self.current.public_base_url or self.current.local_url))
 
     def open_backups(self):
@@ -1139,6 +1153,11 @@ def main():
         if not args.smoke_test:
             parser.error("--smoke-worker-exe requires --smoke-test")
         from deployment.upgrade_handoff import spawn_worker
+        from deployment.windows_network import network_adapters
+        try:
+            network_adapters()
+        except (OSError, RuntimeError, ValueError):
+            return 1
         if sys.platform == "win32":
             kernel = ctypes.WinDLL("kernel32", use_last_error=True)
             if not kernel.SetStdHandle(-11, None) or not kernel.SetStdHandle(-12, None):
