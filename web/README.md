@@ -1,28 +1,49 @@
 # Web Center 开发入口
 
-Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录入、成果审核与管理。开发和测试在 [`develop/web`](https://github.com/lllllosers/YindaSurveySystem/tree/develop/web) 集成，尚未获正式生产发布许可。在该分支执行以下命令。
+Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录入、成果审核与管理。开发和测试在 [`develop/web`](https://github.com/lllllosers/YindaSurveySystem/tree/develop/web) 集成，尚未获正式生产发布许可。以下命令适用于 Web 开发检出。
 
 ## 开发和验证
 
 在仓库根目录准备 `web/backend/.venv`，依赖入口为 `web/backend/requirements-dev.txt`。使用独立开发 PostgreSQL，从 `web/backend/.env.example` 创建本机忽略文件 `web/backend/.env`。在 `web/frontend` 用 `npm ci` 安装前端依赖。
 
 - 从仓库根运行 `web\run_dev.bat --check-only` 预检环境，再运行 `web\run_dev.bat` 启动。也可分别运行 `web\backend\run_backend.bat` 和 `web\frontend\run_frontend.bat`。
-- 后端回归从仓库根使用 `web/backend/.venv/Scripts/python.exe run_tests.py web`。按测试要求显式配置隔离 PostgreSQL，禁止指向生产库。前端在 `web/frontend` 执行 `npm test` 和 `npm run build`。
+- `web\启动Web管理中心.bat` 使用 `web/build/console-native-venv/Scripts/python.exe` 启动源码控制台。可通过 `YINDA_WEB_CONSOLE_PYTHON` 指定现有解释器的绝对路径或相对于 `web/` 的路径。入口会检查 Python 和 PySide6 QtWidgets。`web\重置Web管理员密码.bat` 读取后端本机配置，用于获准的开发库账号维护。执行前核对数据库目标。
+- 后端回归从仓库根执行 `run_tests.py web`。全量回归包含 Qt 控制台测试，使用同时安装后端测试和控制台依赖的解释器，例如现有 `web/build/console-native-venv/Scripts/python.exe`。显式配置隔离 PostgreSQL。前端在 `web/frontend` 执行 `npm test` 和 `npm run build`。
 - 源码依赖 `shared/` 和 `templates/excel/`。任务和成果仍按双端兼容协议交换，保留 Desktop 历史任务与成果接续。
 
-## Windows 候选包和运维
+## Windows 试用交付和运维
 
-正式部署方向是长期运行的 Windows 电脑、独立 PostgreSQL 17、WinSW 后台服务和唯一图形控制台。控制台源码入口为 `web/launcher.py`，使用冻结包根目录的 `引大调查Web中心.exe` 执行管理。候选包使用独立 Windows x64 Python 3.12 构建环境、官方 WinSW 2.12.0 x64 及许可证，先生成前端 `dist`，再执行 `web/build_formal_windows.py --winsw <WinSW-x64.exe>`。具体步骤、构建依赖和输入校验见[部署操作说明](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1.md)。旧源码和便携部署说明保存在历史资料中。
+当前试用交付为 Web Center v0.9.2，支持从 v0.9.0 直接升级和全新安装。2026-12-07，本机及甲方升级、甲方本办公室和跨办公室访问均通过试用验收，05-A 已收口。v0.9.1 已停止分发，原包与故障记录归档保留。[试用指南](../docs/web/USER_TRIAL_GUIDE.md) · [交付资产及验收证据](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#05-a3-v092-试用验收及阶段收口)
 
-当前已有安装、启停、立即备份和日志诊断入口。恢复与本地版本升级仍待落实。技术证据见[候选包验收记录](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md)，管理员安装、服务账户、注销、重启和外机访问见 [Windows 实机验收步骤](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md)。
+唯一正式部署路线是长期运行的 Windows 电脑、独立 PostgreSQL 17、以 LocalService 运行的 WinSW 后台服务和统一图形控制台。使用冻结包根目录的 `引大调查Web中心.exe` 管理。正式持久化目录直接包含 `config/`、`storage/`、`backups/`、`logs/` 和 `packages/`。候选包使用独立 Windows x64 Python 3.12 构建环境、官方 WinSW 2.12.0 x64 及许可证。生成前端 `dist` 后执行唯一构建入口 `web/build_formal_windows.py --winsw <WinSW-x64.exe>`。源码交付、便携构建及旧控制台兼容构建命令已退役。[部署操作说明](../docs/web/SERVER_CONSOLE_V1.md)
+
+统一控制台支持安装、启停、日志诊断、完整备份和核验、同安装同结构恢复、卸载归档接续和本地完整 ZIP 升级。[备份与恢复操作](../docs/web/SERVER_CONSOLE_V1.md#完整备份与数据恢复) · [本地升级与失败接续](../docs/web/SERVER_CONSOLE_V1.md#本地升级与失败接续) · [候选包验收记录](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md) · [Windows 实机验收步骤](../docs/web/SERVER_CONSOLE_V1_WINDOWS_ACCEPTANCE.md) · [Web 业务验收](../docs/web/ACCEPTANCE.md) · [产物管理](../docs/architecture/BUILD_INPUTS.md)
+
+控制台、独立升级执行程序和 Web 主体随版本演进。控制台、前端或后台单独变更，以及多组件一起变更，均通过同一个完整 ZIP 交付和升级。数据库结构相同时直接核验并保留业务数据。未来若有实际的结构或业务转换，随对应版本制定迁移与回退方案，必要时交付过渡版本。
+
+日常升级只需在「升级与维护」选择负责人分发的完整 ZIP，按检查结果确认。独立窗口在控制台更新期间显示进度和结果。「运行与诊断」可直接打开日志目录并导出脱敏诊断。普通用户可以在获准的数据目录读取和复制工作资料。
+
+正式环境检查使用控制台「运行与诊断」。原源码交付的生产预检已由该入口取代。
 
 ## 后续工作
 
-先整理当前部署和候选包入口，统一处理独立源码审查中的运行与数据保护问题，再开展恢复、升级和正式实机验收。本阶段只记录处置方向。
+03-A 已正式验收。独立复审通过，R05 冻结任务附表合同、R06 正式配置边界、R07 源码控制台入口均已关闭，本地工程卫生验收通过。[03-A 验收记录](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#2026-11-28-03-a-正式验收)
+
+| 阶段 | 当前安排 |
+| --- | --- |
+| 03-B | 完善统一控制台，验证隔离运行并构建 Windows x64 试用包。 |
+| 03-C1 | DEP-002 和 DEF-002 的软件整改已通过定向源码审查。现场原 `FileNotFoundError` 调用位置及真实服务综合就绪仍待核对。 |
+| 03-C2 | R08、R09 软件整改通过定向复审。真实 Windows 防火墙、服务切换和甲方路由器复测留待隔离实机。 |
+| 04 | 控制台专项完成。03-C 综合实机通过全新安装、本机及局域网访问、备份恢复、A→B→C 升级与重启自启。DEF-005 已关闭。 |
+| 05-A | v0.9.2 试用验收已收口。网络异常人工模拟由负责人豁免，技术证据继续保留。 |
+| 05-3 | v0.9.3 拟进行大文件与多媒体成果适配，实施范围待专项确定。[后续候选需求](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#后续版本候选需求) |
+| 06 | 正式生产验收与负责人放行。 |
 
 | 待办 | 后续验证方向 |
 | --- | --- |
-| R01 · 服务与就绪归属 | 统一核对 SCM 注册、监听及 HTTP 健康响应属于同一个安装实例。 |
+| R01 · 服务与就绪归属 | 统一就绪判定的基础实现已通过源码审查。03-C 实测 SCM 服务归属与生命周期、WinSW 进程树、LocalService 权限、Web 和数据库健康响应，并验证注销、重启自启和其他电脑访问。 |
 | R02 · 备份前后状态 | 备份前确认业务写入已停，恢复服务后验证网页和数据库实际就绪。 |
 | R03 · 实机访问权限 | 在目标 Windows 环境核对 LocalService 和日常用户的 ACL，确认运行配置、成果、备份及日志各有正确权限。 |
 | R04 · 卸载与归档状态 | 核对卸载、数据归档、失败重试以及控制台重新启动后显示的状态与实际一致。 |
+
+Web 软件版本以 `web/branding.py` 的 `WEB_VERSION` 为准。修复递增修订号，较大功能调整递增次版本。Desktop 和调查数据协议各自独立。构建参数显式声明升级代次和受支持的来源构建，正式投产再确定 v1.0.0。[构建及打包步骤](../docs/web/SERVER_CONSOLE_V1.md#开发机构建)
