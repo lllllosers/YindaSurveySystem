@@ -121,57 +121,131 @@ def test_unidentified_flat_candidate_is_preserved(config):
     assert config.config_file.read_text(encoding="utf-8") == old
 
 
-@pytest.mark.parametrize("fail_step", [None, "postgres", "install", "start", "pending"])
-def test_pipeline_has_step_feedback_and_no_later_actions_after_failure(config, monkeypatch, fail_step):
+@pytest.mark.parametrize(("failed_action", "failed_step"), [
+    pytest.param(None, None, id="None"),
+    pytest.param("check-directory-parents", "environment", id="parent-check"),
+    pytest.param("check-program-scope", "environment", id="scope-check"),
+    pytest.param("protect-program-root", "environment", id="program-protection"),
+    pytest.param("protect-config", "environment", id="config-protection"),
+    pytest.param("--postgres-check", "postgres", id="postgres"),
+    pytest.param("--provision", "database", id="database"),
+    pytest.param("--initialize", "initialize", id="initialize"),
+    pytest.param("install", "install", id="install"),
+    pytest.param("start", "start", id="start"),
+    pytest.param(None, "pending", id="pending"),
+])
+def test_pipeline_has_step_feedback_and_no_later_actions_after_failure(config, monkeypatch, failed_action, failed_step):
     if sys.platform != "win32":
         pytest.skip("Windows setup")
     events, actions = [], []
+    database_admin = {"username": "manager", "password": "do-not-store-db-admin"}
+    admin_password = "DoNotStoreWebAdmin123!"
+    log_dir = config.data_root / "logs"
+
+    def record(action):
+        actions.append(action)
+        if action == failed_action:
+            raise RuntimeError("synthetic installation failure")
+
+    def copy_payload(source, destination):
+        assert source == destination == config.install_root
+        record("copy-payload")
+
     monkeypatch.setattr(installer.ctypes.windll.shell32, "IsUserAnAdmin", lambda: True)
-    monkeypatch.setattr(installer, "install_payload", lambda *a: None)
+    monkeypatch.setattr(installer, "install_payload", copy_payload)
+
     class Service:
         def __init__(self, cfg):
+            assert cfg is config
             self.config = cfg
-            self.log_dir = cfg.data_root / "logs"
-        def status(self): return {"state": "absent", "owned": False}
-        def legacy_task(self): return False
-        def check_port(self): pass
-        def protect_config(self): pass
-        def wait_ready(self): return fail_step != "pending"
-        def finish_install(self): actions.append("enable-autostart")
-        def server_action(self, action, **kwargs):
-            actions.append(action)
-            if fail_step == "postgres" and action == "--postgres-check":
-                raise RuntimeError("测试数据库连接失败")
+            self.log_dir = log_dir
+
+        def status(self):
+            record("status")
+            return {"state": "absent", "owned": False}
+
+        def legacy_task(self):
+            record("legacy-task")
+            return False
+
+        def check_port(self):
+            record("check-port")
+
+        def check_directory_parents(self):
+            record("check-directory-parents")
+
+        def check_program_scope(self):
+            record("check-program-scope")
+
+        def protect_program_root(self):
+            record("protect-program-root")
+
+        def protect_config(self):
+            assert not config.config_file.exists()
+            record("protect-config")
+
+        def wait_ready(self):
+            record("wait-ready")
+            return failed_step != "pending"
+
+        def finish_install(self):
+            record("enable-autostart")
+
+        def server_action(self, action, *, payload):
+            assert config.config_file.is_file()
+            expected = {
+                "--postgres-check": database_admin,
+                "--provision": database_admin,
+                "--initialize": {"mode": "new", "username": "admin", "password": admin_password},
+            }
+            assert payload == expected[action]
+            record(action)
             return "test operation complete"
+
         def install(self):
-            actions.append("install")
-            if fail_step == "install":
-                raise RuntimeError("测试服务安装失败")
+            record("install")
             return "test service installed"
+
         def control(self, action, *, verify):
-            assert verify is False
-            actions.append(action)
-            if fail_step == "start":
-                raise RuntimeError("测试 SCM 启动失败")
+            assert action == "start" and verify is False
+            record(action)
             return "test started"
+
     monkeypatch.setattr(installer, "ServiceManager", Service)
-    callback = lambda *row: events.append(row)
-    if fail_step in {"postgres", "install", "start"}:
+    expected_actions = [
+        "status", "legacy-task", "check-port", "check-directory-parents", "check-program-scope",
+        "copy-payload", "protect-program-root", "protect-config", "--postgres-check", "--provision",
+        "--initialize", "install", "start", "wait-ready", "enable-autostart",
+    ]
+    steps = [name for name, _ in STEPS]
+
+    def deploy():
+        return installer.deploy(config.install_root, config, "new", "admin", admin_password,
+                                database_admin=database_admin, progress=lambda *row: events.append(row))
+
+    if failed_action:
         with pytest.raises(DeploymentError) as error:
-            installer.deploy(config.install_root, config, "new", "admin", "Pass1234", database_admin={"username": "manager", "password": "do-not-store"}, progress=callback)
-        assert error.value.step == fail_step
-        assert events[-1][0:2] == (fail_step, "failed")
-        assert ("start" in actions) == (fail_step == "start")
+            deploy()
+        assert error.value.step == failed_step
+        assert events[-1][0:2] == (failed_step, "failed")
+        assert [row[0] for row in events if row[1] == "complete"] == steps[:steps.index(failed_step)]
+        assert actions == expected_actions[:expected_actions.index(failed_action) + 1]
     else:
-        result = installer.deploy(config.install_root, config, "new", "admin", "Pass1234", progress=callback)
-        assert result["ok"] == (fail_step is None)
-        expected = STEPS[:-1] if fail_step == "pending" else STEPS
-        assert [row[0] for row in events if row[1] == "complete"] == [step[0] for step in expected]
-        assert ("enable-autostart" in actions) == (fail_step is None)
-        if fail_step == "pending":
+        result = deploy()
+        pending = failed_step == "pending"
+        assert result["ok"] == (not pending)
+        assert [row[0] for row in events if row[1] == "complete"] == (steps[:-1] if pending else steps)
+        assert actions == (expected_actions[:-1] if pending else expected_actions)
+        if pending:
             assert events[-1][0:2] == ("verify", "pending")
-    assert "do-not-store" not in (config.data_root / "logs/install.log").read_text(encoding="utf-8")
-    assert "do-not-store" not in config.config_file.read_text(encoding="utf-8")
+    assert config.config_file.is_file() == (failed_step != "environment")
+    records = [str(events), (log_dir / "install.log").read_text(encoding="utf-8")]
+    if config.config_file.is_file():
+        records.append(config.config_file.read_text(encoding="utf-8"))
+        records.append((config.config_file.parent / "install-status.json").read_text(encoding="utf-8"))
+    for record_text in records:
+        assert database_admin["password"] not in record_text
+        assert admin_password not in record_text
 
 
 def test_pending_install_recheck_uses_same_readiness_check(config, monkeypatch):
