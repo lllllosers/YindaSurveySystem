@@ -20,10 +20,11 @@ def isolated_maintenance_acl(monkeypatch):
     monkeypatch.setattr(data_maintenance, "protect_config_acl", skip_acl)
     web = str(Path(__file__).resolve().parents[2])
     launch = (
-        "import runpy, sys; "
+        "import ctypes, runpy, sys; "
         f"sys.path.insert(0, {web!r}); "
         "from deployment import service; "
         "service.protect_config_acl = lambda *args, **kwargs: None; "
+        "ctypes.windll.shell32.IsUserAnAdmin = lambda: True; "
         "sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')"
     )
 

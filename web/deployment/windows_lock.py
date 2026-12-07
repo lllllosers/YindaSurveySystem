@@ -82,11 +82,19 @@ def maintenance_lock():
         release_mutex(handle)
 
 
+class MaintenancePermissionError(PermissionError):
+    """The Windows token lacks permission for protected maintenance writes."""
+
+
+def require_maintenance_admin():
+    if os.name == "nt" and not ctypes.windll.shell32.IsUserAnAdmin():
+        raise MaintenancePermissionError("此操作需要 Windows 管理员权限，请重新打开正式控制台并批准 UAC 请求。")
+
+
 def exclusive_maintenance(operation):
     @wraps(operation)
     def wrapped(*args, **kwargs):
-        if os.name == "nt" and not ctypes.windll.shell32.IsUserAnAdmin():
-            raise PermissionError("此操作需要 Windows 管理员权限，请重新打开正式控制台并批准 UAC 请求。")
+        require_maintenance_admin()
         with maintenance_lock():
             return operation(*args, **kwargs)
     return wrapped

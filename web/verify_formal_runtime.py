@@ -27,6 +27,7 @@ from deployment.config import DeploymentConfig
 from deployment.database import connect_engine, inspect_database
 from deployment.installer import install_payload
 from deployment.upgrade_database import business_fields
+from deployment.windows_lock import MaintenancePermissionError, require_maintenance_admin
 from branding import PRODUCT_EXE
 from server_console_core import lan_ipv4
 from shared.forms.engineering.registry import get_engineering_form_definitions
@@ -209,6 +210,10 @@ def main():
     args = parser.parse_args()
     if not args.database.startswith("yinda_console_") or not args.root.is_absolute():
         raise SystemExit("只允许显式的 yinda_console_* 测试数据库及绝对测试目录。")
+    try:
+        require_maintenance_admin()
+    except MaintenancePermissionError as exc:
+        raise SystemExit(str(exc)) from None
     config = DeploymentConfig(install_root=args.root / "program", data_root=args.root / "data",
         db_host="127.0.0.1", db_port=args.db_port, db_name=args.database,
         db_user=args.database + "_app" if args.create_database else os.environ["YINDA_TEST_DB_USER"],
