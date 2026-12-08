@@ -1,6 +1,6 @@
 # Windows 统一控制台
 
-正式部署方向和实际操作见 [Windows 部署说明](https://github.com/lllllosers/YindaSurveySystem/blob/develop/web/docs/web/SERVER_CONSOLE_V1.md)。
+正式部署方向和实际操作见 [Windows 部署说明](SERVER_CONSOLE_V1.md)。
 
 | 职责 | 现行入口 |
 | --- | --- |

@@ -3,7 +3,7 @@
 | 合同 | 当前值 |
 | --- | --- |
 | Desktop | 正式生产维护，当前版本与发布资产见 [Desktop README](../../desktop/README.md) |
-| Web | 在 `develop/web` 开发测试，待生产验收与发布放行 |
+| Web | v0.9.2 已通过模拟数据试用验收，正式生产另行放行。见 [Web README](../../web/README.md) |
 | .ydtask | 当前 3.0；兼容 2.0 |
 | .ydresult | 当前 2.2；兼容 2.0、2.1 |
 | master contract schema | 1.0 |
