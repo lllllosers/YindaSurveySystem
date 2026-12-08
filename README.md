@@ -8,7 +8,7 @@
 | --- | --- |
 | Desktop · [`maintenance/desktop-v1.2`](https://github.com/lllllosers/YindaSurveySystem/tree/maintenance/desktop-v1.2) | V1.2.2 已稳定投产。原始完整包、更新包和校验值见 [`v1.2.2` Release](https://github.com/lllllosers/YindaSurveySystem/releases/tag/v1.2.2)。开发与维护见 [Desktop README](desktop/README.md)，历版发布见[版本记录](desktop/CHANGELOG.md)。 |
 | Web Center · [`maintenance/web-v0.9`](https://github.com/lllllosers/YindaSurveySystem/tree/maintenance/web-v0.9) | v0.9.2 已通过本机及甲方模拟数据试用验收，05-A 已收口。正式生产另行验收。见 [Web README](web/README.md)、[试用指南](docs/web/USER_TRIAL_GUIDE.md)及[验收记录](docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#05-a3-v092-试用验收及阶段收口)。 |
-| [`main`](https://github.com/lllllosers/YindaSurveySystem/tree/main) | 双端统一集成的目标稳定基线。本分支为源码集成候选，待双端回归、构建验证及放行后纳入 `main`。 |
+| [`main`](https://github.com/lllllosers/YindaSurveySystem/tree/main) | 双端统一集成基线。Desktop 与 Web 的交付版本及放行状态分别以各自的原始 Tag 和验收记录为准。 |
 
 项目采用 ProjectStandards v1.0.0，默认 L2。治理、授权和分支同步见 [AGENTS.md](AGENTS.md)，依赖方向见[产品边界](docs/architecture/BOUNDARIES.md)，历史数据与双端接口约束见[兼容性合同](docs/architecture/COMPATIBILITY.md)。
 

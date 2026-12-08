@@ -1,6 +1,6 @@
 # Web Center 开发入口
 
-Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录入、成果审核与管理。开发和测试在 [`develop/web`](https://github.com/lllllosers/YindaSurveySystem/tree/develop/web) 集成，尚未获正式生产发布许可。以下命令适用于 Web 开发检出。
+Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录入、成果审核与管理。稳定维护使用 [`maintenance/web-v0.9`](https://github.com/lllllosers/YindaSurveySystem/tree/maintenance/web-v0.9)，开发使用对应功能分支。`main` 保存双端统一集成基线。以下命令适用于 Web 开发检出。
 
 ## 开发和验证
 
@@ -13,7 +13,7 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 
 ## Windows 试用交付和运维
 
-当前试用交付为 Web Center v0.9.2，支持从 v0.9.0 直接升级和全新安装。2026-12-07，本机及甲方升级、甲方本办公室和跨办公室访问均通过试用验收，05-A 已收口。v0.9.1 已停止分发，原包与故障记录归档保留。[试用指南](../docs/web/USER_TRIAL_GUIDE.md) · [交付资产及验收证据](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#05-a3-v092-试用验收及阶段收口)
+当前试用交付为 [`web-v0.9.2`](https://github.com/lllllosers/YindaSurveySystem/tree/web-v0.9.2)，支持从 v0.9.0 直接升级和全新安装。2026-12-07，本机及甲方升级、甲方本办公室和跨办公室访问均通过模拟数据试用验收，正式生产需另行放行。`web-v0.9.0` 为历史试用版。`web-v0.9.1` 已撤回并停止分发，原包与故障记录归档保留。[试用指南](../docs/web/USER_TRIAL_GUIDE.md) · [交付资产及验收证据](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#05-a3-v092-试用验收及阶段收口)
 
 唯一正式部署路线是长期运行的 Windows 电脑、独立 PostgreSQL 17、以 LocalService 运行的 WinSW 后台服务和统一图形控制台。使用冻结包根目录的 `引大调查Web中心.exe` 管理。正式持久化目录直接包含 `config/`、`storage/`、`backups/`、`logs/` 和 `packages/`。候选包使用独立 Windows x64 Python 3.12 构建环境、官方 WinSW 2.12.0 x64 及许可证。生成前端 `dist` 后执行唯一构建入口 `web/build_formal_windows.py --winsw <WinSW-x64.exe>`。源码交付、便携构建及旧控制台兼容构建命令已退役。[部署操作说明](../docs/web/SERVER_CONSOLE_V1.md)
 
@@ -36,6 +36,7 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 | 03-C2 | R08、R09 软件整改通过定向复审。真实 Windows 防火墙、服务切换和甲方路由器复测留待隔离实机。 |
 | 04 | 控制台专项完成。03-C 综合实机通过全新安装、本机及局域网访问、备份恢复、A→B→C 升级与重启自启。DEF-005 已关闭。 |
 | 05-A | v0.9.2 试用验收已收口。网络异常人工模拟由负责人豁免，技术证据继续保留。 |
+| G04 | 双端集成验证收口。管理员冻结备份与恢复实机验证列入 v0.9.3 待办。[G04 验证记录](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#g04-双端集成验证收口) |
 | 05-3 | v0.9.3 拟进行大文件与多媒体成果适配，实施范围待专项确定。[后续候选需求](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#后续版本候选需求) |
 | 06 | 正式生产验收与负责人放行。 |
 
