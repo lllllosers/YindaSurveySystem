@@ -61,6 +61,7 @@ export interface SurveyTaskDetail extends SurveyTask {
   selected_management_scope_uids: string[];
   frozen_scopes: FrozenScope[];
   form_codes: string[];
+  engineering_asset_uids: string[] | null;
   assignee_username: string | null;
   master_data_version: string;
   master_contract_sha256: string;
@@ -78,7 +79,25 @@ export interface SurveyTaskPayload {
   parent_task_uid?: string | null;
   assignee_username?: string | null;
   form_codes?: string[] | null;
+  engineering_asset_uids?: string[] | null;
   draft?: boolean;
+}
+
+export interface EngineeringAsset {
+  engineering_asset_uid: string;
+  asset_name: string | null;
+  asset_type: string | null;
+  business_code: string | null;
+  organization_unit_uid: string | null;
+  canal_unit_uid: string | null;
+}
+
+export async function listTaskAssets(taskUid: string, params: { scope_uid?: string; form_code?: string; search?: string } = {}) {
+  return (await api.get<EngineeringAsset[]>(`/survey-tasks/${taskUid}/engineering-assets`, { params: { ...params, limit: 100 } })).data;
+}
+
+export async function previewTaskAssets(payload: SurveyTaskPayload, search: string) {
+  return (await api.post<EngineeringAsset[]>("/survey-tasks/engineering-candidates", payload, { params: { search } })).data;
 }
 
 export interface SurveyTaskPage {

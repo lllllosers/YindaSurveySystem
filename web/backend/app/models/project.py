@@ -40,6 +40,7 @@ class Project(Base):
     short_name: Mapped[str | None] = mapped_column(String(100))
     managed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     team_name: Mapped[str | None] = mapped_column(String(160))
+    office_review_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,

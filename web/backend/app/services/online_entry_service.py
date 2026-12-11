@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -8,6 +9,7 @@ from pathlib import Path
 import shutil
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+import anyio
 from fastapi import UploadFile
 from app.core.config import settings
 from app.services.disk_space import require_free_space
@@ -16,13 +18,12 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.auth import User
-from app.services import business
+from app.services import business, engineering_assets
 from app.models.central_record import CentralEngineeringAsset, CentralInspectionResult, CentralSurveyMedia, CentralSurveyRecord
 from app.models.online_entry import OnlineSurveyEntry
 from app.models.project import Project, SurveyBatch
 from app.models.survey_task import SurveyTask
 from app.schemas.online_entry import OnlineEntryPayload, OnlineEntryUpdate
-from app.services.master_data_service import REPOSITORY_ROOT
 
 
 BACKEND_ROOT = settings.file_base
@@ -129,6 +130,21 @@ def _asset_name(definition, form_data: dict) -> str | None:
     return text[:300] or None
 
 
+def resolve_engineering_asset(db: Session, task: SurveyTask, project: Project, scope: dict, definition, asset_uid):
+    assigned = task.frozen_snapshot_json.get("engineering_asset_uids")
+    if assigned is not None and asset_uid not in assigned:
+        raise ValueError("请选择任务已分派的工程。")
+    if asset_uid is None:
+        return None
+    asset = db.scalar(engineering_assets.candidates(project.project_uid, [scope], [definition.form_code]).where(
+        CentralEngineeringAsset.engineering_asset_uid == asset_uid,
+        CentralEngineeringAsset.asset_type == definition.asset_type,
+    ))
+    if asset is None:
+        raise ValueError("所选工程不属于当前任务的调查范围或工程类型。")
+    return asset
+
+
 def create_entry(db: Session, payload: OnlineEntryPayload, creator: User) -> OnlineSurveyEntry:
     task, project, batch, scope, definition = _task_context(
         db, payload.task_uid, payload.management_scope_uid, payload.form_code, lock=True
@@ -136,10 +152,13 @@ def create_entry(db: Session, payload: OnlineEntryPayload, creator: User) -> Onl
     business.require_task(db, creator, task)
     if project.managed and (task.target_unit_type != "water_office" or not business.can_handle(creator, task)):
         business.forbid()
-    if not project.managed and creator.role not in {"admin", "manager"}:
+    if not project.managed and creator.role != "manager" and not business.is_center(creator):
         business.forbid()
     if project.managed and task.status in {"issued", "downloaded"}:
         task.status = "in_progress"
+    asset = resolve_engineering_asset(db, task, project, scope, definition, payload.engineering_asset_uid)
+    if asset is not None:
+        payload.form_data[definition.asset_name_field] = asset.asset_name
     row = OnlineSurveyEntry(
         task_uid=task.task_uid,
         project_uid=project.project_uid,
@@ -152,6 +171,9 @@ def create_entry(db: Session, payload: OnlineEntryPayload, creator: User) -> Onl
         form_code=definition.form_code,
         form_name=definition.form_name,
         asset_name=_asset_name(definition, payload.form_data),
+        engineering_asset_uid=asset.engineering_asset_uid if asset is not None else None,
+        modified_by_user_uid=creator.user_uid,
+        modified_by_username=creator.username,
         form_data_json=payload.form_data,
         evaluations_json=payload.evaluations,
         conclusion_json=payload.conclusion,
@@ -176,6 +198,60 @@ def online_media_path(item: dict) -> Path:
     return path
 
 
+def media_kind(filename: str) -> str:
+    suffix = Path(filename).suffix.lower()
+    if suffix in PHOTO_EXTENSIONS:
+        return "photo"
+    if suffix in VIDEO_EXTENSIONS:
+        return "video"
+    raise ValueError("仅支持常用照片和视频文件。")
+
+
+@asynccontextmanager
+async def staged_media(chunks, filename: str, media_uid: str):
+    filename = Path(filename.replace("\\", "/")).name.strip()
+    kind = media_kind(filename)
+    incoming = ONLINE_MEDIA_ROOT / ".incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
+    path = incoming / f"{uuid4().hex}.part"
+    digest = sha256()
+    size = 0
+    try:
+        async with await anyio.open_file(path, "xb") as output:
+            async for chunk in chunks:
+                size += len(chunk)
+                if size > settings.max_media_upload_bytes:
+                    raise MediaUploadTooLargeError("单个影像文件超过配置上限。")
+                require_free_space(incoming, len(chunk))
+                digest.update(chunk)
+                await output.write(chunk)
+        if not size:
+            raise ValueError("影像文件为空，请重新选择。")
+        yield path, {
+            "media_uid": media_uid, "original_filename": filename,
+            "media_kind": kind, "media_role": "现场记录", "part_name": None, "notes": None,
+            "file_size": size, "file_sha256": digest.hexdigest(),
+            "uploaded_at": datetime.now().astimezone().isoformat(),
+        }
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def attach_staged_media(db: Session, row: OnlineSurveyEntry, path: Path, item: dict, actor: User) -> None:
+    if row.status not in {"draft", "rejected"}:
+        raise OnlineEntryStateError("调查记录已提交，不能添加影像。")
+    directory = ONLINE_MEDIA_ROOT / row.entry_uid / item["media_uid"]
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"media{Path(item['original_filename']).suffix.lower()}"
+    path.replace(target)
+    item["storage_relative_path"] = target.relative_to(BACKEND_ROOT).as_posix()
+    row.media_json = [*(row.media_json or []), item]
+    mark_modified(row, actor)
+    # Keep the file if commit outcome is uncertain. A retry with the same
+    # upload identity resolves the saved record or reattaches at the same path.
+    db.commit()
+
+
 async def add_media(
     db: Session,
     row: OnlineSurveyEntry,
@@ -184,17 +260,13 @@ async def add_media(
     media_role: str,
     part_name: str | None,
     notes: str | None,
+    actor: User,
 ) -> dict:
     if row.status not in {"draft", "rejected"}:
         raise OnlineEntryStateError("调查记录已提交，不能再添加影像。")
     filename = Path(upload.filename or "media").name.strip()
     suffix = Path(filename).suffix.lower()
-    if suffix in PHOTO_EXTENSIONS:
-        media_kind = "photo"
-    elif suffix in VIDEO_EXTENSIONS:
-        media_kind = "video"
-    else:
-        raise ValueError("仅支持常用照片和视频文件。")
+    kind = media_kind(filename)
     media_uid = uuid4().hex
     final_dir = ONLINE_MEDIA_ROOT / row.entry_uid / media_uid
     final_dir.mkdir(parents=True, exist_ok=False)
@@ -220,7 +292,7 @@ async def add_media(
         item = {
             "media_uid": media_uid,
             "original_filename": filename[:255],
-            "media_kind": media_kind,
+            "media_kind": kind,
             "media_role": (media_role.strip() or "现场记录")[:80],
             "part_name": (part_name.strip()[:160] or None) if part_name else None,
             "notes": (notes.strip()[:500] or None) if notes else None,
@@ -230,8 +302,8 @@ async def add_media(
             "uploaded_at": datetime.now().astimezone().isoformat(),
         }
         row.media_json = [*(row.media_json or []), item]
+        mark_modified(row, actor)
         db.commit()
-        db.refresh(row)
         return item
     except Exception:
         db.rollback()
@@ -241,21 +313,25 @@ async def add_media(
         await upload.close()
 
 
-def remove_media(db: Session, row: OnlineSurveyEntry, media_uid: str) -> None:
+def remove_media(db: Session, row: OnlineSurveyEntry, media_uid: str, actor: User) -> None:
     if row.status not in {"draft", "rejected"}:
         raise OnlineEntryStateError("调查记录已提交，不能删除影像。")
     items = list(row.media_json or [])
     item = next((value for value in items if value.get("media_uid") == media_uid), None)
     if item is None:
         raise ValueError("没有找到该调查影像。")
-    path = online_media_path(item)
+    frozen = any(any(media.get("media_uid") == media_uid for media in cycle.get("snapshot", {}).get("media", []))
+                 for cycle in row.review_cycles_json or [])
+    path = None if frozen else online_media_path(item)
     row.media_json = [value for value in items if value.get("media_uid") != media_uid]
+    mark_modified(row, actor)
     db.commit()
-    shutil.rmtree(path.parent, ignore_errors=True)
+    if path is not None:
+        shutil.rmtree(path.parent, ignore_errors=True)
 
 
 def delete_draft(db: Session, row: OnlineSurveyEntry) -> None:
-    if row.status != "draft":
+    if row.status != "draft" or row.review_cycles_json or row.submitted_at is not None:
         raise OnlineEntryStateError("只有从未提交审核的草稿可以删除；已提交记录需保留审核历史。")
     media_dir = (ONLINE_MEDIA_ROOT / row.entry_uid).resolve()
     if media_dir.parent != ONLINE_MEDIA_ROOT.resolve():
@@ -266,12 +342,21 @@ def delete_draft(db: Session, row: OnlineSurveyEntry) -> None:
         shutil.rmtree(media_dir)
 
 
-def update_entry(db: Session, row: OnlineSurveyEntry, payload: OnlineEntryUpdate) -> OnlineSurveyEntry:
+def update_entry(db: Session, row: OnlineSurveyEntry, payload: OnlineEntryUpdate, actor: User,
+                 task: SurveyTask, project: Project) -> OnlineSurveyEntry:
     if row.status not in {"draft", "rejected"}:
         raise OnlineEntryStateError("该记录已经提交，不能再修改。")
     definition = get_engineering_form_definition(row.form_code)
     if definition is None:
         raise RuntimeError("调查表定义不存在。")
+    next_asset_uid = row.engineering_asset_uid
+    if "engineering_asset_uid" in payload.model_fields_set:
+        next_asset_uid = payload.engineering_asset_uid
+    scope = next(item for item in task.frozen_snapshot_json["management_scopes"]
+                 if item["management_scope_uid"] == row.management_scope_uid)
+    asset = resolve_engineering_asset(db, task, project, scope, definition, next_asset_uid)
+    if asset is not None:
+        payload.form_data[definition.asset_name_field] = asset.asset_name
     next_asset_name = _asset_name(definition, payload.form_data)
     if (
         row.status == "draft"
@@ -279,15 +364,17 @@ def update_entry(db: Session, row: OnlineSurveyEntry, payload: OnlineEntryUpdate
         and row.evaluations_json == payload.evaluations
         and row.conclusion_json == payload.conclusion
         and row.asset_name == next_asset_name
+        and row.engineering_asset_uid == next_asset_uid
     ):
         return row
     row.form_data_json = payload.form_data
     row.evaluations_json = payload.evaluations
     row.conclusion_json = payload.conclusion
     row.asset_name = next_asset_name
+    row.engineering_asset_uid = next_asset_uid
     row.status = "draft"
     row.review_notes = None
-    row.revision_no += 1
+    mark_modified(row, actor)
     db.commit()
     db.refresh(row)
     return row
@@ -327,12 +414,17 @@ def validate_for_submit(db: Session, row: OnlineSurveyEntry) -> list[str]:
         str(item.get("item_code")): str(item.get("grade") or "")
         for item in evaluations if isinstance(item, dict)
     }
+    required_codes = {str(item["item_code"]) for item in definition.evaluation_items}
+    if len(evaluations) != len(required_codes) or set(grade_by_code) != required_codes:
+        errors.append("分项评价须与正式附表的检查项目一一对应")
     for item in definition.evaluation_items:
         if grade_by_code.get(str(item["item_code"])) not in definition.grade_options:
             errors.append(f"请完成“{item['item_name']}”的评价")
     conclusion = row.conclusion_json if isinstance(row.conclusion_json, dict) else {}
-    if not str(conclusion.get("survey_date") or "").strip():
-        errors.append("请选择调查日期")
+    try:
+        datetime.strptime(str(conclusion.get("survey_date") or ""), "%Y-%m-%d")
+    except ValueError:
+        errors.append("请选择有效调查日期")
     if str(conclusion.get("overall_grade") or "") not in definition.grade_options:
         errors.append("请选择总体评价")
     if not str(conclusion.get("surveyor_signatures") or "").strip():
@@ -340,7 +432,16 @@ def validate_for_submit(db: Session, row: OnlineSurveyEntry) -> list[str]:
     if not str(conclusion.get("survey_comment") or "").strip():
         errors.append("请填写调查意见与建议")
     asset_name = str(row.asset_name or "").strip()
-    if asset_name:
+    if row.engineering_asset_uid:
+        duplicate = db.scalar(select(CentralSurveyRecord.id).where(
+            CentralSurveyRecord.project_uid == row.project_uid,
+            CentralSurveyRecord.survey_batch_uid == row.survey_batch_uid,
+            CentralSurveyRecord.engineering_asset_uid == row.engineering_asset_uid,
+            CentralSurveyRecord.form_code == row.form_code,
+        ).limit(1))
+        if duplicate is not None:
+            errors.append("该工程在当前批次已有正式调查记录；新的调查请选择其他批次。")
+    elif asset_name:
         other_entry = db.scalar(
             select(OnlineSurveyEntry).where(
                 OnlineSurveyEntry.entry_uid != row.entry_uid,
@@ -350,6 +451,7 @@ def validate_for_submit(db: Session, row: OnlineSurveyEntry) -> list[str]:
                 func.lower(OnlineSurveyEntry.asset_name) == asset_name.lower(),
                 OnlineSurveyEntry.status.in_(("submitted", "accepted", "imported")),
             )
+            .limit(1)
         )
         if other_entry is not None:
             errors.append("同一任务范围内已有同名调查对象，请先核对，避免重复录入")
@@ -361,20 +463,77 @@ def validate_for_submit(db: Session, row: OnlineSurveyEntry) -> list[str]:
                 CentralEngineeringAsset.canal_unit_uid == row.canal_unit_uid,
                 func.lower(CentralEngineeringAsset.asset_name) == asset_name.lower(),
             )
+            .limit(1)
         )
         if central_asset is not None:
             errors.append("正式成果库中已有同名调查对象，请不要重复新建；如需修订，应从原记录发起")
     return errors
 
 
-def submit_entry(db: Session, row: OnlineSurveyEntry) -> OnlineSurveyEntry:
+def mark_modified(row: OnlineSurveyEntry, actor: User) -> None:
+    row.revision_no += 1
+    row.modified_by_user_uid = actor.user_uid
+    row.modified_by_username = actor.username
+
+
+def require_version(row: OnlineSurveyEntry, project: Project, revision: int | None) -> None:
+    if (project.managed or revision is not None) and revision != row.revision_no:
+        raise OnlineEntryStateError("调查记录已更新，请重新打开后再操作。")
+
+
+def review_route(project: Project) -> list[str]:
+    if not project.managed:
+        return ["legacy"]
+    return (["office"] if project.office_review_required else []) + ["department", "team"]
+
+
+def can_review(row: OnlineSurveyEntry, task: SurveyTask, project: Project, actor: User) -> bool:
+    if row.status != "submitted" or actor.user_uid in {
+        row.created_by_user_uid, row.submitted_by_user_uid, row.modified_by_user_uid,
+    }:
+        return False
+    if not project.managed:
+        return actor.role in {"manager", "reviewer"} or business.is_center(actor)
+    stage = row.review_stage or "department"
+    if stage == "office":
+        return "office_head" in business.roles(actor, project.id, task.organization_unit_uid)
+    if stage == "department":
+        return "department_head" in business.roles(actor, project.id, task.department_uid)
+    return stage == "team" and bool(business.roles(actor, project.id, task.department_uid) & {"team_lead", "team_member"})
+
+
+def snapshot(row: OnlineSurveyEntry) -> dict:
+    return {
+        "task_uid": row.task_uid, "project_uid": row.project_uid, "survey_batch_uid": row.survey_batch_uid,
+        "management_scope_uid": row.management_scope_uid, "organization_unit_uid": row.organization_unit_uid,
+        "canal_unit_uid": row.canal_unit_uid, "form_code": row.form_code,
+        "engineering_asset_uid": row.engineering_asset_uid, "asset_name": row.asset_name,
+        "form_data": row.form_data_json, "evaluations": row.evaluations_json,
+        "conclusion": row.conclusion_json, "media": row.media_json,
+        "created_by_user_uid": row.created_by_user_uid, "created_by_username": row.created_by_username,
+        "modified_by_user_uid": row.modified_by_user_uid, "modified_by_username": row.modified_by_username,
+    }
+
+
+def submit_entry(db: Session, row: OnlineSurveyEntry, project: Project, actor: User) -> OnlineSurveyEntry:
     if row.status not in {"draft", "rejected"}:
         raise OnlineEntryStateError("只有草稿或退回记录可以提交。")
+    db.scalar(select(Project.id).where(Project.id == project.id).with_for_update())
     errors = validate_for_submit(db, row)
     if errors:
         raise ValueError("；".join(errors[:8]))
     row.status = "submitted"
     row.submitted_at = datetime.now().astimezone()
+    row.submitted_by_user_uid = actor.user_uid
+    row.submitted_by_username = actor.username
+    row.revision_no += 1
+    stages = review_route(project)
+    row.review_stage = stages[0] if project.managed else None
+    row.review_cycles_json = [*(row.review_cycles_json or []), {
+        "revision_no": row.revision_no, "submitted_at": row.submitted_at.isoformat(),
+        "submitted_by_user_uid": actor.user_uid, "submitted_by_username": actor.username,
+        "stages": stages, "decisions": [], "snapshot": snapshot(row),
+    }]
     row.review_notes = None
     db.commit()
     db.refresh(row)
@@ -418,18 +577,89 @@ def _hash(payload: dict) -> str:
     return sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def accept_and_import(db: Session, row: OnlineSurveyEntry, reviewer: User, notes: str | None) -> None:
-    if reviewer.role != "admin" and row.created_by_user_uid == reviewer.user_uid:
-        raise SelfReviewError("不能审核本人录入的调查记录。")
+def review_entry(db: Session, row: OnlineSurveyEntry, task: SurveyTask, project: Project, actor: User,
+                 decision: str, notes: str | None, revision: int | None, stage: str | None) -> None:
     if row.status != "submitted":
         raise OnlineEntryStateError("只有待审核记录可以审核。")
+    require_version(row, project, revision)
+    if project.managed and stage != row.review_stage:
+        raise OnlineEntryStateError("审核环节已更新，请重新打开记录。")
+    if not can_review(row, task, project, actor):
+        raise SelfReviewError("当前账号无权审核此环节，且不能审核本人办理的记录。")
+    cycles = list(row.review_cycles_json or [])
+    current = row.review_stage or "legacy"
+    if cycles:
+        cycle = cycles[-1]
+        if cycle["revision_no"] != row.revision_no or cycle["snapshot"] != snapshot(row):
+            raise OnlineEntryStateError("提交版本和当前调查内容不一致。")
+    else:
+        stages = review_route(project)
+        if current in stages:
+            stages = stages[stages.index(current):]
+        cycle = {"revision_no": row.revision_no, "stages": stages, "decisions": [], "snapshot": snapshot(row),
+                 "submitted_at": row.submitted_at.isoformat() if row.submitted_at else None,
+                 "submitted_by_username": row.submitted_by_username or row.created_by_username}
+        cycles.append(cycle)
+    now = datetime.now().astimezone()
+    stages = cycle["stages"]
+    next_index = stages.index(current) + 1
+    row.review_cycles_json = [*cycles[:-1], {**cycle, "decisions": [*cycle["decisions"], {
+        "stage": current, "decision": decision, "notes": notes,
+        "actor_user_uid": actor.user_uid, "actor_username": actor.username, "at": now.isoformat(),
+    }]}]
+    row.review_notes = notes
+    row.reviewed_by_user_uid = actor.user_uid
+    row.reviewed_by_username = actor.username
+    row.reviewed_at = now
+    if decision == "reject":
+        row.status = "rejected"
+        row.review_stage = None
+        row.revision_no += 1
+    elif next_index < len(stages):
+        row.review_stage = stages[next_index]
+    else:
+        _import_approved(db, row, task, project, now)
+        row.status = "imported"
+        row.review_stage = None
+        row.imported_at = now
+    db.commit()
+
+
+def _import_approved(db: Session, row: OnlineSurveyEntry, task: SurveyTask, project: Project, now: datetime) -> None:
+    # Serialize final registration in the same project. Each entry creates a
+    # distinct survey record and never rewrites asset or child collections.
+    for item in row.media_json or []:
+        try:
+            path = online_media_path(item)
+        except FileNotFoundError as exc:
+            raise OnlineEntryStateError("影像文件缺失，无法完成正式入库。") from exc
+        with path.open("rb") as source:
+            digest = sha256()
+            while chunk := source.read(MEDIA_CHUNK_SIZE):
+                digest.update(chunk)
+        if path.stat().st_size != item["file_size"] or digest.hexdigest() != item["file_sha256"]:
+            raise OnlineEntryStateError("影像文件完整性校验失败，无法完成正式入库。")
+    db.scalar(select(Project.id).where(Project.id == project.id).with_for_update())
+    errors = validate_for_submit(db, row)
+    if errors:
+        raise OnlineEntryStateError("；".join(errors[:8]))
     definition = get_engineering_form_definition(row.form_code)
     if definition is None:
         raise RuntimeError("调查表定义不存在。")
-    now = datetime.now().astimezone()
-    asset_uid = uuid5(NAMESPACE_URL, f"yinda:web-entry:asset:{row.entry_uid}").hex
+    asset_uid = row.engineering_asset_uid or uuid5(NAMESPACE_URL, f"yinda:web-entry:asset:{row.entry_uid}").hex
     record_uid = uuid5(NAMESPACE_URL, f"yinda:web-entry:record:{row.entry_uid}").hex
-    business_code = f"WEB-{now:%Y%m%d}-{row.entry_uid[:8].upper()}"
+    existing_asset = None
+    if row.engineering_asset_uid:
+        existing_asset = db.scalar(select(CentralEngineeringAsset).where(
+            CentralEngineeringAsset.engineering_asset_uid == asset_uid,
+            CentralEngineeringAsset.project_uid == row.project_uid,
+            CentralEngineeringAsset.organization_unit_uid == row.organization_unit_uid,
+            CentralEngineeringAsset.canal_unit_uid == row.canal_unit_uid,
+            CentralEngineeringAsset.asset_type == definition.asset_type,
+        ).with_for_update())
+        if existing_asset is None:
+            raise OnlineEntryStateError("原工程档案已调整，请核对工程与任务范围。")
+    business_code = existing_asset.business_code if existing_asset else f"WEB-{now:%Y%m%d}-{row.entry_uid[:8].upper()}"
     asset_payload = {
         "engineering_asset_uid": asset_uid,
         "project_uid": row.project_uid,
@@ -452,14 +682,7 @@ def accept_and_import(db: Session, row: OnlineSurveyEntry, reviewer: User, notes
         "source_management_scope_uid": row.management_scope_uid,
         "project_uid": row.project_uid,
         "survey_batch_uid": row.survey_batch_uid,
-        "form": {
-            "form_code": definition.form_code,
-            "form_number": definition.form_number,
-            "form_name": definition.form_name,
-            "asset_type": definition.asset_type,
-            "version_code": "WEB-1",
-            "version_name": "Web端在线录入版",
-        },
+        "form": next(item for item in task.frozen_snapshot_json["forms"] if item["form_code"] == row.form_code),
         "record_type": "engineering",
         "organization_unit_uid": row.organization_unit_uid,
         "canal_unit_uid": row.canal_unit_uid,
@@ -475,6 +698,11 @@ def accept_and_import(db: Session, row: OnlineSurveyEntry, reviewer: User, notes
         "record_status": "completed",
         "record_data": row.form_data_json,
         "source_channel": "web_online_entry",
+        "survey_identities": {
+            "recorded_by": row.created_by_username, "recorded_by_uid": row.created_by_user_uid,
+            "modified_by": row.modified_by_username, "modified_by_uid": row.modified_by_user_uid,
+            "submitted_by": row.submitted_by_username, "submitted_by_uid": row.submitted_by_user_uid,
+        },
         "created_at": row.created_at.isoformat(),
         "updated_at": now.isoformat(),
         "revision_no": row.revision_no,
@@ -496,13 +724,16 @@ def accept_and_import(db: Session, row: OnlineSurveyEntry, reviewer: User, notes
         revision_no=row.revision_no, content_sha256=_hash(record_payload),
         payload_json=record_payload, current_submission_uid=row.entry_uid, imported_at=now,
     )
-    db.add_all([asset, record])
+    if existing_asset is None:
+        db.add(asset)
+    db.add(record)
+    standards = {str(item["item_code"]): item for item in definition.evaluation_items}
     for item in row.evaluations_json:
         payload = {
             "survey_record_uid": record_uid,
             "item_code": item.get("item_code"),
-            "category": item.get("category"),
-            "item_name": item.get("item_name"),
+            "category": standards[str(item["item_code"])]["category"],
+            "item_name": standards[str(item["item_code"])]["item_name"],
             "grade": item.get("grade"),
             "description": item.get("description"),
             "remark": item.get("remark"),
@@ -531,23 +762,3 @@ def accept_and_import(db: Session, row: OnlineSurveyEntry, reviewer: User, notes
             payload_json=payload,
             current_submission_uid=row.entry_uid,
         ))
-    row.status = "imported"
-    row.review_notes = notes
-    row.reviewed_by_user_uid = reviewer.user_uid
-    row.reviewed_by_username = reviewer.username
-    row.reviewed_at = now
-    row.imported_at = now
-    db.commit()
-
-
-def reject_entry(db: Session, row: OnlineSurveyEntry, reviewer: User, notes: str) -> None:
-    if reviewer.role != "admin" and row.created_by_user_uid == reviewer.user_uid:
-        raise SelfReviewError("不能审核本人录入的调查记录。")
-    if row.status != "submitted":
-        raise OnlineEntryStateError("只有待审核记录可以审核。")
-    row.status = "rejected"
-    row.review_notes = notes
-    row.reviewed_by_user_uid = reviewer.user_uid
-    row.reviewed_by_username = reviewer.username
-    row.reviewed_at = datetime.now().astimezone()
-    db.commit()

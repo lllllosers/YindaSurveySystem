@@ -54,6 +54,7 @@ def list_records(
     canal_unit_uid: str | None = None,
     search: str | None = None,
     visibility=None,
+    engineering_asset_uid: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[tuple[CentralSurveyRecord, CentralEngineeringAsset]], int]:
@@ -67,6 +68,8 @@ def list_records(
     )
     if visibility is not None:
         filters.append(visibility)
+    if engineering_asset_uid:
+        filters.append(CentralSurveyRecord.engineering_asset_uid == engineering_asset_uid)
     joined = (
         select(CentralSurveyRecord, CentralEngineeringAsset)
         .join(

@@ -251,8 +251,11 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
         for item in documents.records
     }
 
+    assigned_assets = frozen.get("engineering_asset_uids")
     for record in documents.records:
         uid = str(record.get("survey_record_uid") or "")
+        if assigned_assets is not None and record.get("engineering_asset_uid") not in assigned_assets:
+            _issue(issues, "RECORD_ASSET_NOT_ASSIGNED", "调查工程不在任务已分派的工程范围内。", entity_uid=uid)
         scope_uid = str(record.get("source_management_scope_uid") or "")
         source_task_uid = str(record.get("source_task_uid") or "")
         scope = scope_by_uid.get(scope_uid)

@@ -16,12 +16,14 @@ class ProjectCreate(BaseModel):
 
     managed: bool = False
     create_default_batch: bool = False
+    office_review_required: bool = False
 
 
 class ProjectUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     short_name: str | None = Field(default=None, max_length=100)
     status: ProjectStatus | None = None
+    office_review_required: bool = False
 
 
 class ProjectRead(BaseModel):
@@ -32,6 +34,7 @@ class ProjectRead(BaseModel):
     short_name: str | None
     status: ProjectStatus
     managed: bool = False
+    office_review_required: bool = False
     team_name: str | None = None
     created_at: datetime
     updated_at: datetime

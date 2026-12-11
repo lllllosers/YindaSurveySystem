@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     enable_hsts: bool = False
 
     max_result_upload_bytes: int = Field(default=2 * 1024**3, gt=0)
-    max_media_upload_bytes: int = Field(default=1024**3, gt=0)
+    max_media_upload_bytes: int = Field(default=8 * 1024**3, gt=0)
     max_task_upload_bytes: int = Field(default=512 * 1024**2, gt=0)
     max_desktop_database_upload_bytes: int = Field(default=2 * 1024**3, gt=0)
     max_api_request_bytes: int = Field(default=8 * 1024**2, gt=0)
@@ -95,8 +95,6 @@ class Settings(BaseSettings):
             for host in hosts
         ):
             raise ValueError("Production ALLOWED_HOSTS requires exact hostnames; empty and wildcards are forbidden.")
-        if self.max_api_request_bytes > self.max_media_upload_bytes or self.max_media_upload_bytes > self.max_result_upload_bytes:
-            raise ValueError("Request limits must satisfy API <= media <= result upload.")
         if self.max_zip_json_bytes > self.max_zip_single_file_bytes:
             raise ValueError("MAX_ZIP_JSON_BYTES cannot exceed MAX_ZIP_SINGLE_FILE_BYTES.")
         return self

@@ -21,6 +21,7 @@ class SurveyTaskCreate(BaseModel):
     assignee_user_uid: str | None = Field(default=None, min_length=32, max_length=32)
     assignee_username: str | None = Field(default=None, max_length=80)
     form_codes: list[str] | None = Field(default=None, min_length=1, max_length=14)
+    engineering_asset_uids: list[str] | None = Field(default=None, min_length=1, max_length=200)
     draft: bool = False
 
     @model_validator(mode="after")
@@ -95,6 +96,7 @@ class FrozenScopeRead(BaseModel):
 class SurveyTaskDetail(SurveyTaskRead):
     selected_management_scope_uids: list[str]
     form_codes: list[str] = Field(default_factory=list)
+    engineering_asset_uids: list[str] | None = None
     assignee_username: str | None = None
     frozen_scopes: list[FrozenScopeRead]
     master_data_version: str

@@ -11,20 +11,25 @@ class OnlineEntryPayload(BaseModel):
     task_uid: str = Field(min_length=32, max_length=32)
     management_scope_uid: str = Field(min_length=32, max_length=32)
     form_code: str = Field(min_length=1, max_length=80)
+    engineering_asset_uid: str | None = Field(default=None, min_length=32, max_length=32)
     form_data: dict = Field(default_factory=dict)
     evaluations: list[dict] = Field(default_factory=list)
     conclusion: dict = Field(default_factory=dict)
 
 
 class OnlineEntryUpdate(BaseModel):
+    engineering_asset_uid: str | None = Field(default=None, min_length=32, max_length=32)
     form_data: dict = Field(default_factory=dict)
     evaluations: list[dict] = Field(default_factory=list)
     conclusion: dict = Field(default_factory=dict)
+    revision_no: int | None = Field(default=None, ge=1)
 
 
 class OnlineEntryReview(BaseModel):
     decision: Literal["accept", "reject"]
     notes: str | None = Field(default=None, max_length=2000)
+    revision_no: int | None = Field(default=None, ge=1)
+    review_stage: Literal["office", "department", "team"] | None = None
 
     @model_validator(mode="after")
     def normalize(self) -> "OnlineEntryReview":
@@ -32,6 +37,23 @@ class OnlineEntryReview(BaseModel):
         if self.decision == "reject" and not self.notes:
             raise ValueError("退回时请填写修改意见")
         return self
+
+
+class EntryVersion(BaseModel):
+    entry_uid: str = Field(min_length=32, max_length=32)
+    revision_no: int = Field(ge=1)
+
+
+class ReviewVersion(EntryVersion):
+    review_stage: Literal["office", "department", "team"] | None = None
+
+
+class OnlineSubmitBatch(BaseModel):
+    entries: list[EntryVersion] = Field(min_length=1, max_length=50)
+
+
+class OnlineReviewBatch(OnlineEntryReview):
+    entries: list[ReviewVersion] = Field(min_length=1, max_length=50)
 
 
 class OnlineMediaRead(BaseModel):
@@ -44,6 +66,7 @@ class OnlineMediaRead(BaseModel):
     file_size: int
     file_sha256: str
     uploaded_at: datetime
+    entry_revision: int | None = None
 
 
 class OnlineEntryRead(BaseModel):
@@ -62,14 +85,21 @@ class OnlineEntryRead(BaseModel):
     form_code: str
     form_name: str
     asset_name: str | None
+    engineering_asset_uid: str | None
     form_data: dict
     evaluations: list[dict]
     conclusion: dict
     media: list[OnlineMediaRead]
     status: OnlineEntryStatus
     revision_no: int
+    review_stage: str | None
+    can_review: bool
+    review_history: list[dict] = Field(default_factory=list)
+    duplicate_candidates: list[dict] = Field(default_factory=list)
     review_notes: str | None
     created_by_username: str
+    modified_by_username: str | None
+    submitted_by_username: str | None
     submitted_at: datetime | None
     reviewed_by_username: str | None
     reviewed_at: datetime | None

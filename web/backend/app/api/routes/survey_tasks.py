@@ -3,13 +3,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
-from sqlalchemy import select, tuple_
+from sqlalchemy import select
 from sqlalchemy.orm import Session, object_session
 
 from app.api.dependencies.auth import require_permission
 from app.db.session import get_db
 from app.models.auth import User
-from app.models.central_record import CentralEngineeringAsset, CentralSurveyRecord
+from app.models.central_record import CentralEngineeringAsset
 from app.models.project import Project, SurveyBatch
 from app.models.survey_task import SurveyTask
 from app.schemas.survey_task import (
@@ -24,7 +24,7 @@ from app.schemas.survey_task import (
     SurveyTaskSummary,
 )
 from app.services import survey_task_service
-from app.services import business
+from app.services import business, engineering_assets
 from app.services.auth_service import get_user_by_uid
 from app.services.disk_space import InsufficientStorageError
 
@@ -228,6 +228,7 @@ def to_detail(row: SurveyTask, project: Project, batch: SurveyBatch, user: User)
         assignee_username=assignee.username if assignee else None,
         selected_management_scope_uids=[str(v) for v in row.selected_scope_uids],
         form_codes=[item["form_code"] for item in frozen.get("forms", [])],
+        engineering_asset_uids=frozen.get("engineering_asset_uids"),
         frozen_scopes=[FrozenScopeRead.model_validate(item) for item in scopes],
         master_data_version=str(frozen.get("master_data_version", "")),
         master_contract_sha256=str(frozen.get("master_contract_sha256", "")),
@@ -242,35 +243,54 @@ def get_task(task_uid: str, user: TaskReader, db: DbSession):
     return to_detail(row, project, batch, user)
 
 
+@router.post("/engineering-candidates")
+def preview_engineering_assets(payload: SurveyTaskCreate, user: TaskWriter, db: DbSession,
+                               search: str = Query(default="", max_length=120)):
+    try:
+        project, _, parent, _, _, frozen = survey_task_service.prepare_task(db, payload, user, lock=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not project.managed:
+        business.forbid()
+    query = survey_task_service.asset_candidates(project, parent, frozen)
+    if search.strip():
+        pattern = f"%{search.strip()}%"
+        query = query.where(CentralEngineeringAsset.asset_name.ilike(pattern) |
+                            CentralEngineeringAsset.business_code.ilike(pattern))
+    return [engineering_assets.brief(item) for item in db.scalars(
+        query.order_by(CentralEngineeringAsset.asset_name, CentralEngineeringAsset.id).limit(100)
+    )]
+
+
 @router.get("/{task_uid}/engineering-assets")
 def get_task_engineering_assets(
     task_uid: str, user: TaskReader, db: DbSession,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    scope_uid: str | None = None,
+    form_code: str | None = None,
+    search: str = Query(default="", max_length=120),
 ):
-    """Candidate identities for future assignment by existing engineering asset."""
+    """List existing engineering identities eligible for this task."""
     row, project, _ = require_task(db, task_uid)
     business.require_task(db, user, row)
-    if not project.managed or not (business.can_dispatch(user, row) or business.can_handle(user, row)):
+    allowed = business.can_dispatch(user, row) or business.can_handle(user, row) or user.role == "admin"
+    if (project.managed and not allowed) or (not project.managed and user.role not in {"admin", "manager"}):
         business.forbid()
-    # Match organization and canal as well as the stable scope ID. A reused
-    # scope UID alone cannot authorize an asset after master data changes.
-    scopes = [
-        (item["management_scope_uid"], item["organization_unit_uid"], item["canal_uid"])
-        for item in row.frozen_snapshot_json["management_scopes"]
-    ]
-    eligible = select(CentralSurveyRecord.engineering_asset_uid).where(
-        CentralSurveyRecord.project_uid == project.project_uid,
-        tuple_(CentralSurveyRecord.source_management_scope_uid, CentralSurveyRecord.organization_unit_uid,
-               CentralSurveyRecord.canal_unit_uid).in_(scopes),
-        CentralSurveyRecord.form_code.in_([item["form_code"] for item in row.frozen_snapshot_json["forms"]]),
-    )
-    assets = db.scalars(select(CentralEngineeringAsset).where(
-        CentralEngineeringAsset.project_uid == project.project_uid,
-        CentralEngineeringAsset.engineering_asset_uid.in_(eligible),
-    ).order_by(CentralEngineeringAsset.id).offset(offset).limit(limit))
-    return [{"engineering_asset_uid": item.engineering_asset_uid, "asset_name": item.asset_name,
-             "asset_type": item.asset_type, "business_code": item.business_code} for item in assets]
+    frozen = row.frozen_snapshot_json
+    scopes = [item for item in frozen["management_scopes"] if scope_uid is None or item["management_scope_uid"] == scope_uid]
+    forms = [item["form_code"] for item in frozen["forms"] if form_code is None or item["form_code"] == form_code]
+    query = engineering_assets.candidates(project.project_uid, scopes, forms)
+    assigned = frozen.get("engineering_asset_uids")
+    if assigned is not None:
+        query = query.where(CentralEngineeringAsset.engineering_asset_uid.in_(assigned))
+    if search.strip():
+        pattern = f"%{search.strip()}%"
+        query = query.where(CentralEngineeringAsset.asset_name.ilike(pattern) |
+                            CentralEngineeringAsset.business_code.ilike(pattern))
+    return [engineering_assets.brief(item) for item in db.scalars(
+        query.order_by(CentralEngineeringAsset.asset_name, CentralEngineeringAsset.id).offset(offset).limit(limit)
+    )]
 
 
 @router.get("/{task_uid}/download")

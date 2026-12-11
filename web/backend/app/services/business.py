@@ -14,10 +14,10 @@ BUSINESS_PERMISSIONS = {
     "center": {"projects.write", "batches.write", "business.team", "business.people", "tasks.write", "tasks.download",
                "online_entries.review", "results.read", "results.upload", "results.verify",
                "results.preflight", "results.review", "results.import", "central_records.read"},
-    "team_lead": {"business.team", "business.people", "tasks.write", "tasks.download"},
-    "team_member": {"tasks.write", "tasks.download"},
-    "department_head": {"business.people", "tasks.write", "tasks.download"},
-    "office_head": {"business.people", "tasks.download", "online_entries.write", "results.read", "results.upload"},
+    "team_lead": {"business.team", "business.people", "tasks.write", "tasks.download", "online_entries.review"},
+    "team_member": {"tasks.write", "tasks.download", "online_entries.review"},
+    "department_head": {"business.people", "tasks.write", "tasks.download", "online_entries.review"},
+    "office_head": {"business.people", "tasks.download", "online_entries.write", "online_entries.review", "results.read", "results.upload"},
     "surveyor": {"tasks.download", "online_entries.write", "results.read", "results.upload"},
     "reader": set(),
 }
@@ -61,6 +61,8 @@ def forbid() -> None:
 
 
 def project_filter(user: User):
+    if user.role == "admin":
+        return true()
     assignments = grants(user)
     managed = true() if any(g.role == "center" for g in assignments) else Project.id.in_(
         [row.project_id for row in assignments if row.project_id is not None]
@@ -82,6 +84,8 @@ def require_project_write(user: User, project: Project) -> None:
 
 
 def task_filter(user: User, project_managed, *, download: bool = False):
+    if user.role == "admin" and not download:
+        return true()
     from app.services.access_scope import office_scope
 
     legacy = project_managed.is_(False) if user.role != "participant" else false()
@@ -115,7 +119,7 @@ def task_filter(user: User, project_managed, *, download: bool = False):
 def visible_task_uids(user: User):
     return select(SurveyTask.task_uid).join(Project, Project.id == SurveyTask.project_id).where(
         task_filter(user, Project.managed),
-        or_(SurveyTask.status != "draft", SurveyTask.created_by_user_uid == user.user_uid),
+        or_(user.role == "admin", SurveyTask.status != "draft", SurveyTask.created_by_user_uid == user.user_uid),
     )
 
 
@@ -123,7 +127,7 @@ def require_task(db: Session, user: User, task: SurveyTask, *, download: bool = 
     if db.scalar(select(SurveyTask.id).join(Project, Project.id == SurveyTask.project_id).where(
         SurveyTask.id == task.id,
         task_filter(user, Project.managed, download=download),
-        or_(SurveyTask.status != "draft", SurveyTask.created_by_user_uid == user.user_uid),
+        or_(user.role == "admin" and not download, SurveyTask.status != "draft", SurveyTask.created_by_user_uid == user.user_uid),
     )) is None:
         raise HTTPException(status_code=404, detail="任务不存在或不属于当前授权范围。")
 
@@ -151,6 +155,8 @@ def legacy_result_filter(project_uid):
 
 
 def submission_filter(user: User):
+    if user.role == "admin":
+        return true()
     visible = ResultSubmission.submission_task_uid.in_(visible_task_uids(user))
     from app.services.access_scope import office_scope
 
@@ -171,6 +177,8 @@ def require_result_operation(db: Session, user: User, row: ResultSubmission, *, 
 
 
 def central_record_filter(user: User, project_uid):
+    if user.role == "admin":
+        return true()
     if is_center(user):
         return true() if user.role != "participant" else ~legacy_result_filter(project_uid)
     return legacy_result_filter(project_uid) if user.role != "participant" else false()

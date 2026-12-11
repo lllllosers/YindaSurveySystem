@@ -60,6 +60,7 @@ def create_project(db: Session, payload: ProjectCreate) -> Project:
         short_name=payload.short_name.strip() if payload.short_name else None,
         status=payload.status,
         managed=payload.managed,
+        office_review_required=payload.office_review_required if payload.managed else False,
     )
     db.add(project)
     if payload.create_default_batch:
@@ -76,6 +77,8 @@ def update_project(
     payload: ProjectUpdate,
 ) -> Project:
     values = payload.model_dump(exclude_unset=True)
+    if not project.managed:
+        values.pop("office_review_required", None)
 
     if "name" in values and values["name"] is not None:
         values["name"] = values["name"].strip()

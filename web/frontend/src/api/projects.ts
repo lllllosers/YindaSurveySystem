@@ -10,6 +10,7 @@ export interface Project {
   status: ProjectStatus;
   managed: boolean;
   team_name: string | null;
+  office_review_required: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -19,6 +20,7 @@ export interface ProjectPayload {
   short_name?: string | null;
   status: ProjectStatus;
   create_default_batch?: boolean;
+  office_review_required?: boolean;
 }
 
 export interface SurveyBatch {

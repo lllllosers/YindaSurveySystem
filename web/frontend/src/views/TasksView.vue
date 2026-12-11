@@ -9,6 +9,8 @@ import { getMasterDataSnapshot, type MasterDataSnapshot } from "../api/masterDat
 import { listProjects, listSurveyBatches, type Project, type SurveyBatch } from "../api/projects";
 import {
   transitionSurveyTask,
+  previewTaskAssets,
+  type EngineeringAsset,
   updateTaskAssignee,
   type TaskAction,
   createSurveyTask,
@@ -28,6 +30,9 @@ import { useAuthStore } from "../stores/auth";
 const auth = useAuthStore();
 const route = useRoute();
 const parentTask = ref<SurveyTaskDetail | null>(null);
+const assignExisting = ref(false);
+const taskAssets = ref<EngineeringAsset[]>([]);
+const assignedAssets = ref<string[]>([]);
 const definitions = ref<OnlineFormDefinition[]>([]);
 const loading = ref(false);
 const submitting = ref(false);
@@ -258,6 +263,8 @@ watch(
   () => [form.target_unit_type, form.target_master_key],
   () => {
     form.selected_management_scope_uids = eligibleScopes.value.map((item) => item.stable_uid);
+    assignedAssets.value = [];
+    taskAssets.value = [];
   },
 );
 
@@ -269,7 +276,15 @@ async function openCreate() {
   dialogVisible.value = true;
 }
 
+watch(() => [form.selected_management_scope_uids, form.form_codes], () => {
+  assignedAssets.value = [];
+  taskAssets.value = [];
+}, { deep: true });
+
 function resetForm() {
+  assignExisting.value = Boolean(parentTask.value?.engineering_asset_uids);
+  assignedAssets.value = [];
+  taskAssets.value = [];
   Object.assign(form, {
     project_uid: "",
     survey_batch_uid: "",
@@ -301,14 +316,29 @@ function showError(error: unknown) {
   ElMessage.error(typeof message === "string" ? message : "任务操作失败，请核对条件后重试。");
 }
 
+async function findTaskAssets(search = "") {
+  if (!form.project_uid || !form.survey_batch_uid || !form.target_master_key || !form.selected_management_scope_uids.length) {
+    taskAssets.value = [];
+    return;
+  }
+  try {
+    taskAssets.value = await previewTaskAssets({
+      ...form, task_name: form.task_name.trim() || "查询可分派工程",
+      parent_task_uid: parentTask.value?.task_uid, form_codes: form.form_codes.length ? form.form_codes : null,
+    }, search);
+  } catch (error) { showError(error); }
+}
+
 async function submit(draft = false) {
   if (!(await formRef.value?.validate())) return;
+  if (assignExisting.value && !assignedAssets.value.length) { ElMessage.warning("请选择要分派的已有工程"); return; }
   submitting.value = true;
   try {
     await createSurveyTask({ ...form, notes: form.notes || null, draft,
       parent_task_uid: parentTask.value?.task_uid,
       assignee_username: form.assignee_username.trim() || null,
       form_codes: form.form_codes.length ? form.form_codes : null,
+      engineering_asset_uids: assignExisting.value ? assignedAssets.value : null,
     });
     dialogVisible.value = false;
     ElMessage.success(draft ? "任务草稿已保存" : "任务已下发");
@@ -555,6 +585,8 @@ onMounted(loadAll);
         <template #default="scope">
           <el-button link :icon="View" @click="showDetail(scope.row)">详情</el-button>
           <el-button v-if="canDownload && !['draft', 'cancelled'].includes(scope.row.status)" link type="primary" :icon="Download" @click="doDownload(scope.row)">下载</el-button>
+          <el-button v-if="scope.row.can_handle && ['issued','downloaded','in_progress','result_received'].includes(scope.row.status)" link type="primary"
+            @click="$router.push({ path: '/online-entry', query: { task: scope.row.task_uid, new: '1' } })">录入调查</el-button>
           <el-button v-if="scope.row.can_split" link type="primary" @click="openChild(scope.row)">分派子任务</el-button>
           <el-button v-for="action in scope.row.actions as TaskAction[]" :key="action" link :type="action === 'cancel' ? 'danger' : 'primary'" @click="transition(scope.row, action)">{{ actionLabels[action] }}</el-button>
         </template>
@@ -640,6 +672,16 @@ onMounted(loadAll);
       <el-form-item label="工程类型（留空沿用全部可用类型）">
         <el-select v-model="form.form_codes" multiple filterable collapse-tags>
           <el-option v-for="item in allowedForms" :key="item.form_code" :label="item.form_name" :value="item.form_code" />
+        </el-select>
+      </el-form-item>
+      <el-form-item v-if="managed" label="调查对象">
+        <el-checkbox v-model="assignExisting" :disabled="!!parentTask?.engineering_asset_uids"
+          @change="assignExisting ? findTaskAssets() : assignedAssets = []">分派已有工程</el-checkbox>
+        <el-select v-if="assignExisting" v-model="assignedAssets" multiple filterable remote collapse-tags
+          :remote-method="findTaskAssets" @visible-change="(open: boolean) => open && findTaskAssets()"
+          placeholder="按工程名称或业务编号搜索">
+          <el-option v-for="asset in taskAssets" :key="asset.engineering_asset_uid"
+            :label="`${asset.asset_name || '未命名工程'} · ${asset.business_code || ''}`" :value="asset.engineering_asset_uid" />
         </el-select>
       </el-form-item>
       <el-form-item v-if="managed" label="指定办理账号（选填）">

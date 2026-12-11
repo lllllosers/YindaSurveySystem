@@ -20,7 +20,8 @@ from app.models.auth import User
 from app.models.business import BusinessGrant
 from app.models.result_submission import ResultSubmission
 from app.models.online_entry import OnlineSurveyEntry
-from app.services import auth_service, business
+from app.services import auth_service, business, engineering_assets
+from app.models.central_record import CentralEngineeringAsset
 from app.models.project import Project, SurveyBatch
 from app.models.survey_task import SurveyTask
 from app.schemas.survey_task import SurveyTaskCreate
@@ -376,7 +377,7 @@ def resolve_assignee(
     return user_uid
 
 
-def create_task(db: Session, payload: SurveyTaskCreate, creator: User) -> SurveyTask:
+def prepare_task(db: Session, payload: SurveyTaskCreate, creator: User, *, lock: bool):
     project = db.scalar(select(Project).where(Project.project_uid == payload.project_uid))
     batch = db.scalar(select(SurveyBatch).where(SurveyBatch.survey_batch_uid == payload.survey_batch_uid))
     if project is None:
@@ -388,7 +389,8 @@ def create_task(db: Session, payload: SurveyTaskCreate, creator: User) -> Survey
 
     parent = None
     if payload.parent_task_uid:
-        parent = db.scalar(select(SurveyTask).where(SurveyTask.task_uid == payload.parent_task_uid).with_for_update())
+        query = select(SurveyTask).where(SurveyTask.task_uid == payload.parent_task_uid)
+        parent = db.scalar(query.with_for_update() if lock else query)
         if parent is None or parent.project_id != project.id or parent.survey_batch_id != batch.id:
             raise ValueError("上级任务不属于所选项目和批次。")
         business.require_task(db, creator, parent)
@@ -422,6 +424,35 @@ def create_task(db: Session, payload: SurveyTaskCreate, creator: User) -> Survey
         business.forbid()
     if parent is not None and assignment["department_uid"] != parent.department_uid:
         raise ValueError("子任务目标不属于上级任务的管理处。")
+    return project, batch, parent, manifest, payload_files, frozen
+
+
+def asset_candidates(project: Project, parent: SurveyTask | None, frozen: dict):
+    query = engineering_assets.candidates(
+        project.project_uid, frozen["management_scopes"], [item["form_code"] for item in frozen["forms"]],
+    )
+    inherited = parent.frozen_snapshot_json.get("engineering_asset_uids") if parent else None
+    if inherited is not None:
+        query = query.where(CentralEngineeringAsset.engineering_asset_uid.in_(inherited))
+    return query
+
+
+def create_task(db: Session, payload: SurveyTaskCreate, creator: User) -> SurveyTask:
+    project, batch, parent, manifest, payload_files, frozen = prepare_task(db, payload, creator, lock=True)
+    task_uid, package_uid = manifest["task_uid"], uuid4().hex
+    inherited = parent.frozen_snapshot_json.get("engineering_asset_uids") if parent else None
+    if payload.engineering_asset_uids is not None or inherited is not None:
+        if not project.managed:
+            raise ValueError("已有工程分派适用于分级授权项目。")
+        requested = set(payload.engineering_asset_uids or inherited or [])
+        eligible = db.scalars(asset_candidates(project, parent, frozen).where(
+            CentralEngineeringAsset.engineering_asset_uid.in_(requested),
+        ))
+        selected = {asset.engineering_asset_uid for asset in eligible}
+        if not selected or (payload.engineering_asset_uids is not None and requested != selected):
+            raise ValueError("所选工程不属于任务范围、工程类型或上级已分派工程。")
+        frozen["engineering_asset_uids"] = sorted(selected)
+    assignment = frozen["task"]["assignment"]
     assignee_uid = resolve_assignee(db, project, payload.target_unit_type, assignment["organization_unit_uid"],
                                     payload.assignee_username, payload.assignee_user_uid)
     now = datetime.now().astimezone()
@@ -1380,6 +1411,16 @@ def transition_task(db: Session, row: SurveyTask, project: Project, user: User, 
         ).limit(1))
         if active_child is not None:
             raise TaskStateError("请先处理该任务的下级任务。")
+    if action in {"request_close", "close"} and project.managed:
+        open_online = db.scalar(select(OnlineSurveyEntry.id).where(
+            OnlineSurveyEntry.task_uid == row.task_uid, OnlineSurveyEntry.status != "imported",
+        ).limit(1))
+        open_packages = db.scalar(select(ResultSubmission.id).where(
+            ResultSubmission.submission_task_uid == row.task_uid,
+            ResultSubmission.status.in_({"uploaded", "inspected", "preflight_passed", "reviewing", "accepted", "conflict"}),
+        ).limit(1))
+        if open_online is not None or open_packages is not None:
+            raise TaskStateError("该任务仍有未完成录入、审核或入库的成果，不能办结。")
     if action == "cancel" and any(db.scalar(select(model.id).where(condition).limit(1)) is not None for model, condition in (
         (OnlineSurveyEntry, OnlineSurveyEntry.task_uid == row.task_uid),
         (ResultSubmission, ResultSubmission.submission_task_uid == row.task_uid),

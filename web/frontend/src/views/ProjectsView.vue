@@ -141,6 +141,7 @@ function openCreateProject() {
   projectForm.name = "";
   projectForm.short_name = "";
   projectForm.status = "active";
+  projectForm.office_review_required = false;
   projectDialogVisible.value = true;
 }
 
@@ -149,6 +150,7 @@ function openEditProject(project: Project) {
   projectForm.name = project.name;
   projectForm.short_name = project.short_name ?? "";
   projectForm.status = project.status;
+  projectForm.office_review_required = project.office_review_required;
   projectDialogVisible.value = true;
 }
 
@@ -160,6 +162,7 @@ async function saveProject() {
       name: projectForm.name.trim(),
       short_name: projectForm.short_name?.trim() || null,
       status: projectForm.status,
+      office_review_required: projectForm.office_review_required,
     };
 
     const editing = editingProjectUid.value !== null;
@@ -463,6 +466,9 @@ onMounted(() => refreshProjects());
         <el-input v-model="projectForm.name" maxlength="200" />
       </el-form-item>
       <el-form-item v-if="!editingProjectUid"><el-checkbox v-model="createDefaultBatch">同时创建默认调查批次</el-checkbox></el-form-item>
+      <el-form-item v-if="auth.user?.business_roles?.includes('center')">
+        <el-checkbox v-model="projectForm.office_review_required">启用所级内部审核（处级审核之前）</el-checkbox>
+      </el-form-item>
       <el-form-item label="项目简称">
         <el-input v-model="projectForm.short_name" maxlength="100" />
       </el-form-item>

@@ -24,6 +24,7 @@ const officeRoles: BusinessRole[] = ["office_head", "surveyor"];
 const departmentRoles: BusinessRole[] = ["team_member", "department_head"];
 const roleOptions = computed<BusinessRole[]>(() => {
   if (!projectUid.value) return auth.isAdmin ? ["center"] : [];
+  if (auth.isAdmin && !props.team) return ["team_lead", "team_member", "department_head", ...officeRoles, "reader"];
   const roles = auth.user?.business_roles ?? [];
   if (props.team) return roles.includes("center") ? ["team_lead", "team_member"] : ["team_member"];
   if (roles.includes("center") || roles.includes("team_lead")) return ["department_head", ...officeRoles, "reader"];
@@ -39,7 +40,7 @@ const unitNames = computed(() => new Map(
 ));
 const filteredRows = computed(() => rows.value.filter((row) => {
   const teamRole = ["team_lead", "team_member"].includes(row.role);
-  return props.team ? teamRole : !teamRole;
+  return props.team ? teamRole : auth.isAdmin || !teamRole;
 }));
 
 function showError(error: unknown) {

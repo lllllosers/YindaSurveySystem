@@ -41,9 +41,11 @@ class RequestBodyLimitMiddleware:
             "/api/v1/survey-tasks/handover-desktop-database",
         } or (path.startswith("/api/v1/online-entries/") and path.endswith("/media"))
 
-    def has_disk_reserve(self, incoming_bytes: int) -> bool:
+    def has_disk_reserve(self, incoming_bytes: int, *, spooled: bool = True) -> bool:
         storage = self.settings.storage_dir
-        locations = (storage if storage.exists() else self.settings.file_base, Path(tempfile.gettempdir()))
+        locations = [storage if storage.exists() else self.settings.file_base]
+        if spooled:
+            locations.append(Path(tempfile.gettempdir()))
         try:
             return all(
                 shutil.disk_usage(location).free - incoming_bytes >= self.settings.min_free_disk_bytes
@@ -59,6 +61,7 @@ class RequestBodyLimitMiddleware:
         path = scope.get("path", "")
         limit = self.limit_for(path)
         upload_path = self.is_upload_path(path)
+        spooled = not (scope.get("method") == "PUT" and path.startswith("/api/v1/online-entries/"))
         lengths = [value for key, value in scope.get("headers", []) if key.lower() == b"content-length"]
         if lengths:
             try:
@@ -72,7 +75,7 @@ class RequestBodyLimitMiddleware:
             if declared[0] > limit:
                 await JSONResponse({"detail": "Request body too large."}, status_code=413)(scope, receive, send)
                 return
-            if upload_path and not self.has_disk_reserve(declared[0]):
+            if upload_path and not self.has_disk_reserve(declared[0], spooled=spooled):
                 await JSONResponse({"detail": "Insufficient storage."}, status_code=507)(scope, receive, send)
                 return
 
@@ -89,7 +92,7 @@ class RequestBodyLimitMiddleware:
                 if received > limit:
                     blocked_status = 413
                     raise RequestTooLarge()
-                if upload_path and not self.has_disk_reserve(len(message.get("body", b""))):
+                if upload_path and not self.has_disk_reserve(len(message.get("body", b"")), spooled=spooled):
                     blocked_status = 507
                     raise UploadStorageFull()
             return message

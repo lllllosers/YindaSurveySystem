@@ -9,9 +9,12 @@ import {
   deleteOnlineEntry,
   deleteOnlineMedia,
   getOnlineFormDefinitions,
+  getOnlineEntry,
   listOnlineEntries,
   onlineMediaUrl,
   submitOnlineEntry,
+  submitOnlineBatch,
+  reviewStageLabels,
   updateOnlineEntry,
   uploadOnlineMedia,
   type FormField,
@@ -19,7 +22,7 @@ import {
   type OnlineEntryStatus,
   type OnlineFormDefinition,
 } from "../api/onlineEntries";
-import { getSurveyTask, listSurveyTasks, type FrozenScope, type SurveyTask, type SurveyTaskDetail } from "../api/surveyTasks";
+import { getSurveyTask, listSurveyTasks, listTaskAssets, type EngineeringAsset, type FrozenScope, type SurveyTask, type SurveyTaskDetail } from "../api/surveyTasks";
 import { useAuthStore } from "../stores/auth";
 
 interface EntryEvaluation {
@@ -53,6 +56,13 @@ const selectedEntry = ref<OnlineEntry | null>(null);
 const editingUid = ref("");
 const mediaInput = ref<HTMLInputElement>();
 const uploadingMedia = ref(false);
+const uploadProgress = ref(0);
+const uploadName = ref("");
+const retryUploads = new Map<string, string>();
+const picked = ref<OnlineEntry[]>([]);
+const assetOptions = ref<EngineeringAsset[]>([]);
+const assetUid = ref("");
+const taskFilter = typeof route.query.task === "string" ? route.query.task : undefined;
 const selector = reactive({ task_uid: "", management_scope_uid: "", form_code: "" });
 const formData = ref<Record<string, unknown>>({});
 const evaluations = ref<EntryEvaluation[]>([]);
@@ -66,7 +76,8 @@ const conclusion = reactive({
   department_head_signature: "",
 });
 
-const canWrite = computed(() => auth.hasPermission("online_entries.write"));
+const canWrite = computed(() => auth.hasPermission("online_entries.write") && (!auth.isAdmin ||
+  auth.user?.business_roles?.some((role) => role === "office_head" || role === "surveyor" || role === "center")));
 const activeTasks = computed(() => tasks.value.filter((item) =>
   !["draft", "pending_close", "cancelled", "closed"].includes(item.status) && (!item.managed || item.can_handle),
 ));
@@ -123,15 +134,16 @@ function selectedStandard(item: EntryEvaluation): string {
 
 async function loadAll() {
   loading.value = true;
+  picked.value = [];
   try {
     let [entryPage, taskPage, formDefinitions] = await Promise.all([
-      listOnlineEntries({ status: statusFilter.value || undefined, mine: mineOnly.value, limit: pageSize, offset: (pageNumber.value - 1) * pageSize }),
+      listOnlineEntries({ task_uid: taskFilter, status: statusFilter.value || undefined, mine: mineOnly.value, limit: pageSize, offset: (pageNumber.value - 1) * pageSize }),
       listSurveyTasks({ limit: 200 }),
       getOnlineFormDefinitions(),
     ]);
     if (pageNumber.value > 1 && entryPage.items.length === 0) {
       pageNumber.value = Math.max(1, Math.ceil(entryPage.total / pageSize));
-      entryPage = await listOnlineEntries({ status: statusFilter.value || undefined, mine: mineOnly.value, limit: pageSize, offset: (pageNumber.value - 1) * pageSize });
+      entryPage = await listOnlineEntries({ task_uid: taskFilter, status: statusFilter.value || undefined, mine: mineOnly.value, limit: pageSize, offset: (pageNumber.value - 1) * pageSize });
     }
     entries.value = entryPage.items;
     total.value = entryPage.total;
@@ -182,25 +194,60 @@ function initializeEvaluations(definition: OnlineFormDefinition) {
 
 async function openCreate() {
   editingUid.value = "";
+  assetUid.value = "";
+  assetOptions.value = [];
   selectedEntry.value = null;
   Object.assign(selector, { task_uid: "", management_scope_uid: "", form_code: "" });
   taskDetail.value = null;
   resetContent();
+  if (taskFilter) {
+    selector.task_uid = taskFilter;
+    const task = await onTaskChange();
+    if (task?.frozen_scopes.length === 1) selector.management_scope_uid = task.frozen_scopes[0].management_scope_uid;
+    if (task?.form_codes.length === 1) selector.form_code = task.form_codes[0];
+    onFormChange();
+  }
   drawerVisible.value = true;
 }
 
 async function onTaskChange() {
   selector.management_scope_uid = "";
-  taskDetail.value = selector.task_uid ? await getSurveyTask(selector.task_uid) : null;
+  selector.form_code = "";
+  assetUid.value = "";
+  assetOptions.value = [];
+  const task = selector.task_uid ? await getSurveyTask(selector.task_uid) : null;
+  taskDetail.value = task;
+  return task;
 }
 
 function onFormChange() {
+  assetUid.value = "";
   resetContent();
   if (selectedDefinition.value) initializeEvaluations(selectedDefinition.value);
+  void loadAssets();
+}
+
+async function loadAssets(search = "") {
+  const { task_uid, management_scope_uid, form_code } = selector;
+  if (!task_uid || !form_code || !management_scope_uid) { assetOptions.value = []; return; }
+  try {
+    const options = await listTaskAssets(task_uid, { scope_uid: management_scope_uid, form_code, search });
+    if (selector.task_uid === task_uid && selector.management_scope_uid === management_scope_uid && selector.form_code === form_code) {
+      assetOptions.value = options;
+    }
+  } catch (error) { ElMessage.error(errorMessage(error, "工程档案查询失败")); }
+}
+
+function chooseAsset(uid: string) {
+  const asset = assetOptions.value.find((item) => item.engineering_asset_uid === uid);
+  if (asset && selectedDefinition.value) formData.value[selectedDefinition.value.asset_name_field] = asset.asset_name;
 }
 
 async function openEdit(row: OnlineEntry) {
+  try { row = await getOnlineEntry(row.entry_uid); }
+  catch (error) { ElMessage.error(errorMessage(error, "调查记录读取失败")); return; }
   selectedEntry.value = row;
+  assetUid.value = row.engineering_asset_uid ?? "";
   editingUid.value = row.entry_uid;
   Object.assign(selector, {
     task_uid: row.task_uid,
@@ -208,6 +255,7 @@ async function openEdit(row: OnlineEntry) {
     form_code: row.form_code,
   });
   taskDetail.value = await getSurveyTask(row.task_uid);
+  await loadAssets();
   formData.value = { ...row.form_data };
   const definition = definitions.value.find((item) => item.form_code === row.form_code);
   const saved = new Map(row.evaluations.map((item) => [String(item.item_code), item]));
@@ -247,15 +295,20 @@ async function saveDraft(showMessage = true): Promise<OnlineEntry | null> {
   saving.value = true;
   try {
     const row = editingUid.value
-      ? await updateOnlineEntry(editingUid.value, contentPayload())
+      ? await updateOnlineEntry(editingUid.value, { ...contentPayload(), revision_no: selectedEntry.value!.revision_no,
+          engineering_asset_uid: assetUid.value || null })
       : await createOnlineEntry({
           task_uid: selector.task_uid,
           management_scope_uid: selector.management_scope_uid,
           form_code: selector.form_code,
+          engineering_asset_uid: assetUid.value || null,
           ...contentPayload(),
         });
     editingUid.value = row.entry_uid;
     selectedEntry.value = row;
+    if (!assetUid.value && row.asset_name && assetOptions.value.some((item) => item.asset_name === row.asset_name)) {
+      ElMessage.warning("发现同名工程，请核对是否应复用已有档案。");
+    }
     if (showMessage) ElMessage.success("草稿已保存");
     await loadAll();
     return row;
@@ -280,13 +333,24 @@ async function addSelectedMedia(event: Event) {
   const input = event.target as HTMLInputElement;
   const files = Array.from(input.files ?? []);
   input.value = "";
-  if (!files.length || !editingUid.value) return;
+  if (!files.length || !selectedEntry.value || !editingUid.value) return;
   uploadingMedia.value = true;
   let success = 0;
   for (const file of files) {
     try {
-      const item = await uploadOnlineMedia(editingUid.value, file);
-      if (selectedEntry.value) selectedEntry.value.media = [...selectedEntry.value.media, item];
+      const current = selectedEntry.value;
+      if (!current) break;
+      const retryKey = [current.entry_uid, file.name, file.size, file.lastModified].join(":");
+      const uid = retryUploads.get(retryKey) ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      retryUploads.set(retryKey, uid);
+      uploadName.value = file.name;
+      uploadProgress.value = 0;
+      const item = await uploadOnlineMedia(current, file, uid, (loaded) => {
+        uploadProgress.value = file.size ? Math.min(100, Math.round(100 * loaded / file.size)) : 0;
+      });
+      if (!current.media.some((media) => media.media_uid === item.media_uid)) current.media.push(item);
+      current.revision_no = item.entry_revision;
+      retryUploads.delete(retryKey);
       success += 1;
     } catch (error) {
       ElMessage.error(`${file.name}：${errorMessage(error, "影像上传失败")}`);
@@ -309,8 +373,9 @@ async function removeMedia(mediaUid: string) {
   if (!editingUid.value) return;
   try {
     await ElMessageBox.confirm("确认删除这个现场影像吗？", "删除影像", { type: "warning" });
-    await deleteOnlineMedia(editingUid.value, mediaUid);
-    if (selectedEntry.value) selectedEntry.value.media = selectedEntry.value.media.filter((item) => item.media_uid !== mediaUid);
+    if (!selectedEntry.value) return;
+    await deleteOnlineMedia(selectedEntry.value, mediaUid);
+    selectedEntry.value = await getOnlineEntry(editingUid.value);
     ElMessage.success("影像已删除");
     await loadAll();
   } catch (error) {
@@ -322,7 +387,7 @@ async function removeMedia(mediaUid: string) {
 async function removeDraft(row: OnlineEntry) {
   try {
     await ElMessageBox.confirm(`删除“${row.asset_name || row.form_name}”的未提交草稿及影像？`, "删除草稿", { type: "warning", confirmButtonText: "删除" });
-    await deleteOnlineEntry(row.entry_uid);
+    await deleteOnlineEntry(row);
     ElMessage.success("草稿已删除");
     await loadAll();
   } catch (error) {
@@ -365,7 +430,7 @@ async function saveAndSubmit() {
   if (!row) return;
   saving.value = true;
   try {
-    await submitOnlineEntry(row.entry_uid);
+    await submitOnlineEntry(row);
     ElMessage.success("调查记录已提交审核");
     drawerVisible.value = false;
     await loadAll();
@@ -376,12 +441,30 @@ async function saveAndSubmit() {
   }
 }
 
+async function submitSelected() {
+  if (!picked.value.length) return;
+  try {
+    const rows = [...picked.value];
+    await ElMessageBox.confirm(`提交已选择的 ${rows.length} 条调查记录？`, "分批提交", { type: "warning" });
+    const results = await submitOnlineBatch(rows);
+    const failed = results.filter((item) => !item.ok);
+    if (failed.length) ElMessage.warning(`成功 ${results.length - failed.length} 条。${failed[0].error}`);
+    else ElMessage.success(`已提交 ${results.length} 条`);
+    await loadAll();
+  } catch (error) {
+    if (error !== "cancel" && error !== "close") ElMessage.error(errorMessage(error, "分批提交失败"));
+  }
+}
+
 function openDetail(row: OnlineEntry) {
   selectedEntry.value = row;
   detailVisible.value = true;
 }
 
-onMounted(loadAll);
+onMounted(async () => {
+  await loadAll();
+  if (route.query.new === "1" && canWrite.value) await openCreate();
+});
 </script>
 
 <template>
@@ -440,7 +523,9 @@ onMounted(loadAll);
         </el-select>
       </div>
     </template>
-    <el-table v-loading="loading" :data="entries" stripe>
+    <el-button v-if="canWrite" :disabled="!picked.length" @click="submitSelected">提交已选择记录</el-button>
+    <el-table v-loading="loading" :data="entries" stripe @selection-change="picked = $event">
+      <el-table-column v-if="canWrite" type="selection" width="46" :selectable="(row: OnlineEntry) => ['draft','rejected'].includes(row.status) && row.created_by_username === auth.user?.username" />
       <el-table-column label="调查对象" min-width="220">
         <template #default="{ row }">
           <div class="task-name">{{ row.asset_name || "尚未填写名称" }}</div>
@@ -469,10 +554,10 @@ onMounted(loadAll);
         <template #default="{ row }">
           <el-button link :icon="View" @click="openDetail(row)">查看</el-button>
           <el-button
-            v-if="canWrite && ['draft', 'rejected'].includes(row.status) && (auth.isAdmin || row.created_by_username === auth.user?.username)"
+            v-if="canWrite && ['draft', 'rejected'].includes(row.status) && row.created_by_username === auth.user?.username"
             link type="primary" :icon="Edit" @click="openEdit(row)"
           >继续填写</el-button>
-          <el-button v-if="canWrite && row.status === 'draft' && (auth.isAdmin || row.created_by_username === auth.user?.username)" link type="danger" @click="removeDraft(row)">删除草稿</el-button>
+          <el-button v-if="canWrite && row.status === 'draft' && row.created_by_username === auth.user?.username" link type="danger" @click="removeDraft(row)">删除草稿</el-button>
         </template>
       </el-table-column>
       <template #empty>
@@ -511,7 +596,7 @@ onMounted(loadAll);
           </div>
           <div>
             <label>调查范围</label>
-            <el-select v-model="selector.management_scope_uid" filterable placeholder="选择渠道和分管范围" :disabled="Boolean(editingUid) || !selector.task_uid">
+            <el-select v-model="selector.management_scope_uid" filterable placeholder="选择渠道和分管范围" :disabled="Boolean(editingUid) || !selector.task_uid" @change="assetUid = ''; loadAssets()">
               <el-option v-for="item in scopes" :key="item.management_scope_uid" :label="`${item.canal_name} · ${item.organization_name} · ${rangeText(item)}`" :value="item.management_scope_uid" />
             </el-select>
           </div>
@@ -535,6 +620,15 @@ onMounted(loadAll);
       <el-empty v-if="!selectedDefinition" :description="activeTasks.length ? '请先选择调查任务、调查范围和调查表' : '建立调查任务后，即可在这里开始在线录入'" />
 
       <template v-else>
+        <el-form-item label="调查对象">
+          <el-select v-model="assetUid" filterable remote :clearable="!taskDetail?.engineering_asset_uids"
+            :remote-method="loadAssets" placeholder="留空登记新工程，或搜索已有工程名称/编号" @change="chooseAsset">
+            <el-option v-for="asset in assetOptions" :key="asset.engineering_asset_uid"
+              :label="`${asset.asset_name ?? '未命名工程'} · ${asset.business_code ?? ''}`" :value="asset.engineering_asset_uid" />
+          </el-select>
+        </el-form-item>
+        <el-alert v-if="selectedEntry?.duplicate_candidates?.length && !assetUid" type="warning" :closable="false"
+          title="发现同名工程，可在上方搜索并复用原档案。" />
         <el-alert v-if="selectedEntry?.status === 'rejected'" class="entry-review-alert" :title="`审核意见：${selectedEntry.review_notes || '请补充完善后重新提交'}`" type="warning" :closable="false" show-icon />
 
         <section v-for="section in selectedDefinition.sections" :key="section.title" class="entry-form-section">
@@ -549,7 +643,7 @@ onMounted(loadAll);
                   </el-select>
                   <el-date-picker v-else-if="fieldOf(key)?.input_type === 'month'" v-model="formData[key]" type="month" value-format="YYYY-MM" format="YYYY年MM月" placeholder="选择月份" />
                   <el-input-number v-else-if="['decimal', 'signed_decimal', 'integer'].includes(fieldOf(key)?.input_type || '')" v-model="formData[key]" :precision="fieldOf(key)?.input_type === 'integer' ? 0 : 3" :max="fieldOf(key)?.maximum ?? undefined" controls-position="right" />
-                  <el-input v-else v-model="formData[key]" clearable :placeholder="fieldOf(key)?.placeholder || '请输入'" />
+                  <el-input v-else v-model="formData[key]" :disabled="!!assetUid && key === selectedDefinition.asset_name_field" clearable :placeholder="fieldOf(key)?.placeholder || '请输入'" />
                 </div>
                 <span v-if="index < row.field_keys.length - 1" class="field-separator">{{ row.separator || "—" }}</span>
               </template>
@@ -602,12 +696,14 @@ onMounted(loadAll);
             <el-button v-if="editable" :icon="UploadFilled" :loading="uploadingMedia" @click="chooseMedia">添加照片或视频</el-button>
             <input ref="mediaInput" type="file" accept="image/*,video/*" multiple hidden @change="addSelectedMedia" />
           </div>
+          <div v-if="uploadingMedia"><span>{{ uploadName }}</span><el-progress :percentage="uploadProgress" /></div>
           <div v-if="selectedEntry?.media.length" class="entry-media-list">
             <div v-for="item in selectedEntry.media" :key="item.media_uid" class="entry-media-item">
               <span class="entry-media-kind">{{ item.media_kind === "photo" ? "照片" : "视频" }}</span>
               <div><strong>{{ item.original_filename }}</strong><small>{{ item.media_role }} · {{ formatSize(item.file_size) }}</small></div>
               <el-button link type="primary" @click="openMedia(item.media_uid)">查看</el-button>
-              <el-button v-if="editable" link type="danger" @click="removeMedia(item.media_uid)">删除</el-button>
+              <el-link :href="onlineMediaUrl(editingUid, item.media_uid, true)" type="primary">下载</el-link>
+              <el-button v-if="editable && !uploadingMedia" link type="danger" @click="removeMedia(item.media_uid)">删除</el-button>
             </div>
           </div>
           <el-empty v-else description="尚未添加现场影像（不影响保存草稿）" :image-size="54" />
@@ -640,9 +736,16 @@ onMounted(loadAll);
         <el-descriptions-item label="渠道">{{ selectedEntry.canal_name }}</el-descriptions-item>
         <el-descriptions-item label="录入人员">{{ selectedEntry.created_by_username }}</el-descriptions-item>
         <el-descriptions-item label="最近更新">{{ formatTime(selectedEntry.updated_at) }}</el-descriptions-item>
+        <el-descriptions-item label="提交人">{{ selectedEntry.submitted_by_username || '—' }}</el-descriptions-item>
+        <el-descriptions-item label="最后修改人">{{ selectedEntry.modified_by_username || selectedEntry.created_by_username }}</el-descriptions-item>
+        <el-descriptions-item v-if="selectedEntry.review_stage" label="当前审核">{{ reviewStageLabels[selectedEntry.review_stage] }}</el-descriptions-item>
         <el-descriptions-item v-if="selectedEntry.review_notes" label="审核意见" :span="2">{{ selectedEntry.review_notes }}</el-descriptions-item>
       </el-descriptions>
       <el-alert v-if="selectedEntry.status === 'imported'" class="entry-review-alert" title="该记录已审核通过并进入正式成果库，可在“正式成果库”中查询。" type="success" :closable="false" show-icon />
+      <div v-for="cycle in selectedEntry.review_history" :key="cycle.revision_no" class="entry-form-section">
+        <strong>提交版本 {{ cycle.revision_no }} · {{ cycle.submitted_by_username }}</strong>
+        <p v-for="event in cycle.decisions" :key="event.at">{{ reviewStageLabels[event.stage] }} · {{ event.actor_username }} · {{ event.decision === 'accept' ? '通过' : '退回' }} {{ event.notes }}</p>
+      </div>
       <h3 class="drawer-section-title">现场照片与视频（{{ selectedEntry.media.length }}）</h3>
       <div v-if="selectedEntry.media.length" class="entry-media-list">
         <div v-for="item in selectedEntry.media" :key="item.media_uid" class="entry-media-item">

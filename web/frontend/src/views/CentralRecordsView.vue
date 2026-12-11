@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import { useRoute } from "vue-router";
 import { Download, Search } from "@element-plus/icons-vue";
 import { ElMessage } from "element-plus";
 
@@ -16,6 +17,7 @@ import {
   type NamedCount,
 } from "../api/centralRecords";
 
+const route = useRoute();
 const loading = ref(false);
 const detailLoading = ref(false);
 const rows = ref<CentralRecord[]>([]);
@@ -32,6 +34,7 @@ const drawerVisible = ref(false);
 const exportingUid = ref("");
 
 const filters = computed(() => ({
+  engineering_asset_uid: typeof route.query.asset === 'string' ? route.query.asset : undefined,
   search: search.value || undefined,
   form_code: formCode.value || undefined,
   organization_unit_uid: organizationUid.value || undefined,
@@ -171,6 +174,7 @@ onMounted(async () => {
     <div><span>调查影像</span><strong>{{ summary?.media_count ?? "—" }}</strong></div>
   </div>
 
+  <p v-if="filters.engineering_asset_uid"><router-link to="/engineering-ledger">返回工程台账</router-link> · 当前显示所选工程的调查记录</p>
   <el-card shadow="never" class="business-card records-filter-card">
     <el-form inline @submit.prevent="applyFilters">
       <el-form-item label="关键词">

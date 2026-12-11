@@ -75,6 +75,11 @@ export const router = createRouter({
           meta: { permission: "results.read" },
         },
         {
+          path: "engineering-ledger",
+          component: () => import("../views/EngineeringLedgerView.vue"),
+          meta: { permission: "central_records.read" },
+        },
+        {
           path: "central-records",
           name: "central-records",
           component: () => import("../views/CentralRecordsView.vue"),

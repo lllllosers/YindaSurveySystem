@@ -70,7 +70,7 @@ def allowed(db: Session, actor: User, project: Project | None, role: str, unit_u
             return False
     elif unit_uid is not None:
         return False
-    if business.is_center(actor):
+    if actor.role == "admin" or business.is_center(actor):
         return True
     if role != "team_lead" and "team_lead" in business.roles(actor, project.id):
         return True

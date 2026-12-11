@@ -1,4 +1,5 @@
 import { api } from "./http";
+import type { EngineeringAsset } from "./surveyTasks";
 
 export interface CentralRecord {
   survey_record_uid: string;
@@ -48,10 +49,22 @@ export interface CentralRecordSummary {
 export interface CentralRecordFilters {
   search?: string;
   form_code?: string;
+  engineering_asset_uid?: string;
   organization_unit_uid?: string;
   canal_unit_uid?: string;
   limit?: number;
   offset?: number;
+}
+
+export interface LedgerAsset extends EngineeringAsset {
+  project_name: string | null;
+  organization_name: string | null;
+  canal_name: string | null;
+  record_count: number;
+}
+
+export async function listEngineeringLedger(params: { search: string; offset: number; limit: number }) {
+  return (await api.get<{ items: LedgerAsset[]; total: number }>("/central-records/engineering-assets", { params })).data;
 }
 
 export async function listCentralRecords(filters: CentralRecordFilters = {}) {

@@ -19,6 +19,8 @@ import { useAuthStore } from "../stores/auth";
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
+const anyPermission = (...permissions: string[]) => permissions.some((permission) => auth.hasPermission(permission));
+const canManageTeam = computed(() => auth.user?.business_roles?.some((role) => role === 'center' || role === 'team_lead'));
 
 const roleLabel = computed(() => {
   const labels = {
@@ -61,13 +63,13 @@ async function logout() {
           <el-icon><DataAnalysis /></el-icon>
           <span>工作台</span>
         </el-menu-item>
-        <el-menu-item-group>
+        <el-menu-item-group v-if="canManageTeam || anyPermission('projects.read', 'business.people', 'master_data.read')">
           <template #title><span class="menu-group-title">调查准备</span></template>
           <el-menu-item v-if="auth.hasPermission('projects.read')" index="/projects">
             <el-icon><Management /></el-icon>
             <span>项目管理</span>
           </el-menu-item>
-          <el-menu-item v-if="auth.user?.business_roles?.some(role => role === 'center' || role === 'team_lead')" index="/teams">
+          <el-menu-item v-if="canManageTeam" index="/teams">
             <el-icon><UserFilled /></el-icon><span>专班管理</span>
           </el-menu-item>
           <el-menu-item v-if="auth.hasPermission('business.people')" index="/people">
@@ -78,7 +80,7 @@ async function logout() {
             <span>单位与渠系</span>
           </el-menu-item>
         </el-menu-item-group>
-        <el-menu-item-group>
+        <el-menu-item-group v-if="anyPermission('tasks.read', 'online_entries.read')">
           <template #title><span class="menu-group-title">调查执行</span></template>
           <el-menu-item v-if="auth.hasPermission('tasks.read')" index="/tasks">
             <el-icon><Document /></el-icon>
@@ -89,7 +91,7 @@ async function logout() {
             <span>{{ auth.hasPermission("online_entries.write") ? "在线录入" : "在线记录" }}</span>
           </el-menu-item>
         </el-menu-item-group>
-        <el-menu-item-group>
+        <el-menu-item-group v-if="anyPermission('online_entries.review', 'results.read', 'central_records.read')">
           <template #title><span class="menu-group-title">成果管理</span></template>
           <el-menu-item v-if="auth.hasPermission('online_entries.review')" index="/online-reviews">
             <el-icon><Tickets /></el-icon>
@@ -98,6 +100,9 @@ async function logout() {
           <el-menu-item v-if="auth.hasPermission('results.read')" index="/results">
             <el-icon><Files /></el-icon>
             <span>{{ auth.hasPermission("results.review") ? "成果包审核" : "成果包台账" }}</span>
+          </el-menu-item>
+          <el-menu-item v-if="auth.hasPermission('central_records.read')" index="/engineering-ledger">
+            <el-icon><OfficeBuilding /></el-icon><span>工程台账</span>
           </el-menu-item>
           <el-menu-item v-if="auth.hasPermission('central_records.read')" index="/central-records">
             <el-icon><Coin /></el-icon>

@@ -11,7 +11,7 @@ import zipfile
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies.auth import require_permission
@@ -19,13 +19,14 @@ from app.db.session import get_db
 from app.models.auth import User
 from app.models.central_record import CentralEngineeringAsset, CentralSurveyMedia, CentralSurveyRecord
 from app.models.result_submission import ResultSubmission
+from app.models.project import Project
 from app.schemas.central_record import (
     CentralRecordDetail,
     CentralRecordPage,
     CentralRecordRead,
     CentralRecordSummary,
 )
-from app.services import access_scope, business, central_record_service
+from app.services import access_scope, business, central_record_service, engineering_assets
 from app.services.audit_service import AuditActor, record_event_safely
 from app.services import online_entry_service, original_form_export, result_submission_service
 from app.services.master_data_service import get_snapshot
@@ -101,6 +102,7 @@ def _query(
     search: str | None,
     limit: int,
     offset: int,
+    engineering_asset_uid: str | None = None,
 ):
     if organization_unit_uid:
         access_scope.require_office(user, organization_unit_uid)
@@ -111,6 +113,7 @@ def _query(
         form_code=form_code,
         organization_unit_uid=access_scope.office_scope(user) or organization_unit_uid,
         visibility=business.central_record_filter(user, CentralSurveyRecord.project_uid),
+        engineering_asset_uid=engineering_asset_uid,
         canal_unit_uid=canal_unit_uid,
         search=search,
         limit=limit,
@@ -134,6 +137,7 @@ def export_records(
     organization_unit_uid: str | None = None,
     canal_unit_uid: str | None = None,
     search: str | None = None,
+    engineering_asset_uid: str | None = None,
 ):
     rows, _ = _query(
         db,
@@ -146,6 +150,7 @@ def export_records(
         search=search,
         limit=100000,
         offset=0,
+        engineering_asset_uid=engineering_asset_uid,
     )
     output = io.StringIO(newline="")
     writer = csv.writer(output)
@@ -177,6 +182,7 @@ def get_records(
     organization_unit_uid: str | None = None,
     canal_unit_uid: str | None = None,
     search: str | None = None,
+    engineering_asset_uid: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ):
@@ -191,6 +197,7 @@ def get_records(
         search=search,
         limit=limit,
         offset=offset,
+        engineering_asset_uid=engineering_asset_uid,
     )
     return CentralRecordPage(
         items=[to_read(record, asset) for record, asset in rows],
@@ -198,6 +205,34 @@ def get_records(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/engineering-assets")
+def list_engineering_assets(user: RecordReader, db: DbSession, search: str = Query(default="", max_length=120),
+                            limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0)):
+    records = select(
+        CentralSurveyRecord.engineering_asset_uid, func.count().label("record_count"),
+    ).where(business.central_record_filter(user, CentralSurveyRecord.project_uid))
+    if scope := access_scope.office_scope(user):
+        records = records.where(CentralSurveyRecord.organization_unit_uid == scope)
+    counts = records.group_by(CentralSurveyRecord.engineering_asset_uid).subquery()
+    query = select(CentralEngineeringAsset, counts.c.record_count, Project.name).join(
+        counts, counts.c.engineering_asset_uid == CentralEngineeringAsset.engineering_asset_uid,
+    ).outerjoin(Project, Project.project_uid == CentralEngineeringAsset.project_uid)
+    if search.strip():
+        pattern = f"%{search.strip()}%"
+        query = query.where(CentralEngineeringAsset.asset_name.ilike(pattern) |
+                            CentralEngineeringAsset.business_code.ilike(pattern))
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    items = db.execute(query.order_by(CentralEngineeringAsset.updated_at.desc(), CentralEngineeringAsset.id)
+                       .limit(limit).offset(offset))
+    organizations, canals = _name_maps()
+    return {"total": total, "items": [
+        {**engineering_assets.brief(asset), "project_name": project_name, "record_count": count,
+         "organization_name": organizations.get(asset.organization_unit_uid),
+         "canal_name": canals.get(asset.canal_unit_uid)}
+        for asset, count, project_name in items
+    ]}
 
 
 @router.get("/{survey_record_uid}", response_model=CentralRecordDetail)

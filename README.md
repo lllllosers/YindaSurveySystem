@@ -16,4 +16,4 @@
 
 两个 Windows 稀疏检出分别用于 Desktop 与 Web，使用各自的 Python 环境。Desktop 通过 `desktop\启动引大调查系统.bat` 启动。Web 从仓库根运行 `web\run_dev.bat --check-only` 预检，再运行 `web\run_dev.bat`。在仓库根用对应解释器执行 `run_tests.py desktop`、`run_tests.py shared` 或 `run_tests.py web`。Web 后端测试使用独立测试 PostgreSQL。环境、构建和运维命令以对应的产品 README 为准。
 
-Web 核心业务首批开发与本机体验见 [Web README](web/README.md#b05-a-本机业务体验)。构建输入、交付物、测试环境和临时文件的保留口径见[构建输入与产物管理](docs/architecture/BUILD_INPUTS.md)。
+Web 核心业务的本机录入与审核体验见 [Web README](web/README.md#b05-b-录入与审核体验)。构建输入、交付物、测试环境和临时文件的保留口径见[构建输入与产物管理](docs/architecture/BUILD_INPUTS.md)。
