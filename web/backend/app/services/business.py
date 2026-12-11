@@ -14,7 +14,8 @@ BUSINESS_PERMISSIONS = {
     "center": {"projects.write", "batches.write", "business.team", "business.people", "tasks.write", "tasks.download",
                "online_entries.review", "results.read", "results.upload", "results.verify",
                "results.preflight", "results.review", "results.import", "central_records.read"},
-    "team_lead": {"business.team", "business.people", "tasks.write", "tasks.download", "online_entries.review"},
+    "team_lead": {"business.team", "business.people", "tasks.write", "tasks.download", "online_entries.review",
+                  "central_records.read"},
     "team_member": {"tasks.write", "tasks.download", "online_entries.review"},
     "department_head": {"business.people", "tasks.write", "tasks.download", "online_entries.review"},
     "office_head": {"business.people", "tasks.download", "online_entries.write", "online_entries.review", "results.read", "results.upload"},
@@ -181,4 +182,8 @@ def central_record_filter(user: User, project_uid):
         return true()
     if is_center(user):
         return true() if user.role != "participant" else ~legacy_result_filter(project_uid)
-    return legacy_result_filter(project_uid) if user.role != "participant" else false()
+    managed_project_ids = [row.project_id for row in grants(user) if row.role == "team_lead"]
+    managed = select(Project.id).where(
+        Project.project_uid == project_uid, Project.managed.is_(True), Project.id.in_(managed_project_ids),
+    ).exists()
+    return or_(legacy_result_filter(project_uid), managed) if user.role != "participant" else managed

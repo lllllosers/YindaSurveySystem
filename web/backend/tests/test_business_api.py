@@ -244,6 +244,11 @@ def test_project_grants_subdivision_and_explicit_close(tmp_path: Path):
         records = clients["admin"].get(API + "/central-records", params={"engineering_asset_uid": asset_uid}).json()
         assert records["total"] == 2
         assert clients["admin"].get(API + f"/central-records/{formal_uid}/media/{media['media_uid']}").content == blob
+        assert clients["team"].get(API + f"/central-records/{formal_uid}").status_code == 403
+        grant("center", "team", "team_lead")
+        lead_ledger = clients["team"].get(API + "/central-records/engineering-assets", params={"search": first["asset_name"]})
+        assert lead_ledger.status_code == 200, lead_ledger.text
+        assert lead_ledger.json()["items"][0]["record_count"] == 2
 
         assert post("surveyor", f"/survey-tasks/{child_uid}/request_close")["status"] == "pending_close"
         post("surveyor", f"/survey-tasks/{child_uid}/close", expected=409)
