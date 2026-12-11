@@ -21,7 +21,7 @@ from app.schemas.online_entry import (
     OnlineFormDefinitionRead,
     OnlineMediaRead,
 )
-from app.services import access_scope, online_entry_service
+from app.services import access_scope, business, online_entry_service
 from app.services.disk_space import InsufficientStorageError
 
 
@@ -95,6 +95,22 @@ def require_entry_for_update(db: Session, entry_uid: str) -> OnlineSurveyEntry:
     return row
 
 
+def require_entry_access(db: Session, row: OnlineSurveyEntry, user: User, *, write: bool = False, review: bool = False) -> None:
+    task, project, _ = _context(db, row)
+    business.require_task(db, user, task)
+    if project.managed:
+        if review and not business.is_center(user):
+            business.forbid()
+        if write:
+            db.refresh(task, with_for_update=True)
+            if not business.can_handle(user, task) or task.status in {"draft", "pending_close", "closed", "cancelled"}:
+                business.forbid()
+    else:
+        access_scope.require_office(user, row.organization_unit_uid)
+        if (write and user.role not in {"admin", "manager"}) or (review and user.role not in {"admin", "manager", "reviewer"}):
+            business.forbid()
+
+
 def require_owner(row: OnlineSurveyEntry, user: User) -> None:
     if user.role != "admin" and row.created_by_user_uid != user.user_uid:
         raise HTTPException(status_code=403, detail="只能修改本人创建的调查记录。")
@@ -120,12 +136,14 @@ def get_entries(
         status=status_filter,
         task_uid=task_uid,
         creator_uid=current_user.user_uid if mine else None,
-        office_scope_uid=access_scope.office_scope(current_user),
+        visible_task_uids=business.visible_task_uids(current_user),
         limit=limit,
         offset=offset,
     )
     summary = {status: 0 for status in ("draft", "submitted", "accepted", "rejected", "imported")}
-    summary_query = select(OnlineSurveyEntry.status, func.count()).group_by(OnlineSurveyEntry.status)
+    summary_query = select(OnlineSurveyEntry.status, func.count()).where(
+        OnlineSurveyEntry.task_uid.in_(business.visible_task_uids(current_user))
+    ).group_by(OnlineSurveyEntry.status)
     if mine:
         summary_query = summary_query.where(OnlineSurveyEntry.created_by_user_uid == current_user.user_uid)
     if access_scope.office_scope(current_user):
@@ -155,13 +173,14 @@ def post_entry(payload: OnlineEntryPayload, request: Request, creator: EntryWrit
 @router.get("/{entry_uid}", response_model=OnlineEntryRead)
 def get_entry(entry_uid: str, user: EntryReader, db: DbSession):
     row = require_entry(db, entry_uid)
-    access_scope.require_office(user, row.organization_unit_uid)
+    require_entry_access(db, row, user)
     return to_read(row, *_context(db, row))
 
 
 @router.delete("/{entry_uid}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_entry(entry_uid: str, request: Request, user: EntryWriter, db: DbSession):
     row = require_entry_for_update(db, entry_uid)
+    require_entry_access(db, row, user, write=True)
     require_owner(row, user)
     try:
         online_entry_service.delete_draft(db, row)
@@ -184,6 +203,7 @@ async def upload_entry_media(
     notes: str | None = Form(default=None),
 ):
     row = require_entry_for_update(db, entry_uid)
+    require_entry_access(db, row, user, write=True)
     require_owner(row, user)
     try:
         item = await online_entry_service.add_media(
@@ -215,7 +235,7 @@ async def upload_entry_media(
 @router.get("/{entry_uid}/media/{media_uid}")
 def download_entry_media(entry_uid: str, media_uid: str, user: EntryReader, db: DbSession):
     row = require_entry(db, entry_uid)
-    access_scope.require_office(user, row.organization_unit_uid)
+    require_entry_access(db, row, user)
     item = next(
         (value for value in (row.media_json or []) if value.get("media_uid") == media_uid),
         None,
@@ -244,6 +264,7 @@ def delete_entry_media(
     db: DbSession,
 ):
     row = require_entry_for_update(db, entry_uid)
+    require_entry_access(db, row, user, write=True)
     require_owner(row, user)
     try:
         online_entry_service.remove_media(db, row, media_uid)
@@ -260,6 +281,7 @@ def put_entry(
     entry_uid: str, payload: OnlineEntryUpdate, request: Request, user: EntryWriter, db: DbSession
 ):
     row = require_entry_for_update(db, entry_uid)
+    require_entry_access(db, row, user, write=True)
     require_owner(row, user)
     try:
         online_entry_service.update_entry(db, row, payload)
@@ -273,6 +295,7 @@ def put_entry(
 @router.post("/{entry_uid}/submit", response_model=OnlineEntryRead)
 def submit_entry(entry_uid: str, request: Request, user: EntryWriter, db: DbSession):
     row = require_entry_for_update(db, entry_uid)
+    require_entry_access(db, row, user, write=True)
     require_owner(row, user)
     try:
         online_entry_service.submit_entry(db, row)
@@ -290,7 +313,7 @@ def review_entry(
     entry_uid: str, payload: OnlineEntryReview, request: Request, reviewer: EntryReviewer, db: DbSession
 ):
     row = require_entry_for_update(db, entry_uid)
-    access_scope.require_office(reviewer, row.organization_unit_uid)
+    require_entry_access(db, row, reviewer, review=True)
     try:
         if payload.decision == "accept":
             online_entry_service.accept_and_import(db, row, reviewer, payload.notes)

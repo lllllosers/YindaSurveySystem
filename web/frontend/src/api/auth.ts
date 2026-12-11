@@ -4,7 +4,8 @@ export type UserRole =
   | "admin"
   | "manager"
   | "reviewer"
-  | "viewer";
+  | "viewer"
+  | "participant";
 
 export interface CurrentUser {
   user_uid: string;
@@ -16,6 +17,7 @@ export interface CurrentUser {
   last_login_at: string | null;
   created_at: string;
   permissions: string[];
+  business_roles?: import("./business").BusinessRole[];
 }
 
 export interface UserRecord {

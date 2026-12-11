@@ -10,7 +10,7 @@ from app.services.auth_service import (
     get_session_by_token,
     verify_csrf_token,
 )
-from app.services.security import has_permission
+from app.services import business
 
 
 SESSION_COOKIE_NAME = "yd_session"
@@ -74,10 +74,8 @@ def require_permission(
             Depends(get_auth_context),
         ],
     ) -> User:
-        if not has_permission(
-            context.user.role,
-            permission,
-        ):
+        permissions = business.permissions(context.user, business.grants(context.user))
+        if "*" not in permissions and permission not in permissions:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Permission denied.",

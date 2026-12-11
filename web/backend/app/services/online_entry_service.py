@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.auth import User
+from app.services import business
 from app.models.central_record import CentralEngineeringAsset, CentralInspectionResult, CentralSurveyMedia, CentralSurveyRecord
 from app.models.online_entry import OnlineSurveyEntry
 from app.models.project import Project, SurveyBatch
@@ -93,17 +94,18 @@ def form_definitions() -> list[dict]:
     return result
 
 
-def _task_context(db: Session, task_uid: str, scope_uid: str, form_code: str):
-    result = db.execute(
+def _task_context(db: Session, task_uid: str, scope_uid: str, form_code: str, *, lock: bool = False):
+    query = (
         select(SurveyTask, Project, SurveyBatch)
         .join(Project, Project.id == SurveyTask.project_id)
         .join(SurveyBatch, SurveyBatch.id == SurveyTask.survey_batch_id)
         .where(SurveyTask.task_uid == task_uid)
-    ).one_or_none()
+    )
+    result = db.execute(query.with_for_update(of=SurveyTask) if lock else query).one_or_none()
     if result is None:
         raise ValueError("所选调查任务不存在。")
     task, project, batch = result
-    if task.status in {"cancelled", "closed"}:
+    if task.status in {"draft", "pending_close", "cancelled", "closed"}:
         raise ValueError("该调查任务已结束，不能继续录入。")
     frozen = task.frozen_snapshot_json if isinstance(task.frozen_snapshot_json, dict) else {}
     scopes = frozen.get("management_scopes") if isinstance(frozen.get("management_scopes"), list) else []
@@ -129,8 +131,15 @@ def _asset_name(definition, form_data: dict) -> str | None:
 
 def create_entry(db: Session, payload: OnlineEntryPayload, creator: User) -> OnlineSurveyEntry:
     task, project, batch, scope, definition = _task_context(
-        db, payload.task_uid, payload.management_scope_uid, payload.form_code
+        db, payload.task_uid, payload.management_scope_uid, payload.form_code, lock=True
     )
+    business.require_task(db, creator, task)
+    if project.managed and (task.target_unit_type != "water_office" or not business.can_handle(creator, task)):
+        business.forbid()
+    if not project.managed and creator.role not in {"admin", "manager"}:
+        business.forbid()
+    if project.managed and task.status in {"issued", "downloaded"}:
+        task.status = "in_progress"
     row = OnlineSurveyEntry(
         task_uid=task.task_uid,
         project_uid=project.project_uid,
@@ -374,7 +383,7 @@ def submit_entry(db: Session, row: OnlineSurveyEntry) -> OnlineSurveyEntry:
 
 def list_entries(
     db: Session, *, status: str | None, task_uid: str | None, creator_uid: str | None,
-    limit: int, offset: int, office_scope_uid: str | None = None,
+    limit: int, offset: int, office_scope_uid: str | None = None, visible_task_uids=None,
 ) -> tuple[list[tuple[OnlineSurveyEntry, SurveyTask, Project, SurveyBatch]], int]:
     base = (
         select(OnlineSurveyEntry, SurveyTask, Project, SurveyBatch)
@@ -385,6 +394,7 @@ def list_entries(
     )
     count_stmt = select(func.count()).select_from(OnlineSurveyEntry)
     for condition in (
+        OnlineSurveyEntry.task_uid.in_(visible_task_uids) if visible_task_uids is not None else None,
         OnlineSurveyEntry.status == status if status else None,
         OnlineSurveyEntry.task_uid == task_uid if task_uid else None,
         OnlineSurveyEntry.created_by_user_uid == creator_uid if creator_uid else None,

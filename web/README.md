@@ -11,6 +11,30 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 - 后端回归从仓库根执行 `run_tests.py web`。全量回归包含 Qt 控制台测试，使用同时安装后端测试和控制台依赖的解释器，例如现有 `web/build/console-native-venv/Scripts/python.exe`。显式配置隔离 PostgreSQL。前端在 `web/frontend` 执行 `npm test` 和 `npm run build`。
 - 源码依赖 `shared/` 和 `templates/excel/`。任务和成果仍按双端兼容协议交换，保留 Desktop 历史任务与成果接续。
 
+### B05-A 本机业务体验
+
+功能分支 `feat/web-core-business` 使用迁移 `20261211_0215` 增加项目专班、分级授权和任务办理状态。管理员在「中心权限」授予中心分管领导角色。中心领导建立项目及专班并配置重要权限，处、所负责人在各自项目和单位范围内管理下级人员。通过注册审核的用户可启用为调查业务账号，再分配项目角色。
+
+本机体验使用专用模拟库 `yinda_b05a_demo` 及本地忽略配置 `web/.runtime/b05a.env`。如果开发服务已经运行，可直接打开 [本机 Web 页面](http://127.0.0.1:8848)。需要重新启动时，从 Web 检出根目录运行：
+
+```powershell
+$env:YINDA_CONFIG_FILE = (Resolve-Path web/.runtime/b05a.env).Path
+web\run_dev.bat
+```
+
+配置使用现有隔离 PostgreSQL 实例的本机端口 `55440` 和独立 `DATA_ROOT`。需要重新准备模拟数据时，先升级专用模拟库，再从 `web/backend` 用后端 venv 执行 `python -m app.cli.seed_b05a_demo`。脚本使用环境变量 `YINDA_B05A_DEMO_PASSWORD` 设置新建模拟账号的密码。
+
+| 模拟账户 | 体验操作 |
+| --- | --- |
+| `b05a_admin` | 管理中心权限和账号 |
+| `b05a_center` | 新建项目和默认批次，建立专班并配置重要权限，办理成果接收 |
+| `b05a_lead` / `b05a_member` | 管理专班、下发处级任务；组长账号预置待下发草稿 |
+| `b05a_dept` | 从「演示 · 待分派处级任务」分派所级子任务，确认所级办结 |
+| `b05a_office` / `b05a_surveyor` | 接收所级任务，在线录入或下载 Desktop 任务包，开始办理并申请办结 |
+| `b05a_outside` / `b05a_reader` | 检查其他水管所的任务隔离及项目只读权限 |
+
+子任务沿用项目、批次和任务来源身份，并继承父任务冻结的单位、渠道、范围和调查表。任务详情可调整指定办理账号，操作记录保留调整前后的身份。成果可分批提交和入库，任务办结由发出任务的上级确认。既有项目和 Desktop 历史任务继续通过原有入口办理。旧工程按任务冻结范围提供候选 UID 查询 `GET /api/v1/survey-tasks/{task_uid}/engineering-assets`，按工程分派界面留待后续。
+
 ## Windows 试用交付和运维
 
 当前试用交付为 [`web-v0.9.2`](https://github.com/lllllosers/YindaSurveySystem/tree/web-v0.9.2)，支持从 v0.9.0 直接升级和全新安装。2026-12-07，本机及甲方升级、甲方本办公室和跨办公室访问均通过模拟数据试用验收，正式生产需另行放行。`web-v0.9.0` 为历史试用版。`web-v0.9.1` 已撤回并停止分发，原包与故障记录归档保留。[试用指南](../docs/web/USER_TRIAL_GUIDE.md) · [交付资产及验收证据](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#05-a3-v092-试用验收及阶段收口)
@@ -37,6 +61,7 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 | 04 | 控制台专项完成。03-C 综合实机通过全新安装、本机及局域网访问、备份恢复、A→B→C 升级与重启自启。DEF-005 已关闭。 |
 | 05-A | v0.9.2 试用验收已收口。网络异常人工模拟由负责人豁免，技术证据继续保留。 |
 | G04 | 双端集成验证收口。管理员冻结备份与恢复实机验证列入 v0.9.3 待办。[G04 验证记录](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#g04-双端集成验证收口) |
+| 05-1-B05-A | Web 核心业务首批开发，待负责人本机模拟体验。完整成果审核联动和历史数据接续按后续批次实施。 |
 | 05-3 | v0.9.3 拟进行大文件与多媒体成果适配，实施范围待专项确定。[后续候选需求](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#后续版本候选需求) |
 | 06 | 正式生产验收与负责人放行。 |
 

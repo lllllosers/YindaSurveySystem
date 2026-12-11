@@ -14,7 +14,7 @@ from app.models.project import Project, SurveyBatch
 from app.models.result_submission import ResultSubmission
 from app.models.survey_task import SurveyTask
 from app.services.master_data_service import get_snapshot
-from app.services import access_scope
+from app.services import access_scope, business
 
 
 router = APIRouter(tags=["System"])
@@ -62,11 +62,9 @@ def production_health(request: Request) -> dict[str, str]:
 @router.get("/overview")
 def overview(user: OverviewReader, db: DbSession) -> dict:
     scope = access_scope.office_scope(user)
-    package_scope = select(SurveyTask.id).where(
-        SurveyTask.task_uid == ResultSubmission.submission_task_uid,
-        SurveyTask.target_unit_type == "water_office",
-        SurveyTask.organization_unit_uid == scope,
-    ).exists() if scope else None
+    package_scope = business.submission_filter(user)
+    task_scope = business.visible_task_uids(user)
+    project_scope = select(Project.id).where(business.project_filter(user))
     snapshot = get_snapshot()
     master_data = snapshot.summary
     active_scope_canal_keys = {
@@ -87,7 +85,7 @@ def overview(user: OverviewReader, db: DbSession) -> dict:
             select(func.count())
             .select_from(ResultSubmission)
             .where(ResultSubmission.status.in_(("preflight_passed", "reviewing")))
-            .where(package_scope if package_scope is not None else True)
+            .where(package_scope)
         ) or 0
     )
     pending_online_review_count = int(
@@ -95,7 +93,7 @@ def overview(user: OverviewReader, db: DbSession) -> dict:
             select(func.count())
             .select_from(OnlineSurveyEntry)
             .where(OnlineSurveyEntry.status == "submitted")
-            .where(OnlineSurveyEntry.organization_unit_uid == scope if scope else True)
+            .where(OnlineSurveyEntry.task_uid.in_(task_scope))
         ) or 0
     )
     pending_user_count = 0
@@ -114,25 +112,25 @@ def overview(user: OverviewReader, db: DbSession) -> dict:
         "task_protocol": ".ydtask V3",
         "result_protocol": ".ydresult 2.2",
         "project_count": int(
-            db.scalar(select(func.count()).select_from(Project).where(Project.id.in_(access_scope.visible_project_ids(scope)) if scope else True)) or 0
+            db.scalar(select(func.count()).select_from(Project).where(business.project_filter(user))) or 0
         ),
         "active_batch_count": int(
             db.scalar(
                 select(func.count())
                 .select_from(SurveyBatch)
-                .where(SurveyBatch.status == "active")
+                .where(SurveyBatch.status == "active", SurveyBatch.project_id.in_(project_scope))
                 .where(SurveyBatch.id.in_(access_scope.visible_batch_ids(scope)) if scope else True)
             )
             or 0
         ),
         "result_submission_count": int(
-            db.scalar(select(func.count()).select_from(ResultSubmission).where(package_scope if package_scope is not None else True)) or 0
+            db.scalar(select(func.count()).select_from(ResultSubmission).where(package_scope)) or 0
         ),
         "survey_task_count": int(
-            db.scalar(select(func.count()).select_from(SurveyTask).where(SurveyTask.target_unit_type == "water_office", SurveyTask.organization_unit_uid == scope) if scope else select(func.count()).select_from(SurveyTask)) or 0
+            db.scalar(select(func.count()).select_from(SurveyTask).where(SurveyTask.task_uid.in_(task_scope))) or 0
         ),
         "central_record_count": int(
-            db.scalar(select(func.count()).select_from(CentralSurveyRecord).where(CentralSurveyRecord.organization_unit_uid == scope if scope else True)) or 0
+            db.scalar(select(func.count()).select_from(CentralSurveyRecord).where(CentralSurveyRecord.organization_unit_uid == scope if scope else True, business.central_record_filter(user, CentralSurveyRecord.project_uid))) or 0
         ),
         "pending_review_count": pending_package_review_count + pending_online_review_count,
         "pending_package_review_count": pending_package_review_count,
@@ -142,7 +140,7 @@ def overview(user: OverviewReader, db: DbSession) -> dict:
             db.scalar(
                 select(func.count())
                 .select_from(User)
-                .where(User.is_active.is_(True))
+                .where(User.is_active.is_(True), user.role == "admin")
             )
             or 0
         ),

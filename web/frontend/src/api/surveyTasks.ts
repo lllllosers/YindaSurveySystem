@@ -2,7 +2,8 @@ import { api } from "./http";
 
 
 export type TaskTargetType = "department" | "water_office";
-export type TaskStatus = "issued" | "downloaded" | "result_received" | "closed" | "cancelled";
+export type TaskStatus = "draft" | "issued" | "downloaded" | "in_progress" | "result_received" | "pending_close" | "closed" | "cancelled";
+export type TaskAction = "issue" | "start" | "request_close" | "return" | "close" | "cancel";
 
 export interface SurveyTask {
   task_uid: string;
@@ -22,6 +23,12 @@ export interface SurveyTask {
   parent_task_uid: string | null;
   root_task_uid: string;
   task_depth: number;
+  managed: boolean;
+  assignee_user_uid: string | null;
+  can_split: boolean;
+  can_handle: boolean;
+  can_reassign: boolean;
+  actions: TaskAction[];
   selected_scope_count: number;
   reference_canal_count: number;
   reference_organization_count: number;
@@ -53,6 +60,8 @@ export interface FrozenScope {
 export interface SurveyTaskDetail extends SurveyTask {
   selected_management_scope_uids: string[];
   frozen_scopes: FrozenScope[];
+  form_codes: string[];
+  assignee_username: string | null;
   master_data_version: string;
   master_contract_sha256: string;
   form_contract_version: string;
@@ -66,6 +75,10 @@ export interface SurveyTaskPayload {
   target_unit_type: TaskTargetType;
   target_master_key: string;
   selected_management_scope_uids: string[];
+  parent_task_uid?: string | null;
+  assignee_username?: string | null;
+  form_codes?: string[] | null;
+  draft?: boolean;
 }
 
 export interface SurveyTaskPage {
@@ -78,6 +91,9 @@ export interface SurveyTaskPage {
 
 export interface SurveyTaskSummary {
   total: number;
+  draft: number;
+  in_progress: number;
+  pending_close: number;
   issued: number;
   downloaded: number;
   result_received: number;
@@ -141,8 +157,12 @@ export async function handoverDesktopDatabase(file: File): Promise<DesktopDataba
   return response.data;
 }
 
-export async function cancelSurveyTask(taskUid: string): Promise<SurveyTask> {
-  const response = await api.post<SurveyTask>(`/survey-tasks/${taskUid}/cancel`);
+export async function updateTaskAssignee(taskUid: string, username: string | null): Promise<SurveyTaskDetail> {
+  return (await api.patch(`/survey-tasks/${taskUid}/assignee`, { username })).data;
+}
+
+export async function transitionSurveyTask(taskUid: string, action: TaskAction): Promise<SurveyTask> {
+  const response = await api.post<SurveyTask>(`/survey-tasks/${taskUid}/${action}`);
   return response.data;
 }
 

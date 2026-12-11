@@ -97,6 +97,7 @@ def make_formal_result_package(
     media_count: int = 0,
     media_uid_length: int = 36,
     source_task_uids: tuple[str, ...] | None = None,
+    asset_suffix: str = "",
 ) -> tuple[bytes, str, str]:
     source_task_uids = source_task_uids or (task_uid,)
     single_source_task_uid = source_task_uids[0] if len(source_task_uids) == 1 else None
@@ -108,11 +109,11 @@ def make_formal_result_package(
     asset = {
         "engineering_asset_uid": asset_uid,
         "project_uid": project_uid,
-        "asset_name": "自动化测试防渗渠段",
+        "asset_name": f"自动化测试防渗渠段{asset_suffix}",
         "asset_type": "lined_channel_section",
         "organization_unit_uid": scope["organization_unit_uid"],
         "canal_unit_uid": scope["canal_uid"],
-        "business_code": "TEST-001",
+        "business_code": f"TEST-001{asset_suffix}",
         "code_scheme_version": "V1",
         "single_stake_text": None,
         "single_stake_value": None,
@@ -146,7 +147,7 @@ def make_formal_result_package(
         "organization_unit_uid": scope["organization_unit_uid"],
         "canal_unit_uid": scope["canal_uid"],
         "engineering_asset_uid": asset_uid,
-        "business_code": "TEST-001",
+        "business_code": f"TEST-001{asset_suffix}",
         "survey_date": "2026-09-25",
         "overall_grade": "良好",
         "survey_comment": "自动化测试",
@@ -350,7 +351,10 @@ def test_formal_result_preflight_review_import_and_query() -> None:
 
         task_detail = client.get(f"/api/v1/survey-tasks/{task_uid}")
         assert task_detail.status_code == 200
-        assert task_detail.json()["status"] == "closed"
+        assert task_detail.json()["status"] == "result_received"
+        close_task = client.post(f"/api/v1/survey-tasks/{task_uid}/close", headers={"X-CSRF-Token": csrf})
+        assert close_task.status_code == 200, close_task.text
+        assert close_task.json()["status"] == "closed"
     finally:
         cleanup_workflow(submission_uid, task_uid, record_uid, asset_uid)
         if batch_uid:
@@ -513,7 +517,7 @@ def test_formal_ten_records_twenty_five_media(formal_media_submission, uid_lengt
             for field in ("package_path", "file_sha256", "file_size", "survey_record_uid"):
                 assert getattr(saved, field) == item[field]
             assert saved.payload_json == item
-        assert db.scalar(select(SurveyTask).where(SurveyTask.task_uid == task_uid)).status == "closed"
+        assert db.scalar(select(SurveyTask).where(SurveyTask.task_uid == task_uid)).status == "result_received"
     duplicate = client.post(f"/api/v1/result-submissions/{uid}/import", headers=headers)
     assert duplicate.status_code == 409, duplicate.text
     assert_formal_counts(uid, (10, 10, 10, 25))
@@ -521,7 +525,7 @@ def test_formal_ten_records_twenty_five_media(formal_media_submission, uid_lengt
 
 
 @pytest.mark.parametrize("table", ["central_engineering_assets", "central_survey_records",
-                                  "central_inspection_results", "central_survey_media", "survey_tasks"])
+                                  "central_inspection_results", "central_survey_media", "result_submissions"])
 def test_formal_database_failure_rolls_back_and_retries(formal_media_submission, table):
     client, csrf, task_uid, upload = formal_media_submission
     uid, _ = upload()
@@ -529,10 +533,10 @@ def test_formal_database_failure_rolls_back_and_retries(formal_media_submission,
     headers = {"X-CSRF-Token": csrf}
 
     def fail_in_postgres(conn, cursor, statement, parameters, context, executemany):
-        verb = "UPDATE" if table == "survey_tasks" else "INSERT INTO"
+        verb = "UPDATE" if table == "result_submissions" else "INSERT INTO"
         if statement.startswith(f"{verb} {table} "):
             # Real PostgreSQL error inside the import transaction, not a mock
-            # commit. The media/task cases also exercise late flush failures.
+            # commit. The media and submission status changes also participate.
             cursor.execute("SELECT 1 / 0")
 
     event.listen(engine, "before_cursor_execute", fail_in_postgres)
@@ -647,6 +651,6 @@ def test_import_500_may_follow_a_successful_commit(formal_media_submission, monk
     assert "private SQL" not in response.text
     assert "traceback" not in response.text
     assert client.get(f"/api/v1/result-submissions/{uid}").json()["status"] == "imported"
-    assert client.get(f"/api/v1/survey-tasks/{task_uid}").json()["status"] == "closed"
+    assert client.get(f"/api/v1/survey-tasks/{task_uid}").json()["status"] == "result_received"
     assert_formal_counts(uid, (10, 10, 10, 25))
     assert client.post(f"/api/v1/result-submissions/{uid}/import", headers=headers).status_code == 409

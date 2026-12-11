@@ -36,7 +36,7 @@ from app.services import result_submission_service
 from app.services.disk_space import InsufficientStorageError
 from app.services import result_verification_service
 from app.services import result_workflow_service
-from app.services import access_scope
+from app.services import access_scope, business
 
 
 router = APIRouter(
@@ -245,7 +245,7 @@ def get_submissions(
         project_uid=project_uid,
         survey_batch_uid=survey_batch_uid,
         keyword=keyword,
-        office_scope_uid=access_scope.office_scope(user),
+        visibility=business.submission_filter(user),
         limit=limit,
         offset=offset,
     )
@@ -333,8 +333,10 @@ def get_submission(
 
 
 @router.delete("/{submission_uid}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_submission(submission_uid: str, request: Request, _: ResultDeleter, db: DbSession):
+def delete_submission(submission_uid: str, request: Request, user: ResultDeleter, db: DbSession):
     row = locked_submission(db, submission_uid)
+    access_scope.require_submission(db, user, row)
+    business.require_result_operation(db, user, row, legacy_roles={"admin"})
     try:
         result_submission_service.delete_unprocessed_submission(db, row)
     except result_submission_service.SubmissionDeleteError as exc:
@@ -364,6 +366,7 @@ def verify_submission(
             detail="Submission not found.",
         )
     access_scope.require_submission(db, user, row)
+    business.require_result_operation(db, user, row, legacy_roles={"admin", "manager"})
 
     try:
         result = result_verification_service.verify_submission_file(
@@ -431,6 +434,7 @@ def preflight_submission(
 ):
     row = locked_submission(db, submission_uid)
     access_scope.require_submission(db, user, row)
+    business.require_result_operation(db, user, row, legacy_roles={"admin", "manager", "reviewer"})
     try:
         path = result_submission_service.submission_file_path(row)
         result_workflow_service.run_preflight(db, row, path)
@@ -463,6 +467,7 @@ def review_submission(
 ):
     row = locked_submission(db, submission_uid)
     access_scope.require_submission(db, reviewer, row)
+    business.require_result_operation(db, reviewer, row, legacy_roles={"admin", "manager", "reviewer"})
     try:
         result_workflow_service.review_submission(
             db,
@@ -499,6 +504,7 @@ def import_submission(
 ):
     row = locked_submission(db, submission_uid)
     access_scope.require_submission(db, user, row)
+    business.require_result_operation(db, user, row, legacy_roles={"admin", "manager"})
     try:
         path = result_submission_service.submission_file_path(row)
         counts = result_workflow_service.import_submission(db, row, path)

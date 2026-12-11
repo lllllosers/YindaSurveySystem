@@ -216,7 +216,7 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
     if task is None:
         _issue(issues, "SUBMISSION_TASK_NOT_ISSUED", "中心没有下发过该提交任务，无法确认成果权限。", entity_uid=submission_task_uid)
         return PreflightResult(tuple(issues), summary, documents, None)
-    if task.status == "cancelled":
+    if task.status in {"draft", "cancelled"}:
         _issue(issues, "SUBMISSION_TASK_CANCELLED", "成果对应的调查任务已经取消。", entity_uid=submission_task_uid)
 
     if row.project_uid != documents.manifest.get("project_uid") or row.survey_batch_uid != documents.manifest.get("survey_batch_uid"):
@@ -383,7 +383,7 @@ def _save_preflight(row: ResultSubmission, result: PreflightResult) -> None:
         row.reviewed_at = None
     elif row.status != "accepted":
         row.status = "preflight_passed"
-    if result.error_count == 0 and result.task is not None and result.task.status not in {"cancelled", "closed"}:
+    if result.error_count == 0 and result.task is not None and result.task.status in {"issued", "downloaded"}:
         result.task.status = "result_received"
 
 
@@ -521,8 +521,6 @@ def import_submission(db: Session, row: ResultSubmission, path: Path) -> dict[st
 
     row.status = "imported"
     row.imported_at = datetime.now().astimezone()
-    if preflight.task is not None:
-        preflight.task.status = "closed"
     db.commit()
     return {
         "assets": len(documents.assets),

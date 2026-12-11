@@ -25,6 +25,18 @@ export const router = createRouter({
           path: "projects",
           name: "projects",
           component: () => import("../views/ProjectsView.vue"),
+          meta: { permission: "projects.read" },
+        },
+        {
+          path: "teams",
+          component: () => import("../views/BusinessPeopleView.vue"),
+          props: { team: true },
+          meta: { permission: "business.team" },
+        },
+        {
+          path: "people",
+          component: () => import("../views/BusinessPeopleView.vue"),
+          meta: { permission: "business.people" },
         },
         {
           path: "master-data",

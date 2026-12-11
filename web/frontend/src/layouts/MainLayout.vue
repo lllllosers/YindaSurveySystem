@@ -13,6 +13,7 @@ import {
   UserFilled,
 } from "@element-plus/icons-vue";
 
+import { businessRoleLabels } from "../api/business";
 import { useAuthStore } from "../stores/auth";
 
 const route = useRoute();
@@ -25,8 +26,10 @@ const roleLabel = computed(() => {
     manager: "管理人员",
     reviewer: "审核人员",
     viewer: "查询人员",
+    participant: "调查业务账号",
   } as const;
-  return auth.user ? labels[auth.user.role] : "";
+  const roles = auth.user?.business_roles?.map((role) => businessRoleLabels[role]) ?? [];
+  return roles.length ? roles.join(" · ") : auth.user ? labels[auth.user.role] : "";
 });
 
 async function logout() {
@@ -60,9 +63,15 @@ async function logout() {
         </el-menu-item>
         <el-menu-item-group>
           <template #title><span class="menu-group-title">调查准备</span></template>
-          <el-menu-item index="/projects">
+          <el-menu-item v-if="auth.hasPermission('projects.read')" index="/projects">
             <el-icon><Management /></el-icon>
-            <span>项目批次</span>
+            <span>项目管理</span>
+          </el-menu-item>
+          <el-menu-item v-if="auth.user?.business_roles?.some(role => role === 'center' || role === 'team_lead')" index="/teams">
+            <el-icon><UserFilled /></el-icon><span>专班管理</span>
+          </el-menu-item>
+          <el-menu-item v-if="auth.hasPermission('business.people')" index="/people">
+            <el-icon><UserFilled /></el-icon><span>{{ auth.isAdmin ? "中心权限" : "项目人员" }}</span>
           </el-menu-item>
           <el-menu-item v-if="auth.hasPermission('master_data.read')" index="/master-data">
             <el-icon><OfficeBuilding /></el-icon>
@@ -73,7 +82,7 @@ async function logout() {
           <template #title><span class="menu-group-title">调查执行</span></template>
           <el-menu-item v-if="auth.hasPermission('tasks.read')" index="/tasks">
             <el-icon><Document /></el-icon>
-            <span>{{ auth.hasPermission("tasks.write") ? "任务下发" : "调查任务" }}</span>
+            <span>任务管理</span>
           </el-menu-item>
           <el-menu-item v-if="auth.hasPermission('online_entries.read')" index="/online-entry">
             <el-icon><EditPen /></el-icon>

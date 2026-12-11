@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
+import { useRoute } from "vue-router";
+import { getOnlineFormDefinitions, type OnlineFormDefinition } from "../api/onlineEntries";
 import { Coin, Download, Plus, Refresh, Search, UploadFilled, View } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from "element-plus";
 
 import { getMasterDataSnapshot, type MasterDataSnapshot } from "../api/masterData";
 import { listProjects, listSurveyBatches, type Project, type SurveyBatch } from "../api/projects";
 import {
-  cancelSurveyTask,
+  transitionSurveyTask,
+  updateTaskAssignee,
+  type TaskAction,
   createSurveyTask,
   downloadSurveyTask,
   getSurveyTask,
@@ -22,6 +26,9 @@ import {
 import { useAuthStore } from "../stores/auth";
 
 const auth = useAuthStore();
+const route = useRoute();
+const parentTask = ref<SurveyTaskDetail | null>(null);
+const definitions = ref<OnlineFormDefinition[]>([]);
 const loading = ref(false);
 const submitting = ref(false);
 const dialogVisible = ref(false);
@@ -44,6 +51,9 @@ const currentPage = ref(1);
 const pageSize = ref(20);
 const taskSummary = ref<SurveyTaskSummary>({
   total: 0,
+  draft: 0,
+  in_progress: 0,
+  pending_close: 0,
   issued: 0,
   downloaded: 0,
   result_received: 0,
@@ -52,7 +62,7 @@ const taskSummary = ref<SurveyTaskSummary>({
 });
 const filters = reactive({
   keyword: "",
-  project_uid: "",
+  project_uid: typeof route.query.project === "string" ? route.query.project : "",
   survey_batch_uid: "",
   status: "",
   source_channel: "" as "" | "web_center" | "desktop_handover",
@@ -66,6 +76,8 @@ const form = reactive({
   target_unit_type: "department" as TaskTargetType,
   target_master_key: "",
   selected_management_scope_uids: [] as string[],
+  assignee_username: "",
+  form_codes: [] as string[],
 });
 
 const rules: FormRules = {
@@ -76,7 +88,10 @@ const rules: FormRules = {
   selected_management_scope_uids: [{ type: "array", required: true, min: 1, message: "至少选择一个分管范围", trigger: "change" }],
 };
 
-const canWrite = computed(() => auth.hasPermission("tasks.write"));
+const canWrite = computed(() => auth.hasPermission("tasks.write") && (auth.user?.role !== "participant" ||
+  auth.user?.business_roles?.some((role) => ["center", "team_lead", "team_member"].includes(role))));
+const managed = computed(() => projects.value.find((item) => item.project_uid === form.project_uid)?.managed ?? false);
+const allowedForms = computed(() => definitions.value.filter((item) => !parentTask.value || parentTask.value.form_codes.includes(item.form_code)));
 const canDownload = computed(() => auth.hasPermission("tasks.download"));
 const hasTaskFilters = computed(() => Object.values(filters).some((value) => Boolean(value)));
 const activeProjects = computed(() => projects.value.filter((item) => item.status === "active"));
@@ -84,10 +99,17 @@ const activeBatches = computed(() => batches.value.filter((item) => item.status 
 const targetOptions = computed(() => {
   if (!master.value) return [];
   const items = form.target_unit_type === "department" ? master.value.departments : master.value.offices;
-  return items.filter((item) => item.status === "active");
+  const parent = parentTask.value;
+  return items.filter((item) => item.status === "active" && (!parent ||
+    parent.frozen_scopes.some((scope) => scope.organization_unit_uid === item.stable_uid)));
 });
 const eligibleScopes = computed(() => {
   if (!master.value || !form.target_master_key) return [];
+  if (parentTask.value) {
+    const office = master.value.offices.find((item) => item.master_key === form.target_master_key);
+    return parentTask.value.frozen_scopes.filter((item) => item.organization_unit_uid === office?.stable_uid)
+      .map((item) => ({ ...item, stable_uid: item.management_scope_uid }));
+  }
   if (form.target_unit_type === "water_office") {
     return master.value.management_scopes.filter(
       (item) => item.status === "active" && item.organization_master_key === form.target_master_key,
@@ -102,18 +124,28 @@ const eligibleScopes = computed(() => {
 });
 
 const statusLabels: Record<string, string> = {
-  issued: "待下载",
+  draft: "待下发",
+  issued: "待办理",
   downloaded: "已下载",
+  in_progress: "办理中",
   result_received: "已有成果返回",
-  closed: "已关闭",
+  pending_close: "待办结确认",
+  closed: "已办结",
   cancelled: "已取消",
 };
 const statusTypes: Record<string, "success" | "warning" | "info" | "danger"> = {
+  draft: "info",
+  in_progress: "success",
+  pending_close: "warning",
   issued: "warning",
   downloaded: "warning",
   result_received: "success",
   closed: "info",
   cancelled: "danger",
+};
+
+const actionLabels: Record<TaskAction, string> = {
+  issue: "下发", start: "开始办理", request_close: "申请办结", return: "退回办理", close: "确认办结", cancel: "取消",
 };
 
 function rangeText(item: MasterDataSnapshot["management_scopes"][number] | SurveyTaskDetail["frozen_scopes"][number]) {
@@ -148,10 +180,13 @@ async function loadTasks() {
 async function loadAll() {
   loading.value = true;
   try {
-    const [projectData, masterData] = await Promise.all([
+    const [projectData, masterData, forms] = await Promise.all([
       listProjects(),
       getMasterDataSnapshot(),
+      getOnlineFormDefinitions(),
     ]);
+    definitions.value = forms;
+    if (filters.project_uid) filterBatches.value = await listSurveyBatches(filters.project_uid);
     projects.value = projectData;
     master.value = masterData;
     await loadTasks();
@@ -175,7 +210,10 @@ async function refreshTasks() {
 
 async function onProjectChange() {
   form.survey_batch_uid = "";
+  form.target_master_key = "";
+  form.target_unit_type = parentTask.value ? "water_office" : "department";
   batches.value = form.project_uid ? await listSurveyBatches(form.project_uid) : [];
+  if (activeBatches.value.length === 1) form.survey_batch_uid = activeBatches.value[0].survey_batch_uid;
 }
 
 async function onFilterProjectChange() {
@@ -223,7 +261,15 @@ watch(
   },
 );
 
-function openCreate() {
+async function openCreate() {
+  parentTask.value = null;
+  resetForm();
+  form.project_uid = filters.project_uid;
+  await onProjectChange();
+  dialogVisible.value = true;
+}
+
+function resetForm() {
   Object.assign(form, {
     project_uid: "",
     survey_batch_uid: "",
@@ -232,22 +278,43 @@ function openCreate() {
     target_unit_type: "department",
     target_master_key: "",
     selected_management_scope_uids: [],
+    assignee_username: "",
+    form_codes: [],
   });
   batches.value = [];
-  dialogVisible.value = true;
 }
 
-async function submit() {
+async function openChild(task: SurveyTask) {
+  try {
+    parentTask.value = await getSurveyTask(task.task_uid);
+    resetForm();
+    form.project_uid = task.project_uid;
+    await onProjectChange();
+    form.survey_batch_uid = task.survey_batch_uid;
+    detailVisible.value = false;
+    dialogVisible.value = true;
+  } catch (error) { showError(error); }
+}
+
+function showError(error: unknown) {
+  const message = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail;
+  ElMessage.error(typeof message === "string" ? message : "任务操作失败，请核对条件后重试。");
+}
+
+async function submit(draft = false) {
   if (!(await formRef.value?.validate())) return;
   submitting.value = true;
   try {
-    const created = await createSurveyTask({ ...form, notes: form.notes || null });
+    await createSurveyTask({ ...form, notes: form.notes || null, draft,
+      parent_task_uid: parentTask.value?.task_uid,
+      assignee_username: form.assignee_username.trim() || null,
+      form_codes: form.form_codes.length ? form.form_codes : null,
+    });
     dialogVisible.value = false;
-    ElMessage.success("调查任务已生成并下载，请在桌面端的“任务接收”中导入");
+    ElMessage.success(draft ? "任务草稿已保存" : "任务已下发");
     await loadAll();
-    await doDownload(created);
-  } catch {
-    ElMessage.error("任务生成失败，请检查项目、批次和调查范围后重试");
+  } catch (error) {
+    showError(error);
   } finally {
     submitting.value = false;
   }
@@ -349,15 +416,31 @@ async function showDetail(task: SurveyTask) {
   }
 }
 
-async function cancel(task: SurveyTask) {
+async function transition(task: SurveyTask, action: TaskAction) {
   try {
-    await ElMessageBox.confirm(`确认取消任务“${task.task_name}”吗？已经交给基层的任务文件仍需另行通知停止使用。`, "取消任务", { type: "warning" });
-    await cancelSurveyTask(task.task_uid);
-    ElMessage.success("任务已取消");
+    if (action === "cancel" || action === "close") {
+      await ElMessageBox.confirm(`确认${actionLabels[action]}任务“${task.task_name}”？`, actionLabels[action], { type: "warning" });
+    }
+    await transitionSurveyTask(task.task_uid, action);
+    detailVisible.value = false;
+    ElMessage.success("任务状态已更新");
     await loadAll();
   } catch (error) {
     if (error === "cancel" || error === "close") return;
-    ElMessage.error("任务取消失败，请稍后重试");
+    showError(error);
+  }
+}
+
+async function reassign(task: SurveyTaskDetail) {
+  try {
+    const { value } = await ElMessageBox.prompt("输入目标单位已获授权的办理账号，留空恢复按单位办理。", "调整办理人员", {
+      inputValue: task.assignee_username ?? "",
+    });
+    detail.value = await updateTaskAssignee(task.task_uid, value.trim() || null);
+    await loadTasks();
+    ElMessage.success("办理人员已更新");
+  } catch (error) {
+    if (error !== "cancel" && error !== "close") showError(error);
   }
 }
 
@@ -369,11 +452,11 @@ onMounted(loadAll);
     <div>
       <div class="eyebrow">调查工作安排</div>
       <h1>调查任务中心</h1>
-      <p>{{ canWrite ? "在中心确定调查单位和范围，下载任务文件后交给基层人员在桌面端开展调查。" : "查看调查任务、负责单位和执行进度。" }}</p>
+      <p>{{ canWrite ? "在项目内下发和分派调查任务，跟进各单位办理进度。" : "查看调查任务、负责单位和执行进度。" }}</p>
     </div>
     <div class="header-actions">
       <el-button :icon="Refresh" :loading="loading" @click="refreshTasks">刷新</el-button>
-      <el-button v-if="canWrite" :icon="UploadFilled" :loading="importing" @click="chooseExistingTasks">接续已有桌面任务</el-button>
+      <el-button v-if="auth.hasPermission('tasks.import_legacy')" :icon="UploadFilled" :loading="importing" @click="chooseExistingTasks">接续已有桌面任务</el-button>
       <el-button v-if="auth.isAdmin" :icon="Coin" :loading="databaseImporting" @click="chooseDesktopDatabase">从桌面中心库接续</el-button>
       <el-button v-if="canWrite" type="primary" :icon="Plus" @click="openCreate">新建并下发任务</el-button>
       <input ref="importInput" type="file" accept=".ydtask" multiple hidden @change="importExistingTasks" />
@@ -401,9 +484,9 @@ onMounted(loadAll);
 
   <div class="task-stat-row">
     <div><span>任务总数</span><strong>{{ taskSummary.total }}</strong></div>
-    <div><span>等待基层回传</span><strong>{{ taskSummary.issued + taskSummary.downloaded }}</strong></div>
-    <div><span>已有成果返回</span><strong>{{ taskSummary.result_received }}</strong></div>
-    <div><span>已正式入库</span><strong>{{ taskSummary.closed }}</strong></div>
+    <div><span>待办理 / 办理中</span><strong>{{ taskSummary.issued + taskSummary.downloaded + taskSummary.in_progress + taskSummary.result_received }}</strong></div>
+    <div><span>待办结确认</span><strong>{{ taskSummary.pending_close }}</strong></div>
+    <div><span>已办结</span><strong>{{ taskSummary.closed }}</strong></div>
   </div>
 
   <el-card shadow="never" class="business-card task-list-card" v-loading="loading">
@@ -471,8 +554,9 @@ onMounted(loadAll);
       <el-table-column label="操作" width="250" fixed="right">
         <template #default="scope">
           <el-button link :icon="View" @click="showDetail(scope.row)">详情</el-button>
-          <el-button v-if="canDownload && scope.row.status !== 'cancelled'" link type="primary" :icon="Download" @click="doDownload(scope.row)">下载</el-button>
-          <el-button v-if="canWrite && ['issued', 'downloaded'].includes(scope.row.status)" link type="danger" @click="cancel(scope.row)">取消</el-button>
+          <el-button v-if="canDownload && !['draft', 'cancelled'].includes(scope.row.status)" link type="primary" :icon="Download" @click="doDownload(scope.row)">下载</el-button>
+          <el-button v-if="scope.row.can_split" link type="primary" @click="openChild(scope.row)">分派子任务</el-button>
+          <el-button v-for="action in scope.row.actions as TaskAction[]" :key="action" link :type="action === 'cancel' ? 'danger' : 'primary'" @click="transition(scope.row, action)">{{ actionLabels[action] }}</el-button>
         </template>
       </el-table-column>
       <template #empty>
@@ -502,7 +586,7 @@ onMounted(loadAll);
     </div>
   </el-card>
 
-  <el-dialog v-model="dialogVisible" title="新建调查任务" width="760px" destroy-on-close>
+  <el-dialog v-model="dialogVisible"  :title="parentTask ? '分派子任务' : '新建调查任务'" width="760px" destroy-on-close>
     <el-alert title="任务生成后，本次调查的单位、渠道和范围将固定保存，后续基础资料调整不会影响已经开展的调查。" type="info" :closable="false" show-icon />
     <el-alert v-if="!activeProjects.length" class="task-readiness-alert" type="warning" :closable="false" show-icon>
       <template #title>目前没有启用的调查项目，请先到 <router-link to="/projects" @click="dialogVisible = false">项目批次</router-link> 建立项目。</template>
@@ -513,12 +597,12 @@ onMounted(loadAll);
     <el-form ref="formRef" :model="form" :rules="rules" label-position="top" class="task-create-form">
       <div class="two-column-form">
         <el-form-item label="项目" prop="project_uid">
-          <el-select v-model="form.project_uid" placeholder="选择启用项目" filterable @change="onProjectChange">
+          <el-select v-model="form.project_uid" placeholder="选择启用项目" :disabled="!!parentTask" filterable @change="onProjectChange">
             <el-option v-for="item in activeProjects" :key="item.project_uid" :label="item.name" :value="item.project_uid" />
           </el-select>
         </el-form-item>
         <el-form-item label="进行中调查批次" prop="survey_batch_uid">
-          <el-select v-model="form.survey_batch_uid" placeholder="先选择项目" filterable>
+          <el-select v-model="form.survey_batch_uid" placeholder="先选择项目" :disabled="!!parentTask" filterable>
             <el-option v-for="item in activeBatches" :key="item.survey_batch_uid" :label="`${item.batch_name}（${item.batch_code}）`" :value="item.survey_batch_uid" />
           </el-select>
           <div v-if="form.project_uid && !activeBatches.length" class="form-guidance warning">所选项目暂无“进行中”的调查批次，请先到项目批次页面调整。</div>
@@ -526,7 +610,7 @@ onMounted(loadAll);
         <el-form-item label="任务名称" prop="task_name">
           <el-input v-model="form.task_name" placeholder="例如：2026年度总干渠处现状调查" maxlength="240" />
         </el-form-item>
-        <el-form-item label="下发方式" prop="target_unit_type">
+        <el-form-item v-if="!managed && !parentTask" label="下发方式" prop="target_unit_type">
           <el-segmented v-model="form.target_unit_type" :options="[{ label: '整个管理处', value: 'department' }, { label: '指定水管所', value: 'water_office' }]" />
         </el-form-item>
       </div>
@@ -553,13 +637,22 @@ onMounted(loadAll);
           <el-empty v-if="form.target_master_key && !eligibleScopes.length" description="该单位暂无已确认的正式分管范围" :image-size="60" />
         </div>
       </el-form-item>
+      <el-form-item label="工程类型（留空沿用全部可用类型）">
+        <el-select v-model="form.form_codes" multiple filterable collapse-tags>
+          <el-option v-for="item in allowedForms" :key="item.form_code" :label="item.form_name" :value="item.form_code" />
+        </el-select>
+      </el-form-item>
+      <el-form-item v-if="managed" label="指定办理账号（选填）">
+        <el-input v-model="form.assignee_username" placeholder="默认交由目标单位办理" maxlength="80" />
+      </el-form-item>
       <el-form-item label="任务说明（选填）">
         <el-input v-model="form.notes" type="textarea" :rows="3" maxlength="2000" show-word-limit />
       </el-form-item>
     </el-form>
     <template #footer>
       <el-button @click="dialogVisible = false">取消</el-button>
-      <el-button type="primary" :loading="submitting" @click="submit">生成任务并下载</el-button>
+      <el-button v-if="managed" :loading="submitting" @click="submit(true)">保存草稿</el-button>
+      <el-button type="primary" :loading="submitting" @click="submit(false)">下发任务</el-button>
     </template>
   </el-dialog>
 
@@ -572,6 +665,10 @@ onMounted(loadAll);
       </div>
       <el-descriptions :column="2" border>
         <el-descriptions-item label="目标单位">{{ detail.organization_name }}</el-descriptions-item>
+        <el-descriptions-item v-if="detail.managed" label="指定办理人员">
+          {{ detail.assignee_username || "按单位办理" }}
+          <el-button v-if="detail.can_reassign" link type="primary" @click="reassign(detail)">调整</el-button>
+        </el-descriptions-item>
         <el-descriptions-item label="下发方式">{{ detail.target_unit_type === 'department' ? '管理处统一接收并分派' : '水管所直接接收' }}</el-descriptions-item>
         <el-descriptions-item label="分管范围">{{ detail.selected_scope_count }} 项</el-descriptions-item>
         <el-descriptions-item label="调查表">{{ detail.form_count }} 张</el-descriptions-item>

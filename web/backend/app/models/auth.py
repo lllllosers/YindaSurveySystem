@@ -35,7 +35,7 @@ class User(Base):
     sessions: Mapped[list["AuthSession"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
     __table_args__ = (
-        CheckConstraint("role IN ('admin','manager','reviewer','viewer')", name="ck_users_role"),
+        CheckConstraint("role IN ('admin','manager','reviewer','viewer','participant')", name="ck_users_role"),
         CheckConstraint("failed_login_count >= 0", name="ck_users_failed_login_count"),
     )
 

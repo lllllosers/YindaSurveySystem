@@ -14,6 +14,10 @@ class ProjectCreate(BaseModel):
     status: ProjectStatus = "active"
 
 
+    managed: bool = False
+    create_default_batch: bool = False
+
+
 class ProjectUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     short_name: str | None = Field(default=None, max_length=100)
@@ -27,6 +31,8 @@ class ProjectRead(BaseModel):
     name: str
     short_name: str | None
     status: ProjectStatus
+    managed: bool = False
+    team_name: str | None = None
     created_at: datetime
     updated_at: datetime
 

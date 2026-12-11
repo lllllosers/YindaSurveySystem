@@ -16,6 +16,8 @@ from app.services.disk_space import require_free_space
 from app.models.central_record import CentralEngineeringAsset, CentralSurveyRecord
 from app.models.result_submission import ResultSubmission
 from app.models.survey_task import SurveyTask
+from app.models.project import Project
+from app.services import business
 from app.services.result_package_inspection import inspect_result_package
 
 
@@ -103,10 +105,11 @@ def list_submissions(
     survey_batch_uid: str | None,
     keyword: str | None,
     office_scope_uid: str | None = None,
+    visibility=None,
     limit: int,
     offset: int,
 ) -> tuple[list[ResultSubmission], int, dict[str, int]]:
-    context_filters = []
+    context_filters = [visibility] if visibility is not None else []
     if office_scope_uid:
         scoped_task = select(SurveyTask.id).where(
             SurveyTask.task_uid == ResultSubmission.submission_task_uid,
@@ -200,6 +203,22 @@ async def receive_submission(
         manifest = inspection.manifest or {}
         result = inspection.result or {}
 
+        task_uid = str(result.get("submission_task_uid") or manifest.get("submission_task_uid") or "")
+        task = db.scalar(select(SurveyTask).where(SurveyTask.task_uid == task_uid).with_for_update()) if len(task_uid) == 32 else None
+        claimed_project_uid = manifest.get("project_uid")
+        claimed_managed = isinstance(claimed_project_uid, str) and db.scalar(select(Project.id).where(
+            Project.project_uid == claimed_project_uid, Project.managed.is_(True),
+        )) is not None
+        project = db.get(Project, task.project_id) if task is not None else None
+        if project is not None and project.managed:
+            business.require_task(db, uploader, task)
+            if not business.is_center(uploader) and not business.can_handle(uploader, task):
+                business.forbid()
+            if task.status == "draft":
+                raise ValueError("待下发任务不能接收成果。")
+        elif uploader.role not in {"admin", "manager"} or claimed_managed:
+            business.forbid()
+
         package_uid = (
             manifest.get("package_uid")
             if isinstance(manifest.get("package_uid"), str)
@@ -220,6 +239,8 @@ async def receive_submission(
                 )
             )
             if existing is not None:
+                from app.services.access_scope import require_submission
+                require_submission(db, uploader, existing)
                 if existing.file_sha256 == file_sha256:
                     temp_path.unlink(missing_ok=True)
                     return existing, True
@@ -235,6 +256,12 @@ async def receive_submission(
             )
             if existing is not None:
                 raise DuplicateResultError("相同 result_uid 的成果已经提交。")
+
+        if project is not None and project.managed:
+            if task.status in {"pending_close", "closed", "cancelled"}:
+                raise ValueError("该任务已进入办结流程，不能接收新的成果包。")
+            if task.status in {"issued", "downloaded"} and inspection.valid:
+                task.status = "in_progress"
 
         now = datetime.now().astimezone()
         final_dir = (

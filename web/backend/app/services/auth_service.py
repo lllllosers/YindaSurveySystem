@@ -8,6 +8,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
+from app.models.business import BusinessGrant
 from app.models.auth import AuthSession, RegistrationInvite, User
 from app.models.master_data import MasterOffice
 from app.models.online_entry import OnlineSurveyEntry
@@ -85,14 +86,14 @@ def list_users(db: Session) -> list[User]:
 
 
 def validated_office_scope(db: Session, role: str, office_uid: str | None) -> str | None:
-    if role in {"admin", "manager"}:
+    if role in {"admin", "manager", "participant"}:
         return None
     if office_uid and db.scalar(select(MasterOffice.id).where(MasterOffice.stable_uid == office_uid)) is None:
         raise ValueError("指定的管理所不存在。")
     return office_uid
 
 
-def create_user(db: Session, payload: UserCreate) -> User:
+def create_user(db: Session, payload: UserCreate, *, commit: bool = True) -> User:
     if get_user_by_username(db, payload.username) is not None:
         raise DuplicateUsernameError("Username already exists.")
 
@@ -105,8 +106,11 @@ def create_user(db: Session, payload: UserCreate) -> User:
         office_scope_uid=validated_office_scope(db, payload.role, payload.office_scope_uid),
     )
     db.add(user)
-    db.commit()
-    db.refresh(user)
+    if commit:
+        db.commit()
+        db.refresh(user)
+    else:
+        db.flush()
     return user
 
 
@@ -290,7 +294,11 @@ def delete_unused_user(db: Session, user: User, actor: User) -> None:
     if user.role == "admin" and user.is_active and active_admin_count(db) <= 1:
         raise LastAdminError("至少保留一名启用的管理员。")
     references = (
+        (BusinessGrant, BusinessGrant.user_uid),
+        (BusinessGrant, BusinessGrant.granted_by),
+        (BusinessGrant, BusinessGrant.revoked_by),
         (SurveyTask, SurveyTask.created_by_user_uid),
+        (SurveyTask, SurveyTask.assignee_user_uid),
         (OnlineSurveyEntry, OnlineSurveyEntry.created_by_user_uid),
         (OnlineSurveyEntry, OnlineSurveyEntry.reviewed_by_user_uid),
         (ResultSubmission, ResultSubmission.uploader_user_uid),

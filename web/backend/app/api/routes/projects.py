@@ -13,7 +13,7 @@ from app.schemas.project import (
     SurveyBatchCreate,
     SurveyBatchRead,
 )
-from app.services import access_scope, project_service
+from app.services import access_scope, business, project_service
 
 
 router = APIRouter(prefix="/projects", tags=["Projects"])
@@ -33,11 +33,16 @@ def require_project(db: Session, project_uid: str):
 
 @router.get("", response_model=list[ProjectRead])
 def get_projects(user: ProjectReader, db: DbSession):
-    return project_service.list_projects(db, access_scope.office_scope(user))
+    return project_service.list_projects(db, visibility=business.project_filter(user))
 
 
 @router.post("", response_model=ProjectRead, status_code=status.HTTP_201_CREATED)
-def post_project(payload: ProjectCreate, _: ProjectWriter, db: DbSession):
+def post_project(payload: ProjectCreate, user: ProjectWriter, db: DbSession):
+    center = business.is_center(user)
+    if payload.managed or center:
+        if not center:
+            business.forbid()
+        payload.managed = True
     return project_service.create_project(db, payload)
 
 
@@ -52,16 +57,18 @@ def get_project(project_uid: str, user: ProjectReader, db: DbSession):
 def patch_project(
     project_uid: str,
     payload: ProjectUpdate,
-    _: ProjectWriter,
+    user: ProjectWriter,
     db: DbSession,
 ):
     project = require_project(db, project_uid)
+    business.require_project_write(user, project)
     return project_service.update_project(db, project, payload)
 
 
 @router.delete("/{project_uid}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_project(project_uid: str, _: ProjectWriter, db: DbSession):
+def delete_project(project_uid: str, user: ProjectWriter, db: DbSession):
     project = require_project(db, project_uid)
+    business.require_project_write(user, project)
     try:
         project_service.delete_project(db, project)
     except (project_service.ProjectHasBatchesError, project_service.ProjectInUseError) as exc:
@@ -73,7 +80,7 @@ def delete_project(project_uid: str, _: ProjectWriter, db: DbSession):
 def get_batches(project_uid: str, user: BatchReader, db: DbSession):
     project = require_project(db, project_uid)
     access_scope.require_project(db, user, project.id)
-    return project_service.list_batches(db, project, access_scope.office_scope(user))
+    return project_service.list_batches(db, project, None if project.managed else access_scope.office_scope(user))
 
 
 @router.post(
@@ -84,10 +91,11 @@ def get_batches(project_uid: str, user: BatchReader, db: DbSession):
 def post_batch(
     project_uid: str,
     payload: SurveyBatchCreate,
-    _: BatchWriter,
+    user: BatchWriter,
     db: DbSession,
 ):
     project = require_project(db, project_uid)
+    business.require_project_write(user, project)
     try:
         return project_service.create_batch(db, project, payload)
     except project_service.DuplicateBatchCodeError as exc:

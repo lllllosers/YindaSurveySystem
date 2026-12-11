@@ -29,12 +29,14 @@ const roleTitle = computed(() => ({
   manager: "调查组织与业务办理",
   reviewer: "成果核验与审核",
   viewer: "调查成果查询",
+  participant: "调查工作台",
 }[auth.user?.role ?? "viewer"]));
 const roleDescription = computed(() => ({
   admin: "管理用户权限、调查业务和中心正式成果。",
   manager: "安排调查任务、维护业务资料并跟进成果入库。",
   reviewer: "优先处理待核验成果，并查询已经入库的调查记录。",
   viewer: "查看项目、调查任务和正式成果，跟踪整体进展。",
+  participant: "查看当前授权项目和待办理任务。",
 }[auth.user?.role ?? "viewer"]));
 const heroStyle = {
   backgroundImage: `linear-gradient(90deg, rgba(5, 21, 49, .94) 0%, rgba(8, 39, 78, .80) 48%, rgba(7, 34, 67, .26) 100%), url(${aqueductHero})`,
@@ -70,7 +72,10 @@ const workPrompts = computed<WorkPrompt[]>(() => {
   if (auth.hasPermission("online_entries.review") && data.pending_online_review_count > 0) {
     items.push({ title: `审核 ${data.pending_online_review_count} 条在线调查记录`, description: "检查 Web 录入的调查记录，决定通过入库或退回修改。", path: "/online-reviews", action: "前往在线审核", tone: "amber" });
   }
-  if (!items.length) {
+  if (auth.user?.role === "participant" && auth.hasPermission("tasks.read")) {
+    items.push({ title: "查看调查任务", description: `当前授权范围共有 ${data.survey_task_count} 项任务。`, path: "/tasks", action: "打开任务管理", tone: "blue" });
+  }
+  if (!items.length && auth.hasPermission("central_records.read")) {
     items.push({ title: canReview ? "查看正式成果与审核进度" : "查询正式调查成果", description: "按项目和调查批次查阅已经审核入库的数据及其来源信息。", path: "/central-records", action: "打开正式成果库", tone: "green" });
   }
   return items;
@@ -156,7 +161,7 @@ onMounted(checkServices);
       <div class="metric-icon cyan"><Connection /></div>
       <div><span>进行中批次</span><strong>{{ overview?.active_batch_count ?? "—" }}</strong><small>当前有效调查批次</small></div>
     </div>
-    <div class="metric-card">
+    <div v-if="auth.hasPermission('central_records.read')" class="metric-card">
       <div class="metric-icon green"><Files /></div>
       <div><span>正式成果</span><strong>{{ overview?.central_record_count ?? "—" }}</strong><small>{{ auth.hasPermission("results.review") || auth.hasPermission("online_entries.review") ? `${overview?.pending_review_count ?? 0} 个成果待审核` : "可查询已入库记录" }}</small></div>
     </div>
@@ -219,7 +224,7 @@ onMounted(checkServices);
       </div>
     </el-card>
 
-    <el-card shadow="never" class="business-card master-panel">
+    <el-card v-if="auth.hasPermission('master_data.read')" shadow="never" class="business-card master-panel">
       <template #header>
       <div class="card-header"><span>单位与渠系</span><router-link to="/master-data">{{ auth.hasPermission("master_data.write") ? "前往维护" : "查看资料" }}</router-link></div>
       </template>

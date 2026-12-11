@@ -53,6 +53,7 @@ def list_records(
     organization_unit_uid: str | None = None,
     canal_unit_uid: str | None = None,
     search: str | None = None,
+    visibility=None,
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[tuple[CentralSurveyRecord, CentralEngineeringAsset]], int]:
@@ -64,6 +65,8 @@ def list_records(
         canal_unit_uid=canal_unit_uid,
         search=search,
     )
+    if visibility is not None:
+        filters.append(visibility)
     joined = (
         select(CentralSurveyRecord, CentralEngineeringAsset)
         .join(
@@ -137,7 +140,7 @@ def get_record(
     return record, asset, inspections, media
 
 
-def summary(db: Session, office_scope_uid: str | None = None) -> dict:
+def summary(db: Session, office_scope_uid: str | None = None, *, visibility=None) -> dict:
     snapshot = get_snapshot()
     organization_names = {
         item.stable_uid: item.name
@@ -145,10 +148,15 @@ def summary(db: Session, office_scope_uid: str | None = None) -> dict:
     }
     canal_names = {item.stable_uid: item.name for item in snapshot.canals}
 
+    record_filters = []
+    if office_scope_uid:
+        record_filters.append(CentralSurveyRecord.organization_unit_uid == office_scope_uid)
+    if visibility is not None:
+        record_filters.append(visibility)
+
     def grouped(column) -> list[tuple[str, int]]:
         query = select(column, func.count()).select_from(CentralSurveyRecord)
-        if office_scope_uid:
-            query = query.where(CentralSurveyRecord.organization_unit_uid == office_scope_uid)
+        query = query.where(*record_filters)
         return [
             (str(key), int(count))
             for key, count in db.execute(
@@ -156,12 +164,11 @@ def summary(db: Session, office_scope_uid: str | None = None) -> dict:
             ).all()
         ]
 
-    if office_scope_uid:
-        record_filter = CentralSurveyRecord.organization_unit_uid == office_scope_uid
-        asset_count = int(db.scalar(select(func.count(func.distinct(CentralSurveyRecord.engineering_asset_uid))).where(record_filter)) or 0)
-        record_count = int(db.scalar(select(func.count()).select_from(CentralSurveyRecord).where(record_filter)) or 0)
-        inspection_count = int(db.scalar(select(func.count()).select_from(CentralInspectionResult).join(CentralSurveyRecord, CentralSurveyRecord.survey_record_uid == CentralInspectionResult.survey_record_uid).where(record_filter)) or 0)
-        media_count = int(db.scalar(select(func.count()).select_from(CentralSurveyMedia).join(CentralSurveyRecord, CentralSurveyRecord.survey_record_uid == CentralSurveyMedia.survey_record_uid).where(record_filter)) or 0)
+    if record_filters:
+        asset_count = int(db.scalar(select(func.count(func.distinct(CentralSurveyRecord.engineering_asset_uid))).where(*record_filters)) or 0)
+        record_count = int(db.scalar(select(func.count()).select_from(CentralSurveyRecord).where(*record_filters)) or 0)
+        inspection_count = int(db.scalar(select(func.count()).select_from(CentralInspectionResult).join(CentralSurveyRecord, CentralSurveyRecord.survey_record_uid == CentralInspectionResult.survey_record_uid).where(*record_filters)) or 0)
+        media_count = int(db.scalar(select(func.count()).select_from(CentralSurveyMedia).join(CentralSurveyRecord, CentralSurveyRecord.survey_record_uid == CentralSurveyMedia.survey_record_uid).where(*record_filters)) or 0)
     else:
         asset_count = int(db.scalar(select(func.count()).select_from(CentralEngineeringAsset)) or 0)
         record_count = int(db.scalar(select(func.count()).select_from(CentralSurveyRecord)) or 0)

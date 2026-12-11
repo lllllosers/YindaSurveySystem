@@ -19,7 +19,7 @@ TABLES = (
     "auth_sessions", "audit_events", "central_engineering_assets",
     "central_survey_records", "central_inspection_results", "central_survey_media",
     "result_submissions", "online_survey_entries", "survey_tasks",
-    "survey_batches", "projects", "registration_invites", "users",
+    "business_grants", "survey_batches", "projects", "registration_invites", "users",
     "master_management_scopes", "master_canals", "master_offices",
     "master_departments", "master_data_state",
 )

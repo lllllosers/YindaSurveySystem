@@ -5,7 +5,8 @@ from pydantic import BaseModel, Field, model_validator
 
 
 TaskTargetType = Literal["department", "water_office"]
-TaskStatus = Literal["issued", "downloaded", "result_received", "closed", "cancelled"]
+TaskStatus = Literal["draft", "issued", "downloaded", "in_progress", "result_received", "pending_close", "closed", "cancelled"]
+TaskAction = Literal["issue", "start", "request_close", "return", "close", "cancel"]
 
 
 class SurveyTaskCreate(BaseModel):
@@ -16,6 +17,11 @@ class SurveyTaskCreate(BaseModel):
     target_unit_type: TaskTargetType
     target_master_key: str = Field(min_length=1, max_length=100)
     selected_management_scope_uids: list[str] = Field(min_length=1, max_length=200)
+    parent_task_uid: str | None = Field(default=None, min_length=32, max_length=32)
+    assignee_user_uid: str | None = Field(default=None, min_length=32, max_length=32)
+    assignee_username: str | None = Field(default=None, max_length=80)
+    form_codes: list[str] | None = Field(default=None, min_length=1, max_length=14)
+    draft: bool = False
 
     @model_validator(mode="after")
     def normalize(self) -> "SurveyTaskCreate":
@@ -52,6 +58,12 @@ class SurveyTaskRead(BaseModel):
     parent_task_uid: str | None
     root_task_uid: str
     task_depth: int
+    assignee_user_uid: str | None = None
+    managed: bool = False
+    can_split: bool = False
+    can_handle: bool = False
+    can_reassign: bool = False
+    actions: list[TaskAction] = Field(default_factory=list)
     selected_scope_count: int
     reference_canal_count: int
     reference_organization_count: int
@@ -82,14 +94,23 @@ class FrozenScopeRead(BaseModel):
 
 class SurveyTaskDetail(SurveyTaskRead):
     selected_management_scope_uids: list[str]
+    form_codes: list[str] = Field(default_factory=list)
+    assignee_username: str | None = None
     frozen_scopes: list[FrozenScopeRead]
     master_data_version: str
     master_contract_sha256: str
     form_contract_version: str
 
 
+class TaskAssigneeUpdate(BaseModel):
+    username: str | None = Field(default=None, max_length=80)
+
+
 class SurveyTaskSummary(BaseModel):
     total: int
+    draft: int = 0
+    in_progress: int = 0
+    pending_close: int = 0
     issued: int
     downloaded: int
     result_received: int

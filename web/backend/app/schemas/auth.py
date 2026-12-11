@@ -4,7 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 
-UserRole = Literal["admin", "manager", "reviewer", "viewer"]
+UserRole = Literal["admin", "manager", "reviewer", "viewer", "participant"]
 
 
 def normalize_username(value: str) -> str:
@@ -60,6 +60,7 @@ class UserRead(BaseModel):
 
 class AuthMeResponse(UserRead):
     permissions: list[str]
+    business_roles: list[str] = Field(default_factory=list)
 
 
 class LoginResponse(BaseModel):
@@ -114,7 +115,7 @@ class PendingUserSelection(BaseModel):
 
 
 class UserBatchApprove(PendingUserSelection):
-    role: Literal["manager", "reviewer", "viewer"] = "viewer"
+    role: Literal["manager", "reviewer", "viewer", "participant"] = "viewer"
     office_scope_uid: str | None = Field(default=None, min_length=32, max_length=32)
 
 

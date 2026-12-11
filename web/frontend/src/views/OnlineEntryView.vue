@@ -67,7 +67,10 @@ const conclusion = reactive({
 });
 
 const canWrite = computed(() => auth.hasPermission("online_entries.write"));
-const activeTasks = computed(() => tasks.value.filter((item) => !["cancelled", "closed"].includes(item.status)));
+const activeTasks = computed(() => tasks.value.filter((item) =>
+  !["draft", "pending_close", "cancelled", "closed"].includes(item.status) && (!item.managed || item.can_handle),
+));
+const availableDefinitions = computed(() => definitions.value.filter((item) => taskDetail.value?.form_codes.includes(item.form_code)));
 const selectedDefinition = computed(() => definitions.value.find((item) => item.form_code === selector.form_code) ?? null);
 const fieldMap = computed(() => new Map(selectedDefinition.value?.fields.map((item) => [item.key, item]) ?? []));
 const scopes = computed(() => taskDetail.value?.frozen_scopes ?? []);
@@ -515,7 +518,7 @@ onMounted(loadAll);
           <div>
             <label>调查表</label>
             <el-select v-model="selector.form_code" filterable placeholder="选择工程类型" :disabled="Boolean(editingUid)" @change="onFormChange">
-              <el-option v-for="item in definitions" :key="item.form_code" :label="`附表${item.form_number} ${item.form_name}`" :value="item.form_code" />
+              <el-option v-for="item in availableDefinitions" :key="item.form_code" :label="`附表${item.form_number} ${item.form_name}`" :value="item.form_code" />
             </el-select>
           </div>
         </div>

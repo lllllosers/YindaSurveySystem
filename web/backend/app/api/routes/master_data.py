@@ -18,7 +18,7 @@ from app.schemas.master_data import (
     OfficeRead,
     OfficeWrite,
 )
-from app.services import master_data_service
+from app.services import business, master_data_service
 
 
 router = APIRouter(prefix="/master-data", tags=["Master Data"])
@@ -45,13 +45,43 @@ def _bad_request(exc: ValueError):
 
 
 @router.get("/snapshot", response_model=MasterDataSnapshot)
-def get_master_data_snapshot(_: MasterDataReader) -> MasterDataSnapshot:
-    return master_data_service.get_snapshot()
+def get_master_data_snapshot(user: MasterDataReader) -> MasterDataSnapshot:
+    snapshot = master_data_service.get_snapshot()
+    if user.role != "participant":
+        return snapshot
+    assignments = business.grants(user)
+    if any(row.role in {"center", "team_lead"} for row in assignments):
+        return snapshot
+    department_uids = {row.unit_uid for row in assignments if row.role in {"team_member", "department_head"}}
+    office_uids = {row.unit_uid for row in assignments if row.role in {"office_head", "surveyor"}}
+    department_keys = {item.master_key for item in snapshot.departments if item.stable_uid in department_uids}
+    offices = [item for item in snapshot.offices
+               if item.stable_uid in office_uids or item.parent_master_key in department_keys]
+    department_keys.update(item.parent_master_key for item in offices)
+    office_keys = {item.master_key for item in offices}
+    scopes = [item for item in snapshot.management_scopes if item.organization_master_key in office_keys]
+    canals_by_key = {item.master_key: item for item in snapshot.canals}
+    canal_keys = set()
+    for scope in scopes:
+        key = scope.canal_master_key
+        while key and key not in canal_keys:
+            canal_keys.add(key)
+            key = canals_by_key[key].parent_master_key
+    departments = [item for item in snapshot.departments if item.master_key in department_keys]
+    canals = [item for item in snapshot.canals if item.master_key in canal_keys]
+    summary = snapshot.summary.model_copy(update={
+        "department_count": len(departments), "office_count": len(offices), "canal_count": len(canals),
+        "management_scope_count": len(scopes),
+    })
+    return snapshot.model_copy(update={
+        "summary": summary, "departments": departments, "offices": offices,
+        "canals": canals, "management_scopes": scopes,
+    })
 
 
 @router.get("/export")
-def export_master_data(_: MasterDataReader) -> Response:
-    payload = master_data_service.get_snapshot().model_dump_json(indent=2)
+def export_master_data(user: MasterDataReader) -> Response:
+    payload = get_master_data_snapshot(user).model_dump_json(indent=2)
     return Response(
         content="\ufeff" + payload,
         media_type="application/json; charset=utf-8",

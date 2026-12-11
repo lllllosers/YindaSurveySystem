@@ -82,6 +82,7 @@ const roleLabels: Record<UserRole, string> = {
   manager: "管理人员",
   reviewer: "审核人员",
   viewer: "查询人员",
+  participant: "调查业务账号",
 };
 
 function scopeName(uid: string | null): string {
@@ -417,11 +418,12 @@ onMounted(() => {
   <el-dialog v-model="approvalDialog" title="批量启用注册账户" width="520px">
     <p>已选择 {{ selectedPending.length }} 名申请人。请为这一批账户指定相同的工作角色，启用后即可登录。</p>
     <el-select v-model="approvalRole" style="width: 100%" aria-label="批量指定角色">
+      <el-option label="调查业务账号（待项目授权）" value="participant" />
       <el-option label="查询人员（只读）" value="viewer" />
       <el-option label="审核人员" value="reviewer" />
       <el-option label="管理人员" value="manager" />
     </el-select>
-    <el-select v-if="approvalRole !== 'manager'" v-model="approvalOfficeScopeUid" clearable placeholder="全中心数据范围" style="width: 100%; margin-top: 12px" aria-label="指定管理所数据范围">
+    <el-select v-if="['viewer', 'reviewer'].includes(approvalRole)" v-model="approvalOfficeScopeUid" clearable placeholder="全中心数据范围" style="width: 100%; margin-top: 12px" aria-label="指定管理所数据范围">
       <el-option v-for="office in offices" :key="office.stable_uid" :label="`${office.parent_name} · ${office.name}`" :value="office.stable_uid" />
     </el-select>
     <p class="batch-approval-note">系统管理员账户需要逐人设置，不能批量授予。</p>
@@ -448,6 +450,7 @@ onMounted(() => {
           <el-option label="管理人员" value="manager" />
           <el-option label="审核人员" value="reviewer" />
           <el-option label="查询人员" value="viewer" />
+          <el-option label="调查业务账号（待项目授权）" value="participant" />
         </el-select>
       </el-form-item>
       <el-form-item v-if="['viewer', 'reviewer'].includes(createForm.role)" label="数据范围"><el-select v-model="createForm.office_scope_uid" clearable placeholder="全中心" style="width: 100%"><el-option v-for="office in offices" :key="office.stable_uid" :label="`${office.parent_name} · ${office.name}`" :value="office.stable_uid" /></el-select></el-form-item>
@@ -475,6 +478,7 @@ onMounted(() => {
           <el-option label="管理人员" value="manager" />
           <el-option label="审核人员" value="reviewer" />
           <el-option label="查询人员" value="viewer" />
+          <el-option label="调查业务账号（待项目授权）" value="participant" />
         </el-select>
       </el-form-item>
       <el-form-item v-if="['viewer', 'reviewer'].includes(editForm.role)" label="数据范围"><el-select v-model="editForm.office_scope_uid" clearable placeholder="全中心" style="width: 100%"><el-option v-for="office in offices" :key="office.stable_uid" :label="`${office.parent_name} · ${office.name}`" :value="office.stable_uid" /></el-select></el-form-item>

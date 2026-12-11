@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.auth import User
+from app.models.project import Project
 from app.models.result_submission import ResultSubmission
 from app.models.survey_task import SurveyTask
 
@@ -26,11 +27,9 @@ def require_task(user: User, task: SurveyTask) -> None:
 
 
 def require_submission(db: Session, user: User, row: ResultSubmission) -> None:
-    scope = office_scope(user)
-    if not scope:
-        return
-    task = db.scalar(select(SurveyTask).where(SurveyTask.task_uid == row.submission_task_uid))
-    if task is None or task.target_unit_type != "water_office" or task.organization_unit_uid != scope:
+    from app.services.business import submission_filter
+
+    if db.scalar(select(ResultSubmission.id).where(ResultSubmission.id == row.id, submission_filter(user))) is None:
         raise HTTPException(status_code=404, detail="成果包不存在或不属于当前授权单位。")
 
 
@@ -49,12 +48,7 @@ def visible_batch_ids(office_uid: str):
 
 
 def require_project(db: Session, user: User, project_id: int) -> None:
-    scope = office_scope(user)
-    if scope and db.scalar(
-        select(SurveyTask.id).where(
-            SurveyTask.project_id == project_id,
-            SurveyTask.target_unit_type == "water_office",
-            SurveyTask.organization_unit_uid == scope,
-        ).limit(1)
-    ) is None:
+    from app.services.business import project_filter
+
+    if db.scalar(select(Project.id).where(Project.id == project_id, project_filter(user))) is None:
         raise HTTPException(status_code=404, detail="项目不存在或不属于当前授权单位。")

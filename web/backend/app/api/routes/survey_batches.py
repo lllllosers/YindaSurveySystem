@@ -7,7 +7,8 @@ from app.api.dependencies.auth import require_permission
 from app.db.session import get_db
 from app.models.auth import User
 from app.schemas.project import SurveyBatchRead, SurveyBatchUpdate
-from app.services import project_service
+from app.models.project import Project
+from app.services import business, project_service
 
 
 router = APIRouter(prefix="/survey-batches", tags=["Survey Batches"])
@@ -26,10 +27,11 @@ def require_batch(db: Session, survey_batch_uid: str):
 def patch_batch(
     survey_batch_uid: str,
     payload: SurveyBatchUpdate,
-    _: BatchWriter,
+    user: BatchWriter,
     db: DbSession,
 ):
     batch = require_batch(db, survey_batch_uid)
+    business.require_project_write(user, db.get(Project, batch.project_id))
     try:
         return project_service.update_batch(db, batch, payload)
     except (project_service.DuplicateBatchCodeError, ValueError) as exc:
@@ -39,10 +41,11 @@ def patch_batch(
 @router.delete("/{survey_batch_uid}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_batch(
     survey_batch_uid: str,
-    _: BatchWriter,
+    user: BatchWriter,
     db: DbSession,
 ):
     batch = require_batch(db, survey_batch_uid)
+    business.require_project_write(user, db.get(Project, batch.project_id))
     try:
         project_service.delete_batch(db, batch)
     except project_service.BatchInUseError as exc:

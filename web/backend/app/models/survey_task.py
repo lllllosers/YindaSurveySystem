@@ -49,6 +49,7 @@ class SurveyTask(Base):
     organization_name: Mapped[str] = mapped_column(String(160), nullable=False)
     parent_task_uid: Mapped[str | None] = mapped_column(String(32), index=True)
     root_task_uid: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    assignee_user_uid: Mapped[str | None] = mapped_column(String(32))
     task_depth: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     selected_scope_uids: Mapped[list] = mapped_column(JSON, nullable=False)
     frozen_snapshot_json: Mapped[dict] = mapped_column(JSON, nullable=False)
@@ -82,7 +83,7 @@ class SurveyTask(Base):
             name="ck_survey_tasks_target_unit_type",
         ),
         CheckConstraint(
-            "status IN ('issued','downloaded','result_received','closed','cancelled')",
+            "status IN ('draft','issued','downloaded','in_progress','result_received','pending_close','closed','cancelled')",
             name="ck_survey_tasks_status",
         ),
         CheckConstraint("task_depth >= 0", name="ck_survey_tasks_depth"),

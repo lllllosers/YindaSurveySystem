@@ -25,7 +25,7 @@ from app.schemas.central_record import (
     CentralRecordRead,
     CentralRecordSummary,
 )
-from app.services import access_scope, central_record_service
+from app.services import access_scope, business, central_record_service
 from app.services.audit_service import AuditActor, record_event_safely
 from app.services import online_entry_service, original_form_export, result_submission_service
 from app.services.master_data_service import get_snapshot
@@ -110,6 +110,7 @@ def _query(
         survey_batch_uid=survey_batch_uid,
         form_code=form_code,
         organization_unit_uid=access_scope.office_scope(user) or organization_unit_uid,
+        visibility=business.central_record_filter(user, CentralSurveyRecord.project_uid),
         canal_unit_uid=canal_unit_uid,
         search=search,
         limit=limit,
@@ -119,7 +120,8 @@ def _query(
 
 @router.get("/summary", response_model=CentralRecordSummary)
 def get_summary(user: RecordReader, db: DbSession):
-    return central_record_service.summary(db, access_scope.office_scope(user))
+    return central_record_service.summary(db, access_scope.office_scope(user),
+                                          visibility=business.central_record_filter(user, CentralSurveyRecord.project_uid))
 
 
 @router.get("/export.csv")
@@ -205,6 +207,10 @@ def get_record(survey_record_uid: str, user: RecordReader, db: DbSession):
         raise HTTPException(status_code=404, detail="Central record not found.")
     record, asset, inspections, media = result
     access_scope.require_office(user, record.organization_unit_uid)
+    if db.scalar(select(CentralSurveyRecord.id).where(
+        CentralSurveyRecord.id == record.id, business.central_record_filter(user, CentralSurveyRecord.project_uid),
+    )) is None:
+        raise HTTPException(status_code=404, detail="正式成果不属于当前授权范围。")
     return CentralRecordDetail(
         **to_read(record, asset).model_dump(),
         record_payload=record.payload_json,
@@ -221,6 +227,10 @@ def export_original_form(survey_record_uid: str, user: RecordReader, db: DbSessi
         raise HTTPException(status_code=404, detail="调查记录不存在。")
     record, asset, inspections, _ = result
     access_scope.require_office(user, record.organization_unit_uid)
+    if db.scalar(select(CentralSurveyRecord.id).where(
+        CentralSurveyRecord.id == record.id, business.central_record_filter(user, CentralSurveyRecord.project_uid),
+    )) is None:
+        raise HTTPException(status_code=404, detail="正式成果不属于当前授权范围。")
     try:
         content, filename = original_form_export.export_central_original_form(record, asset, inspections)
     except ValueError as exc:
@@ -247,6 +257,10 @@ def open_record_media(survey_record_uid: str, media_uid: str, user: RecordReader
     if record is None:
         raise HTTPException(status_code=404, detail="调查记录不存在。")
     access_scope.require_office(user, record.organization_unit_uid)
+    if db.scalar(select(CentralSurveyRecord.id).where(
+        CentralSurveyRecord.id == record.id, business.central_record_filter(user, CentralSurveyRecord.project_uid),
+    )) is None:
+        raise HTTPException(status_code=404, detail="正式成果不属于当前授权范围。")
     media = db.scalar(
         select(CentralSurveyMedia).where(
             CentralSurveyMedia.survey_record_uid == survey_record_uid,

@@ -21,6 +21,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "master_data.write",
         "tasks.read",
         "tasks.write",
+        "tasks.import_legacy",
         "tasks.download",
         "results.read",
         "results.upload",

@@ -31,6 +31,7 @@ const batches = ref<SurveyBatch[]>([]);
 const selectedProject = ref<Project | null>(null);
 
 const projectDialogVisible = ref(false);
+const createDefaultBatch = ref(true);
 const batchDialogVisible = ref(false);
 const editingProjectUid = ref<string | null>(null);
 const editingBatchUid = ref<string | null>(null);
@@ -136,6 +137,7 @@ async function selectProject(project: Project) {
 
 function openCreateProject() {
   editingProjectUid.value = null;
+  createDefaultBatch.value = true;
   projectForm.name = "";
   projectForm.short_name = "";
   projectForm.status = "active";
@@ -163,7 +165,7 @@ async function saveProject() {
     const editing = editingProjectUid.value !== null;
     const saved = editing
       ? await updateProject(editingProjectUid.value!, payload)
-      : await createProject(payload);
+      : await createProject({ ...payload, create_default_batch: createDefaultBatch.value });
 
     projectDialogVisible.value = false;
     ElMessage.success(editing ? "项目已更新" : "项目已创建");
@@ -334,8 +336,19 @@ onMounted(() => refreshProjects());
           {{ formatDateTime(row.created_at) }}
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="150" fixed="right">
+      <el-table-column label="操作" width="260" fixed="right">
         <template #default="{ row }">
+          <el-button link type="primary" @click.stop="$router.push({ path: '/tasks', query: { project: row.project_uid } })">
+            任务
+          </el-button>
+          <el-button v-if="row.managed && auth.user?.business_roles?.some(role => role === 'center' || role === 'team_lead')" link type="primary"
+            @click.stop="$router.push({ path: '/teams', query: { project: row.project_uid } })">
+            专班
+          </el-button>
+          <el-button v-if="row.managed && auth.hasPermission('business.people')" link type="primary"
+            @click.stop="$router.push({ path: '/people', query: { project: row.project_uid } })">
+            人员
+          </el-button>
           <el-button v-if="auth.hasPermission('projects.write')" link type="primary" @click.stop="openEditProject(row)">
             编辑
           </el-button>
@@ -449,6 +462,7 @@ onMounted(() => refreshProjects());
       <el-form-item label="项目名称" prop="name">
         <el-input v-model="projectForm.name" maxlength="200" />
       </el-form-item>
+      <el-form-item v-if="!editingProjectUid"><el-checkbox v-model="createDefaultBatch">同时创建默认调查批次</el-checkbox></el-form-item>
       <el-form-item label="项目简称">
         <el-input v-model="projectForm.short_name" maxlength="100" />
       </el-form-item>

@@ -28,9 +28,8 @@ from app.schemas.auth import (
     LoginResponse,
     RegisterRequest,
 )
-from app.services import auth_service
+from app.services import auth_service, business
 from app.services.security import (
-    permissions_for_role,
     verify_password,
 )
 
@@ -57,6 +56,7 @@ CurrentContext = Annotated[
 def user_payload(
     user: User,
 ) -> AuthMeResponse:
+    assignments = business.grants(user)
     return AuthMeResponse(
         user_uid=user.user_uid,
         username=user.username,
@@ -66,9 +66,8 @@ def user_payload(
         office_scope_uid=user.office_scope_uid,
         last_login_at=user.last_login_at,
         created_at=user.created_at,
-        permissions=sorted(
-            permissions_for_role(user.role)
-        ),
+        permissions=sorted(business.permissions(user, assignments)),
+        business_roles=sorted({row.role for row in assignments}),
     )
 
 

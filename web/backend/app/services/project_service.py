@@ -32,10 +32,12 @@ class BatchInUseError(ValueError):
     pass
 
 
-def list_projects(db: Session, office_scope_uid: str | None = None) -> list[Project]:
+def list_projects(db: Session, office_scope_uid: str | None = None, *, visibility=None) -> list[Project]:
     query = select(Project)
     if office_scope_uid:
         query = query.where(Project.id.in_(visible_project_ids(office_scope_uid)))
+    if visibility is not None:
+        query = query.where(visibility)
     return list(
         db.scalars(
             query.order_by(
@@ -57,8 +59,12 @@ def create_project(db: Session, payload: ProjectCreate) -> Project:
         name=payload.name.strip(),
         short_name=payload.short_name.strip() if payload.short_name else None,
         status=payload.status,
+        managed=payload.managed,
     )
     db.add(project)
+    if payload.create_default_batch:
+        db.flush()
+        db.add(SurveyBatch(project_id=project.id, batch_name="默认调查批次", batch_code="DEFAULT", status="active"))
     db.commit()
     db.refresh(project)
     return project

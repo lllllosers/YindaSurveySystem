@@ -17,6 +17,10 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.auth import User
+from app.models.business import BusinessGrant
+from app.models.result_submission import ResultSubmission
+from app.models.online_entry import OnlineSurveyEntry
+from app.services import auth_service, business
 from app.models.project import Project, SurveyBatch
 from app.models.survey_task import SurveyTask
 from app.schemas.survey_task import SurveyTaskCreate
@@ -81,7 +85,7 @@ def load_form_contract() -> tuple[list[dict], str, str]:
     return items, str(document["form_contract_version"]), sha256(raw).hexdigest()
 
 
-def _build_context(payload: SurveyTaskCreate) -> dict:
+def _build_context(payload: SurveyTaskCreate, *, use_live_scopes: bool = True) -> dict:
     snapshot = get_snapshot()
     departments = {item.master_key: item for item in snapshot.departments}
     offices = {item.master_key: item for item in snapshot.offices}
@@ -114,7 +118,7 @@ def _build_context(payload: SurveyTaskCreate) -> dict:
         eligible_office_keys = {target.master_key}
 
     selected = []
-    for uid in payload.selected_management_scope_uids:
+    for uid in (payload.selected_management_scope_uids if use_live_scopes else []):
         scope = scopes.get(uid)
         if scope is None:
             raise ValueError(f"所选分管范围不存在：{uid}。")
@@ -164,8 +168,9 @@ def _build_documents(
     task_uid: str,
     package_uid: str,
     created_at: str,
+    parent: SurveyTask | None = None,
 ) -> tuple[dict, dict[str, bytes], dict]:
-    context = _build_context(payload)
+    context = _build_context(payload, use_live_scopes=parent is None)
     snapshot = context["snapshot"]
     department = context["department"]
     target = context["target"]
@@ -256,11 +261,49 @@ def _build_documents(
             "organization_name": target.name,
         },
         "scope": {
-            "selected_management_scope_uids": [item.stable_uid for item in selected_scopes],
-            "selected_management_scope_count": len(selected_scopes),
+            "selected_management_scope_uids": payload.selected_management_scope_uids,
+            "selected_management_scope_count": len(payload.selected_management_scope_uids),
         },
         "created_at": created_at,
     }
+    if parent is not None:
+        task_document["lineage"] = {
+            "parent_task_uid": parent.task_uid, "root_task_uid": parent.root_task_uid,
+            "depth": parent.task_depth + 1,
+        }
+        previous = parent.frozen_snapshot_json
+        organizations = {department.stable_uid, target.stable_uid}
+        organization_reference = [entry for entry in previous["organizations"] if entry["organization_uid"] in organizations]
+        frozen_scopes = [entry for entry in previous["management_scopes"]
+                         if entry["management_scope_uid"] in payload.selected_management_scope_uids
+                         and entry["organization_unit_uid"] == target.stable_uid]
+        if len(frozen_scopes) != len(payload.selected_management_scope_uids) or len(organization_reference) != 2:
+            raise ValueError("子任务单位及分管范围必须来自上级冻结任务。")
+        scope_reference = [{key: value for key, value in entry.items() if key not in {"canal_name", "organization_name"}}
+                           for entry in frozen_scopes]
+        parent_canals = {item["canal_uid"]: item for item in previous["canals"]}
+        canal_uids = set()
+        for entry in scope_reference:
+            uid = entry["canal_uid"]
+            while uid and uid not in canal_uids:
+                canal_uids.add(uid)
+                uid = parent_canals[uid].get("parent_canal_uid")
+        canal_reference = [item for uid, item in parent_canals.items() if uid in canal_uids]
+        form_items = previous["forms"]
+        form_version, form_hash = previous.get("form_contract_version", ""), previous.get("form_contract_sha256", "")
+        names = {item["organization_uid"]: item["name"] for item in organization_reference}
+        task_document["assignment"].update(department_name=names[department.stable_uid], organization_name=names[target.stable_uid])
+    else:
+        frozen_scopes = [
+            {**item, "canal_name": canals[scope.canal_master_key].name,
+             "organization_name": offices[scope.organization_master_key].name}
+            for item, scope in zip(scope_reference, selected_scopes, strict=True)
+        ]
+    if payload.form_codes is not None:
+        requested = set(payload.form_codes)
+        if not requested <= {item["form_code"] for item in form_items}:
+            raise ValueError("所选工程类型不在任务可用的调查表范围内。")
+        form_items = [item for item in form_items if item["form_code"] in requested]
     payload_files = {
         "task.json": _encode_json(task_document),
         "reference/organization_units.json": _encode_json({"items": organization_reference}),
@@ -275,9 +318,9 @@ def _build_documents(
         "app_version": APP_VERSION,
         "app_version_label": APP_VERSION_LABEL,
         "task_uid": task_uid,
-        "parent_task_uid": None,
-        "root_task_uid": task_uid,
-        "task_depth": 0,
+        "parent_task_uid": task_document["lineage"]["parent_task_uid"],
+        "root_task_uid": task_document["lineage"]["root_task_uid"],
+        "task_depth": task_document["lineage"]["depth"],
         "project_uid": project.project_uid,
         "survey_batch_uid": batch.survey_batch_uid,
     }
@@ -285,20 +328,16 @@ def _build_documents(
         "task": task_document,
         "organizations": organization_reference,
         "canals": canal_reference,
-        "management_scopes": [
-            {
-                **item,
-                "canal_name": canals[scope.canal_master_key].name,
-                "organization_name": offices[scope.organization_master_key].name,
-            }
-            for item, scope in zip(scope_reference, selected_scopes, strict=True)
-        ],
+        "management_scopes": frozen_scopes,
         "forms": form_items,
         "master_data_version": snapshot.summary.master_data_version,
         "master_contract_sha256": snapshot.summary.contract_sha256,
         "form_contract_version": form_version,
         "form_contract_sha256": form_hash,
     }
+    if parent is not None:
+        for key in ("master_data_version", "master_contract_sha256"):
+            frozen[key] = parent.frozen_snapshot_json.get(key, "")
     return manifest, payload_files, frozen
 
 
@@ -315,6 +354,28 @@ def _write_package(path: Path, package_uid: str, manifest: dict, payload_files: 
         raise
 
 
+def resolve_assignee(
+    db: Session, project: Project, target: str, unit_uid: str,
+    username: str | None, user_uid: str | None = None,
+) -> str | None:
+    if username and username.strip():
+        assignee = auth_service.get_user_by_username(db, username.strip().lower())
+        if assignee is None or (user_uid and user_uid != assignee.user_uid):
+            raise ValueError("指定办理账号不存在或账号身份不匹配。")
+        user_uid = assignee.user_uid
+    if user_uid is None:
+        return None
+    participants = {"department_head"} if target == "department" else {"office_head", "surveyor"}
+    eligible = db.scalar(select(User.id).join(BusinessGrant, BusinessGrant.user_uid == User.user_uid).where(
+        User.user_uid == user_uid, User.is_active.is_(True), User.is_approved.is_(True),
+        BusinessGrant.project_id == project.id, BusinessGrant.unit_uid == unit_uid,
+        BusinessGrant.role.in_(participants), BusinessGrant.revoked_at.is_(None),
+    ).limit(1))
+    if not project.managed or eligible is None:
+        raise ValueError("指定办理人员须已取得目标单位的项目办理授权。")
+    return user_uid
+
+
 def create_task(db: Session, payload: SurveyTaskCreate, creator: User) -> SurveyTask:
     project = db.scalar(select(Project).where(Project.project_uid == payload.project_uid))
     batch = db.scalar(select(SurveyBatch).where(SurveyBatch.survey_batch_uid == payload.survey_batch_uid))
@@ -324,6 +385,22 @@ def create_task(db: Session, payload: SurveyTaskCreate, creator: User) -> Survey
         raise ValueError("指定调查批次不存在或不属于当前项目。")
     if project.status != "active" or batch.status != "active":
         raise ValueError("只能为启用项目中的进行中调查批次创建任务。")
+
+    parent = None
+    if payload.parent_task_uid:
+        parent = db.scalar(select(SurveyTask).where(SurveyTask.task_uid == payload.parent_task_uid).with_for_update())
+        if parent is None or parent.project_id != project.id or parent.survey_batch_id != batch.id:
+            raise ValueError("上级任务不属于所选项目和批次。")
+        business.require_task(db, creator, parent)
+        if (parent.target_unit_type != "department" or payload.target_unit_type != "water_office"
+                or parent.status not in {"issued", "downloaded", "in_progress", "result_received"}):
+            raise ValueError("仅允许从办理中的管理处任务分派水管所子任务。")
+    elif project.managed and payload.target_unit_type != "department":
+        raise ValueError("项目任务须先向管理处下发。")
+    if not project.managed and (creator.role not in {"admin", "manager"} or payload.draft or parent):
+        business.forbid()
+    if project.managed and not project.team_name:
+        raise ValueError("请先为项目建立调查专班。")
 
     task_uid = uuid4().hex
     package_uid = uuid4().hex
@@ -335,7 +412,18 @@ def create_task(db: Session, payload: SurveyTaskCreate, creator: User) -> Survey
         task_uid=task_uid,
         package_uid=package_uid,
         created_at=created_at,
+        parent=parent,
     )
+    assignment = frozen["task"]["assignment"]
+    role = business.roles(creator, project.id, assignment["department_uid"])
+    if project.managed and not role.intersection(
+        {"department_head"} if parent else {"center", "team_lead", "team_member"}
+    ):
+        business.forbid()
+    if parent is not None and assignment["department_uid"] != parent.department_uid:
+        raise ValueError("子任务目标不属于上级任务的管理处。")
+    assignee_uid = resolve_assignee(db, project, payload.target_unit_type, assignment["organization_unit_uid"],
+                                    payload.assignee_username, payload.assignee_user_uid)
     now = datetime.now().astimezone()
     final_path = TASK_STORAGE_ROOT / f"{now.year:04d}" / f"{now.month:02d}" / task_uid / "package.ydtask"
     _write_package(final_path, package_uid, manifest, payload_files)
@@ -353,9 +441,10 @@ def create_task(db: Session, payload: SurveyTaskCreate, creator: User) -> Survey
         department_name=assignment["department_name"],
         organization_unit_uid=assignment["organization_unit_uid"],
         organization_name=assignment["organization_name"],
-        parent_task_uid=None,
-        root_task_uid=task_uid,
-        task_depth=0,
+        parent_task_uid=manifest["parent_task_uid"],
+        root_task_uid=manifest["root_task_uid"],
+        task_depth=manifest["task_depth"],
+        assignee_user_uid=assignee_uid,
         selected_scope_uids=frozen["task"]["scope"]["selected_management_scope_uids"],
         frozen_snapshot_json=frozen,
         selected_scope_count=len(frozen["management_scopes"]),
@@ -365,18 +454,20 @@ def create_task(db: Session, payload: SurveyTaskCreate, creator: User) -> Survey
         stored_relative_path=final_path.relative_to(BACKEND_ROOT).as_posix(),
         file_sha256=sha256(file_bytes).hexdigest(),
         file_size=len(file_bytes),
-        status="issued",
+        status="draft" if payload.draft else "issued",
         created_by_user_uid=creator.user_uid,
         created_by_username=creator.username,
     )
     db.add(row)
+    if parent is not None and not payload.draft and parent.status in {"issued", "downloaded"}:
+        parent.status = "in_progress"
     try:
         db.commit()
-        db.refresh(row)
     except Exception:
         db.rollback()
         shutil.rmtree(final_path.parent, ignore_errors=True)
         raise
+    db.refresh(row)
     return row
 
 
@@ -506,6 +597,8 @@ async def import_existing_task_package(
 
         existing = db.scalar(select(SurveyTask).where(SurveyTask.task_uid == task_uid))
         if existing is not None:
+            if db.get(Project, existing.project_id).managed:
+                raise TaskPackageConflictError("该任务已属于 Web 分级授权项目。")
             if existing.file_sha256 == file_sha256:
                 return existing, True
             raise TaskPackageConflictError("相同任务已经登记，但文件内容不同，请核对原始任务文件。")
@@ -518,6 +611,8 @@ async def import_existing_task_package(
         project_uid = str(project_doc.get("project_uid") or "")
         batch_uid = str(batch_doc.get("survey_batch_uid") or "")
         project = db.scalar(select(Project).where(Project.project_uid == project_uid))
+        if project is not None and project.managed:
+            raise TaskPackageConflictError("历史任务请先登记到原有项目，分级授权项目的接续需另行处理。")
         if project is None:
             project = Project(
                 project_uid=project_uid,
@@ -919,6 +1014,8 @@ def _ensure_handover_project_batch(db: Session, issue: dict) -> tuple[Project, S
     batch_uid = _require_desktop_uid(issue.get("survey_batch_uid"), "survey_batch_uid")
     project = db.scalar(select(Project).where(Project.project_uid == project_uid))
     created_project = project is None
+    if project is not None and project.managed:
+        raise TaskPackageConflictError("历史任务请先登记到原有项目，分级授权项目的接续需另行处理。")
     if project is None:
         project = Project(
             project_uid=project_uid,
@@ -1129,10 +1226,13 @@ def list_tasks(
     source_channel: str | None = None,
     keyword: str | None = None,
     office_scope_uid: str | None = None,
+    visible_task_uids=None,
     limit: int = 100,
     offset: int = 0,
 ) -> tuple[list[tuple[SurveyTask, Project, SurveyBatch]], int, dict[str, int]]:
     context_filters = []
+    if visible_task_uids is not None:
+        context_filters.append(SurveyTask.task_uid.in_(visible_task_uids))
     if office_scope_uid:
         context_filters.extend((SurveyTask.target_unit_type == "water_office", SurveyTask.organization_unit_uid == office_scope_uid))
     if project_uid:
@@ -1189,6 +1289,9 @@ def list_tasks(
         .group_by(SurveyTask.status)
     ).all()
     summary = {
+        "draft": 0,
+        "in_progress": 0,
+        "pending_close": 0,
         "issued": 0,
         "downloaded": 0,
         "result_received": 0,
@@ -1223,23 +1326,76 @@ def task_file_path(row: SurveyTask) -> Path:
     return path
 
 
-def register_download(db: Session, row: SurveyTask) -> None:
+def register_download(db: Session, row: SurveyTask, *, managed: bool = False) -> None:
+    db.refresh(row, with_for_update=True)
+    if row.status in {"draft", "cancelled"}:
+        raise TaskStateError("当前任务不能下载。")
     now = datetime.now().astimezone()
     row.download_count += 1
     row.first_downloaded_at = row.first_downloaded_at or now
     row.last_downloaded_at = now
-    if row.status == "issued":
+    if not managed and row.status == "issued":
         row.status = "downloaded"
     db.commit()
 
 
-def cancel_task(db: Session, row: SurveyTask) -> SurveyTask:
-    if row.status in {"result_received", "closed"}:
-        raise TaskStateError("已有成果返回或已关闭的任务不能取消。")
-    row.status = "cancelled"
+def can_reassign(row: SurveyTask, project: Project, user: User) -> bool:
+    return (project.managed and row.status in {"draft", "issued", "in_progress", "result_received", "downloaded"}
+            and (row.status != "draft" or row.created_by_user_uid == user.user_uid)
+            and business.can_dispatch(user, row))
+
+
+def task_actions(row: SurveyTask, project: Project, user: User) -> list[str]:
+    if not project.managed:
+        if user.role in {"admin", "manager"}:
+            if row.status == "result_received":
+                return ["close"]
+            if row.status in {"issued", "downloaded"}:
+                return ["cancel"]
+        return []
+    dispatch = business.can_dispatch(user, row)
+    handle = business.can_handle(user, row)
+    if row.status == "draft":
+        return ["issue", "cancel"] if dispatch and row.created_by_user_uid == user.user_uid else []
+    if row.status == "pending_close":
+        return ["close", "return"] if dispatch else []
+    if row.status in {"issued", "downloaded", "in_progress", "result_received"}:
+        actions = []
+        if handle:
+            actions.append("start" if row.status in {"issued", "downloaded"} else "request_close")
+        if dispatch:
+            actions.append("cancel")
+        return actions
+    return []
+
+
+def transition_task(db: Session, row: SurveyTask, project: Project, user: User, action: str) -> None:
+    db.refresh(row, with_for_update=True)
+    if action not in task_actions(row, project, user):
+        raise TaskStateError("当前任务状态或业务授权不允许此操作。")
+    if action in {"request_close", "cancel"}:
+        active_child = db.scalar(select(SurveyTask.id).where(
+            SurveyTask.parent_task_uid == row.task_uid,
+            SurveyTask.status.not_in({"closed", "cancelled"} if action == "request_close" else {"cancelled"}),
+        ).limit(1))
+        if active_child is not None:
+            raise TaskStateError("请先处理该任务的下级任务。")
+    if action == "cancel" and any(db.scalar(select(model.id).where(condition).limit(1)) is not None for model, condition in (
+        (OnlineSurveyEntry, OnlineSurveyEntry.task_uid == row.task_uid),
+        (ResultSubmission, ResultSubmission.submission_task_uid == row.task_uid),
+    )):
+        raise TaskStateError("已有调查记录或成果的任务不能取消。")
+    if action == "issue" and row.parent_task_uid:
+        parent = db.scalar(select(SurveyTask).where(SurveyTask.task_uid == row.parent_task_uid).with_for_update())
+        if parent is None or parent.status not in {"issued", "downloaded", "in_progress", "result_received"}:
+            raise TaskStateError("上级任务当前不能分派。")
+        if parent.status in {"issued", "downloaded"}:
+            parent.status = "in_progress"
+    row.status = {
+        "issue": "issued", "start": "in_progress", "request_close": "pending_close",
+        "close": "closed", "return": "in_progress", "cancel": "cancelled",
+    }[action]
     db.commit()
-    db.refresh(row)
-    return row
 
 
 def safe_download_name(row: SurveyTask, batch: SurveyBatch) -> str:
