@@ -14,11 +14,11 @@ from fastapi import UploadFile
 from app.core.config import settings
 from app.services.disk_space import require_free_space
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.models.auth import User
-from app.services import business, engineering_assets
+from app.services import business, engineering_assets, formal_records
 from app.models.central_record import CentralEngineeringAsset, CentralInspectionResult, CentralSurveyMedia, CentralSurveyRecord
 from app.models.online_entry import OnlineSurveyEntry
 from app.models.project import Project, SurveyBatch
@@ -150,6 +150,8 @@ def create_entry(db: Session, payload: OnlineEntryPayload, creator: User) -> Onl
         db, payload.task_uid, payload.management_scope_uid, payload.form_code, lock=True
     )
     business.require_task(db, creator, task)
+    if project.archive_json:
+        business.forbid()
     if project.managed and (task.target_unit_type != "water_office" or not business.can_handle(creator, task)):
         business.forbid()
     if not project.managed and creator.role != "manager" and not business.is_center(creator):
@@ -320,7 +322,7 @@ def remove_media(db: Session, row: OnlineSurveyEntry, media_uid: str, actor: Use
     item = next((value for value in items if value.get("media_uid") == media_uid), None)
     if item is None:
         raise ValueError("没有找到该调查影像。")
-    frozen = any(any(media.get("media_uid") == media_uid for media in cycle.get("snapshot", {}).get("media", []))
+    frozen = item.get("retained") or any(any(media.get("media_uid") == media_uid for media in cycle.get("snapshot", {}).get("media", []))
                  for cycle in row.review_cycles_json or [])
     path = None if frozen else online_media_path(item)
     row.media_json = [value for value in items if value.get("media_uid") != media_uid]
@@ -354,7 +356,10 @@ def update_entry(db: Session, row: OnlineSurveyEntry, payload: OnlineEntryUpdate
         next_asset_uid = payload.engineering_asset_uid
     scope = next(item for item in task.frozen_snapshot_json["management_scopes"]
                  if item["management_scope_uid"] == row.management_scope_uid)
-    asset = resolve_engineering_asset(db, task, project, scope, definition, next_asset_uid)
+    if row.revision_base_sha256 and next_asset_uid != row.engineering_asset_uid:
+        raise OnlineEntryStateError("正式成果修订沿用原工程档案。")
+    asset = (db.scalar(select(CentralEngineeringAsset).where(CentralEngineeringAsset.engineering_asset_uid == next_asset_uid))
+             if row.source_record_uid else resolve_engineering_asset(db, task, project, scope, definition, next_asset_uid))
     if asset is not None:
         payload.form_data[definition.asset_name_field] = asset.asset_name
     next_asset_name = _asset_name(definition, payload.form_data)
@@ -438,6 +443,7 @@ def validate_for_submit(db: Session, row: OnlineSurveyEntry) -> list[str]:
             CentralSurveyRecord.survey_batch_uid == row.survey_batch_uid,
             CentralSurveyRecord.engineering_asset_uid == row.engineering_asset_uid,
             CentralSurveyRecord.form_code == row.form_code,
+            CentralSurveyRecord.survey_record_uid != (row.source_record_uid or ""),
         ).limit(1))
         if duplicate is not None:
             errors.append("该工程在当前批次已有正式调查记录；新的调查请选择其他批次。")
@@ -503,7 +509,7 @@ def can_review(row: OnlineSurveyEntry, task: SurveyTask, project: Project, actor
 
 
 def snapshot(row: OnlineSurveyEntry) -> dict:
-    return {
+    working = {
         "task_uid": row.task_uid, "project_uid": row.project_uid, "survey_batch_uid": row.survey_batch_uid,
         "management_scope_uid": row.management_scope_uid, "organization_unit_uid": row.organization_unit_uid,
         "canal_unit_uid": row.canal_unit_uid, "form_code": row.form_code,
@@ -513,6 +519,9 @@ def snapshot(row: OnlineSurveyEntry) -> dict:
         "created_by_user_uid": row.created_by_user_uid, "created_by_username": row.created_by_username,
         "modified_by_user_uid": row.modified_by_user_uid, "modified_by_username": row.modified_by_username,
     }
+    if row.source_record_uid:
+        working.update(source_record_uid=row.source_record_uid, revision_base_sha256=row.revision_base_sha256)
+    return working
 
 
 def submit_entry(db: Session, row: OnlineSurveyEntry, project: Project, actor: User) -> OnlineSurveyEntry:
@@ -629,6 +638,13 @@ def _import_approved(db: Session, row: OnlineSurveyEntry, task: SurveyTask, proj
     # Serialize final registration in the same project. Each entry creates a
     # distinct survey record and never rewrites asset or child collections.
     for item in row.media_json or []:
+        if item.get("retained"):
+            try:
+                if not formal_records.verify_media(db, item):
+                    raise OnlineEntryStateError("历史影像校验失败。")
+            except (OSError, KeyError) as exc:
+                raise OnlineEntryStateError("历史影像文件缺失。") from exc
+            continue
         try:
             path = online_media_path(item)
         except FileNotFoundError as exc:
@@ -647,7 +663,16 @@ def _import_approved(db: Session, row: OnlineSurveyEntry, task: SurveyTask, proj
     if definition is None:
         raise RuntimeError("调查表定义不存在。")
     asset_uid = row.engineering_asset_uid or uuid5(NAMESPACE_URL, f"yinda:web-entry:asset:{row.entry_uid}").hex
-    record_uid = uuid5(NAMESPACE_URL, f"yinda:web-entry:record:{row.entry_uid}").hex
+    record_uid = row.source_record_uid or uuid5(NAMESPACE_URL, f"yinda:web-entry:record:{row.entry_uid}").hex
+    current = formal_records.locked_record(db, record_uid)
+    if row.revision_base_sha256:
+        if (current is None or current.content_sha256 != row.revision_base_sha256 or current.record_status == "voided"
+                or current.project_uid != row.project_uid or current.engineering_asset_uid != asset_uid
+                or current.revision_no >= row.revision_no):
+            raise OnlineEntryStateError("正式成果版本已变更，修订不能覆盖当前版本。")
+        formal_records.preserve(db, current)
+    elif current is not None:
+        raise OnlineEntryStateError("调查记录 UID 已有正式成果。")
     existing_asset = None
     if row.engineering_asset_uid:
         existing_asset = db.scalar(select(CentralEngineeringAsset).where(
@@ -698,6 +723,9 @@ def _import_approved(db: Session, row: OnlineSurveyEntry, task: SurveyTask, proj
         "record_status": "completed",
         "record_data": row.form_data_json,
         "source_channel": "web_online_entry",
+        "survey_review_history": [
+            {key: value for key, value in cycle.items() if key != "snapshot"} for cycle in row.review_cycles_json
+        ],
         "survey_identities": {
             "recorded_by": row.created_by_username, "recorded_by_uid": row.created_by_user_uid,
             "modified_by": row.modified_by_username, "modified_by_uid": row.modified_by_user_uid,
@@ -726,7 +754,16 @@ def _import_approved(db: Session, row: OnlineSurveyEntry, task: SurveyTask, proj
     )
     if existing_asset is None:
         db.add(asset)
-    db.add(record)
+    if current is None:
+        db.add(record)
+    else:
+        current.payload_json = record_payload
+        current.content_sha256 = record.content_sha256
+        current.revision_no = row.revision_no
+        current.current_submission_uid = row.entry_uid
+        current.imported_at = now
+        db.execute(delete(CentralInspectionResult).where(CentralInspectionResult.survey_record_uid == record_uid))
+        db.execute(delete(CentralSurveyMedia).where(CentralSurveyMedia.survey_record_uid == record_uid))
     standards = {str(item["item_code"]): item for item in definition.evaluation_items}
     for item in row.evaluations_json:
         payload = {
@@ -756,9 +793,9 @@ def _import_approved(db: Session, row: OnlineSurveyEntry, task: SurveyTask, proj
         db.add(CentralSurveyMedia(
             media_uid=str(item["media_uid"]),
             survey_record_uid=record_uid,
-            package_path=f"online:{item['storage_relative_path']}",
+            package_path=item["package_path"] if item.get("retained") else f"online:{item['storage_relative_path']}",
             file_sha256=str(item["file_sha256"]),
             file_size=int(item["file_size"]),
             payload_json=payload,
-            current_submission_uid=row.entry_uid,
+            current_submission_uid=item["current_submission_uid"] if item.get("retained") else row.entry_uid,
         ))

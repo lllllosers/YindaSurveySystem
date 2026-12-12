@@ -1092,6 +1092,7 @@ async def import_desktop_task_history_database(
     *,
     upload: UploadFile,
     importer: User,
+    source_units: set[str] | None = None,
 ) -> dict:
     """Read immutable issued-task history from a desktop SQLite backup.
 
@@ -1130,6 +1131,8 @@ async def import_desktop_task_history_database(
                 raise ValueError("任务下发历史结构不完整，请先使用当前桌面端完成数据库升级。")
 
             issues = [dict(row) for row in connection.execute("SELECT * FROM survey_task_issues ORDER BY id")]
+            if source_units is not None:
+                issues = [issue for issue in issues if issue.get("organization_unit_uid") in source_units]
             scope_rows = [
                 dict(row)
                 for row in connection.execute(
@@ -1402,6 +1405,8 @@ def task_actions(row: SurveyTask, project: Project, user: User) -> list[str]:
 
 def transition_task(db: Session, row: SurveyTask, project: Project, user: User, action: str) -> None:
     db.refresh(row, with_for_update=True)
+    if project.archive_json:
+        raise TaskStateError("项目已结项。")
     if action not in task_actions(row, project, user):
         raise TaskStateError("当前任务状态或业务授权不允许此操作。")
     if action in {"request_close", "cancel"}:
@@ -1411,6 +1416,14 @@ def transition_task(db: Session, row: SurveyTask, project: Project, user: User, 
         ).limit(1))
         if active_child is not None:
             raise TaskStateError("请先处理该任务的下级任务。")
+    if action in {"request_close", "close"} and project.managed:
+        own_coverage = dict(row.coverage_json or {})
+        for child_coverage in db.scalars(select(SurveyTask.coverage_json).where(
+            SurveyTask.parent_task_uid == row.task_uid, SurveyTask.status == "closed",
+        )):
+            own_coverage.update(child_coverage or {})
+        if not set(row.selected_scope_uids) <= set(own_coverage):
+            raise TaskStateError("仍有调查范围未确认完成或无工程。")
     if action in {"request_close", "close"} and project.managed:
         open_online = db.scalar(select(OnlineSurveyEntry.id).where(
             OnlineSurveyEntry.task_uid == row.task_uid, OnlineSurveyEntry.status != "imported",

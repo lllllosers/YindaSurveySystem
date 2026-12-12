@@ -2,6 +2,9 @@ from fastapi import APIRouter
 
 from app.api.routes.audit import router as audit_router
 from app.api.routes.business import router as business_router
+from app.api.routes.handover import router as handover_router
+from app.api.routes.delivery import router as delivery_router
+from app.api.routes.delivery_exports import router as delivery_exports_router
 from app.api.routes.central_records import router as central_records_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.master_data import router as master_data_router
@@ -24,6 +27,9 @@ api_router.include_router(system_router)
 api_router.include_router(auth_router)
 api_router.include_router(users_router)
 api_router.include_router(business_router)
+api_router.include_router(handover_router)
+api_router.include_router(delivery_router)
+api_router.include_router(delivery_exports_router)
 api_router.include_router(projects_router)
 api_router.include_router(survey_batches_router)
 api_router.include_router(master_data_router)

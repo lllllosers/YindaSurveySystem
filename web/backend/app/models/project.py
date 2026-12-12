@@ -10,6 +10,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    JSON,
     String,
     UniqueConstraint,
     func,
@@ -41,6 +42,9 @@ class Project(Base):
     managed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     team_name: Mapped[str | None] = mapped_column(String(160))
     office_review_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    report_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    archive_json: Mapped[dict | None] = mapped_column(JSON)
+    reports_json: Mapped[list | None] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,

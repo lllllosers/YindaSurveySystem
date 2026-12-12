@@ -103,6 +103,8 @@ def _query(
     limit: int,
     offset: int,
     engineering_asset_uid: str | None = None,
+    asset_type: str | None = None,
+    grade: str | None = None,
 ):
     if organization_unit_uid:
         access_scope.require_office(user, organization_unit_uid)
@@ -114,6 +116,7 @@ def _query(
         organization_unit_uid=access_scope.office_scope(user) or organization_unit_uid,
         visibility=business.central_record_filter(user, CentralSurveyRecord.project_uid),
         engineering_asset_uid=engineering_asset_uid,
+        asset_type=asset_type, grade=grade,
         canal_unit_uid=canal_unit_uid,
         search=search,
         limit=limit,
@@ -138,6 +141,8 @@ def export_records(
     canal_unit_uid: str | None = None,
     search: str | None = None,
     engineering_asset_uid: str | None = None,
+    asset_type: str | None = None,
+    grade: str | None = None,
 ):
     rows, _ = _query(
         db,
@@ -151,6 +156,7 @@ def export_records(
         limit=100000,
         offset=0,
         engineering_asset_uid=engineering_asset_uid,
+        asset_type=asset_type, grade=grade,
     )
     output = io.StringIO(newline="")
     writer = csv.writer(output)
@@ -183,6 +189,8 @@ def get_records(
     canal_unit_uid: str | None = None,
     search: str | None = None,
     engineering_asset_uid: str | None = None,
+    asset_type: str | None = None,
+    grade: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ):
@@ -198,6 +206,7 @@ def get_records(
         limit=limit,
         offset=offset,
         engineering_asset_uid=engineering_asset_uid,
+        asset_type=asset_type, grade=grade,
     )
     return CentralRecordPage(
         items=[to_read(record, asset) for record, asset in rows],
@@ -212,7 +221,8 @@ def list_engineering_assets(user: RecordReader, db: DbSession, search: str = Que
                             limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0)):
     records = select(
         CentralSurveyRecord.engineering_asset_uid, func.count().label("record_count"),
-    ).where(business.central_record_filter(user, CentralSurveyRecord.project_uid))
+    ).where(business.central_record_filter(user, CentralSurveyRecord.project_uid),
+            CentralSurveyRecord.record_status.is_distinct_from("voided"))
     if scope := access_scope.office_scope(user):
         records = records.where(CentralSurveyRecord.organization_unit_uid == scope)
     counts = records.group_by(CentralSurveyRecord.engineering_asset_uid).subquery()
@@ -266,6 +276,8 @@ def export_original_form(survey_record_uid: str, user: RecordReader, db: DbSessi
         CentralSurveyRecord.id == record.id, business.central_record_filter(user, CentralSurveyRecord.project_uid),
     )) is None:
         raise HTTPException(status_code=404, detail="正式成果不属于当前授权范围。")
+    if record.record_status == "voided":
+        raise HTTPException(status_code=409, detail="已作废的成果请通过历史版本查询。")
     try:
         content, filename = original_form_export.export_central_original_form(record, asset, inspections)
     except ValueError as exc:

@@ -62,6 +62,8 @@ def patch_project(
 ):
     project = require_project(db, project_uid)
     business.require_project_write(user, project)
+    if project.managed and payload.status == "archived":
+        raise HTTPException(409, "分级项目请在成果交付中检查并确认结项。")
     return project_service.update_project(db, project, payload)
 
 

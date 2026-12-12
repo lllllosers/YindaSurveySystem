@@ -24,10 +24,14 @@ const rows = ref<CentralRecord[]>([]);
 const total = ref(0);
 const page = ref(1);
 const pageSize = ref(30);
-const search = ref("");
-const formCode = ref("");
-const organizationUid = ref("");
-const canalUid = ref("");
+const queryText = (name: string) => typeof route.query[name] === "string" ? String(route.query[name]) : "";
+const search = ref(queryText("search"));
+const formCode = ref(queryText("form_code"));
+const organizationUid = ref(queryText("organization_unit_uid"));
+const canalUid = ref(queryText("canal_unit_uid"));
+const projectUid = ref(queryText("project_uid"));
+const batchUid = ref(queryText("survey_batch_uid"));
+const grade = ref(queryText("grade"));
 const summary = ref<CentralRecordSummary | null>(null);
 const detail = ref<CentralRecordDetail | null>(null);
 const drawerVisible = ref(false);
@@ -39,6 +43,9 @@ const filters = computed(() => ({
   form_code: formCode.value || undefined,
   organization_unit_uid: organizationUid.value || undefined,
   canal_unit_uid: canalUid.value || undefined,
+  project_uid: projectUid.value || undefined,
+  survey_batch_uid: batchUid.value || undefined,
+  grade: grade.value || undefined,
 }));
 
 const maxOrganizationCount = computed(() =>
@@ -88,6 +95,9 @@ function clearFilters() {
   formCode.value = "";
   organizationUid.value = "";
   canalUid.value = "";
+  projectUid.value = "";
+  batchUid.value = "";
+  grade.value = "";
   void applyFilters();
 }
 

@@ -94,6 +94,8 @@ class FrozenScopeRead(BaseModel):
 
 
 class SurveyTaskDetail(SurveyTaskRead):
+    coverage: dict = Field(default_factory=dict)
+    can_confirm_scope: bool = False
     selected_management_scope_uids: list[str]
     form_codes: list[str] = Field(default_factory=list)
     engineering_asset_uids: list[str] | None = None

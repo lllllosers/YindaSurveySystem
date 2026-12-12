@@ -23,6 +23,10 @@ class RequestBodyLimitMiddleware:
         self.settings = settings
 
     def limit_for(self, path: str) -> int:
+        if path.startswith("/api/v1/delivery/projects/") and path.endswith("/reports"):
+            return self.settings.max_media_upload_bytes
+        if path == "/api/v1/handover/preflight":
+            return self.settings.max_desktop_database_upload_bytes + self.settings.max_media_upload_bytes + 1024**2
         if path == "/api/v1/result-submissions/upload":
             return self.settings.max_result_upload_bytes
         if path.startswith("/api/v1/online-entries/") and path.endswith("/media"):
@@ -36,10 +40,13 @@ class RequestBodyLimitMiddleware:
     @staticmethod
     def is_upload_path(path: str) -> bool:
         return path in {
+            "/api/v1/handover/preflight",
             "/api/v1/result-submissions/upload",
             "/api/v1/survey-tasks/import-existing",
             "/api/v1/survey-tasks/handover-desktop-database",
-        } or (path.startswith("/api/v1/online-entries/") and path.endswith("/media"))
+        } or (path.startswith("/api/v1/online-entries/") and path.endswith("/media")) or (
+            path.startswith("/api/v1/delivery/projects/") and path.endswith("/reports")
+        )
 
     def has_disk_reserve(self, incoming_bytes: int, *, spooled: bool = True) -> bool:
         storage = self.settings.storage_dir

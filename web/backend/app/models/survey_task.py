@@ -50,6 +50,7 @@ class SurveyTask(Base):
     parent_task_uid: Mapped[str | None] = mapped_column(String(32), index=True)
     root_task_uid: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     assignee_user_uid: Mapped[str | None] = mapped_column(String(32))
+    coverage_json: Mapped[dict | None] = mapped_column(JSON)
     task_depth: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     selected_scope_uids: Mapped[list] = mapped_column(JSON, nullable=False)
     frozen_snapshot_json: Mapped[dict] = mapped_column(JSON, nullable=False)

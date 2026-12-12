@@ -34,6 +34,8 @@ class OnlineSurveyEntry(Base):
     form_name: Mapped[str] = mapped_column(String(240), nullable=False)
     asset_name: Mapped[str | None] = mapped_column(String(300), index=True)
     engineering_asset_uid: Mapped[str | None] = mapped_column(String(32))
+    source_record_uid: Mapped[str | None] = mapped_column(String(32), index=True)
+    revision_base_sha256: Mapped[str | None] = mapped_column(String(64))
     form_data_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     evaluations_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     conclusion_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
+import { api } from "../api/http";
 import { useRoute } from "vue-router";
 import { getOnlineFormDefinitions, type OnlineFormDefinition } from "../api/onlineEntries";
 import { Coin, Download, Plus, Refresh, Search, UploadFilled, View } from "@element-plus/icons-vue";
@@ -437,6 +438,32 @@ async function importDesktopDatabase(event: Event) {
   }
 }
 
+async function confirmScope(task: SurveyTaskDetail, scopeUid: string, outcome: "surveyed" | "no_engineering") {
+  try {
+    const notes = outcome === "no_engineering"
+      ? (await ElMessageBox.prompt("请说明调查情况", "确认无相关工程", { inputValidator: (input) => !!input.trim() || "请填写说明" })).value : "";
+    await api.put(`/delivery/tasks/${task.task_uid}/coverage/${scopeUid}`, { outcome, notes });
+    detail.value = await getSurveyTask(task.task_uid);
+    await loadTasks();
+    ElMessage.success("范围完成情况已确认");
+  } catch (error) {
+    if (error !== "cancel" && error !== "close") showError(error);
+  }
+}
+
+async function correctTask(task: SurveyTaskDetail, reopen: boolean) {
+  try {
+    const reason = (await ElMessageBox.prompt("填写纠正原因", reopen ? "重新开启任务" : "纠正责任账号")).value;
+    if (reopen) await api.post(`/delivery/tasks/${task.task_uid}/reopen`, { reason });
+    else {
+      const username = (await ElMessageBox.prompt("填写责任账号，留空改为按单位办理", "责任账号")).value;
+      await api.put(`/delivery/tasks/${task.task_uid}/responsibility`, { reason, username: username || null });
+    }
+    detail.value = await getSurveyTask(task.task_uid);
+    await loadTasks();
+  } catch (error) { if (error !== "cancel" && error !== "close") showError(error); }
+}
+
 async function showDetail(task: SurveyTask) {
   try {
     detail.value = await getSurveyTask(task.task_uid);
@@ -723,10 +750,21 @@ onMounted(loadAll);
           {{ detail.source_channel === "desktop_handover" ? `既有桌面任务接续${detail.source_filename ? ` · ${detail.source_filename}` : ""}` : "由 Web 中心统一下发" }}
         </el-descriptions-item>
       </el-descriptions>
+      <el-button v-if="auth.isAdmin && detail.status === 'closed'" @click="correctTask(detail, true)">重开任务</el-button>
+      <el-button v-if="auth.isAdmin && detail.managed && !['closed','cancelled'].includes(detail.status)" @click="correctTask(detail, false)">纠正责任账号</el-button>
       <h3 class="drawer-section-title">本次确定的调查范围</h3>
       <div v-for="item in detail.frozen_scopes" :key="item.management_scope_uid" class="frozen-scope-row">
         <div><strong>{{ item.canal_name }}</strong><span>{{ item.organization_name }}</span></div>
-        <el-tag effect="plain">{{ rangeText(item) }}</el-tag>
+        <div>
+          <el-tag effect="plain">{{ rangeText(item) }}</el-tag>
+          <el-tag v-if="detail.coverage[item.management_scope_uid]" type="success">
+            {{ detail.coverage[item.management_scope_uid].outcome === 'surveyed' ? '已确认完成' : '已调查无工程' }}
+          </el-tag>
+          <template v-if="detail.can_confirm_scope">
+            <el-button link type="primary" @click="confirmScope(detail, item.management_scope_uid, 'surveyed')">确认完成</el-button>
+            <el-button link @click="confirmScope(detail, item.management_scope_uid, 'no_engineering')">确认无工程</el-button>
+          </template>
+        </div>
       </div>
     </template>
   </el-drawer>

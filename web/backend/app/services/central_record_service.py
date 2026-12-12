@@ -21,7 +21,7 @@ def _filters(
     canal_unit_uid: str | None,
     search: str | None,
 ) -> list:
-    filters = []
+    filters = [CentralSurveyRecord.record_status.is_distinct_from("voided")]
     if project_uid:
         filters.append(CentralSurveyRecord.project_uid == project_uid)
     if survey_batch_uid:
@@ -55,6 +55,8 @@ def list_records(
     search: str | None = None,
     visibility=None,
     engineering_asset_uid: str | None = None,
+    asset_type: str | None = None,
+    grade: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[tuple[CentralSurveyRecord, CentralEngineeringAsset]], int]:
@@ -70,6 +72,10 @@ def list_records(
         filters.append(visibility)
     if engineering_asset_uid:
         filters.append(CentralSurveyRecord.engineering_asset_uid == engineering_asset_uid)
+    if asset_type:
+        filters.append(CentralEngineeringAsset.asset_type == asset_type)
+    if grade:
+        filters.append(CentralSurveyRecord.payload_json["overall_grade"].as_string() == grade)
     joined = (
         select(CentralSurveyRecord, CentralEngineeringAsset)
         .join(
@@ -151,7 +157,7 @@ def summary(db: Session, office_scope_uid: str | None = None, *, visibility=None
     }
     canal_names = {item.stable_uid: item.name for item in snapshot.canals}
 
-    record_filters = []
+    record_filters = [CentralSurveyRecord.record_status.is_distinct_from("voided")]
     if office_scope_uid:
         record_filters.append(CentralSurveyRecord.organization_unit_uid == office_scope_uid)
     if visibility is not None:

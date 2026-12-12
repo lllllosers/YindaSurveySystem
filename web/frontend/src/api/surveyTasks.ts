@@ -58,6 +58,8 @@ export interface FrozenScope {
 }
 
 export interface SurveyTaskDetail extends SurveyTask {
+  coverage: Record<string, { outcome: string; notes: string }>;
+  can_confirm_scope: boolean;
   selected_management_scope_uids: string[];
   frozen_scopes: FrozenScope[];
   form_codes: string[];

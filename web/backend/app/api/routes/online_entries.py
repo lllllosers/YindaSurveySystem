@@ -3,7 +3,7 @@ from typing import Annotated
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -25,7 +25,7 @@ from app.schemas.online_entry import (
     OnlineFormDefinitionRead,
     OnlineMediaRead,
 )
-from app.services import access_scope, business, engineering_assets, online_entry_service
+from app.services import access_scope, business, engineering_assets, formal_records, online_entry_service
 from app.models.central_record import CentralEngineeringAsset
 from app.services.disk_space import InsufficientStorageError
 
@@ -111,10 +111,14 @@ def require_entry_for_update(db: Session, entry_uid: str) -> OnlineSurveyEntry:
 def require_entry_access(db: Session, row: OnlineSurveyEntry, user: User, *, write: bool = False):
     task, project, batch = _context(db, row)
     business.require_task(db, user, task)
+    if write and project.archive_json and not row.revision_base_sha256:
+        business.forbid()
     if project.managed:
         if write:
             db.refresh(task, with_for_update=True)
-            if not business.can_handle(user, task) or task.status in {"draft", "pending_close", "closed", "cancelled"}:
+            if not business.can_handle(user, task) or (
+                not row.revision_base_sha256 and task.status in {"draft", "pending_close", "closed", "cancelled"}
+            ):
                 business.forbid()
     else:
         access_scope.require_office(user, row.organization_unit_uid)
@@ -315,6 +319,18 @@ def download_entry_media(entry_uid: str, media_uid: str, user: EntryReader, db: 
     )
     if item is None:
         raise HTTPException(status_code=404, detail="没有找到该调查影像。")
+    if item.get("retained") and not item["package_path"].startswith("online:"):
+        from urllib.parse import quote
+
+        def stream():
+            with formal_records.open_media(db, item) as source:
+                while chunk := source.read(1024**2):
+                    yield chunk
+
+        disposition = "attachment" if download else "inline"
+        return StreamingResponse(stream(), media_type="application/octet-stream", headers={
+            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(item['original_filename'], safe='')}",
+        })
     try:
         path = online_entry_service.online_media_path(item)
     except FileNotFoundError as exc:

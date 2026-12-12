@@ -2,6 +2,8 @@ from collections import defaultdict
 from hashlib import sha256
 from pathlib import Path
 import shutil
+from io import BytesIO
+from zipfile import ZipFile
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -10,6 +12,7 @@ from sqlalchemy import delete, select
 from app.db.session import SessionLocal
 from app.main import app
 from app.models.business import BusinessGrant
+from app.models.delivery import FormalVersion
 from app.models.online_entry import OnlineSurveyEntry
 from app.models.project import Project, SurveyBatch
 from app.services.online_entry_service import ONLINE_MEDIA_ROOT
@@ -250,12 +253,70 @@ def test_project_grants_subdivision_and_explicit_close(tmp_path: Path):
         assert lead_ledger.status_code == 200, lead_ledger.text
         assert lead_ledger.json()["items"][0]["record_count"] == 2
 
+        coverage = clients["surveyor"].put(API + f"/delivery/tasks/{child_uid}/coverage/{scope.stable_uid}",
+            headers=headers["surveyor"], json={"outcome": "surveyed"})
+        assert coverage.status_code == 200, coverage.text
         assert post("surveyor", f"/survey-tasks/{child_uid}/request_close")["status"] == "pending_close"
         post("surveyor", f"/survey-tasks/{child_uid}/close", expected=409)
         post("department", f"/survey-tasks/{root_uid}/request_close", expected=409)
         assert post("department", f"/survey-tasks/{child_uid}/close")["status"] == "closed"
         assert post("department", f"/survey-tasks/{root_uid}/request_close")["status"] == "pending_close"
         assert post("team", f"/survey-tasks/{root_uid}/close")["status"] == "closed"
+        next_coverage = clients["surveyor"].put(
+            API + f"/delivery/tasks/{next_child['task_uid']}/coverage/{scope.stable_uid}",
+            headers=headers["surveyor"], json={"outcome": "surveyed"},
+        )
+        assert next_coverage.status_code == 200, next_coverage.text
+        post("surveyor", f"/survey-tasks/{next_child['task_uid']}/request_close")
+        post("department", f"/survey-tasks/{next_child['task_uid']}/close")
+        post("department", f"/survey-tasks/{next_root['task_uid']}/request_close")
+        post("team", f"/survey-tasks/{next_root['task_uid']}/close")
+        requirement = clients["center"].put(API + f"/delivery/projects/{project_uid}/requirements", headers=headers["center"],
+            json={"report_required": True})
+        assert requirement.status_code == 200, requirement.text
+        post("center", f"/delivery/projects/{project_uid}/close", {"reason": "仍缺报告"}, 409)
+        report = clients["center"].post(API + f"/delivery/projects/{project_uid}/reports", headers=headers["center"],
+            files={"file": ("survey.pdf", b"%PDF-1.4\n%%EOF", "application/pdf")})
+        assert report.status_code == 200, report.text
+        archive = post("center", f"/delivery/projects/{project_uid}/close", {"reason": "模拟结项确认"})
+        frozen = next(item["sha256"] for item in archive["records"] if item["uid"] == formal_uid)
+        original_version = clients["team"].get(API + f"/delivery/records/{formal_uid}/versions").json()["effective"]
+        revised = post("surveyor", f"/delivery/records/{formal_uid}/revise", {"reason": "补正调查结论"})
+        revision_uid = revised["entry_uid"]
+        online_uids.append(revision_uid)
+        payload = clients["surveyor"].get(API + f"/online-entries/{revision_uid}").json()
+        updated = clients["surveyor"].put(API + f"/online-entries/{revision_uid}", headers=headers["surveyor"], json={
+            "form_data": payload["form_data"], "evaluations": payload["evaluations"],
+            "revision_no": payload["revision_no"], "conclusion": {**payload["conclusion"], "survey_comment": "修订后调查结论"},
+        })
+        assert updated.status_code == 200, updated.text
+        pending = post("surveyor", f"/online-entries/{revision_uid}/submit?revision_no={updated.json()['revision_no']}")
+        assert clients["team"].get(API + f"/delivery/records/{formal_uid}/versions").json()["effective"] == original_version
+        for actor in ("office", "department", "team"):
+            pending = post(actor, f"/online-entries/{revision_uid}/review", {**version(pending), "decision": "accept"})
+        assert pending["status"] == "imported"
+        versions = clients["team"].get(API + f"/delivery/records/{formal_uid}/versions").json()
+        assert versions["effective"]["revision_no"] > original_version["revision_no"]
+        assert versions["history"][0] == original_version
+        assert clients["admin"].get(API + f"/central-records/{formal_uid}/media/{media['media_uid']}").content == blob
+        package = clients["team"].get(API + "/delivery/export.zip", params={"project_uid": project_uid, "archived": "true"})
+        assert package.status_code == 200, package.text
+        with ZipFile(BytesIO(package.content)) as bundle:
+            import json
+            assert json.loads(bundle.read(f"records/{formal_uid}.json")) == original_version
+            assert frozen in bundle.read("archive.json").decode()
+            assert any(name.startswith("reports/") for name in bundle.namelist())
+        stats = clients["team"].get(API + "/delivery/statistics", params={"project_uid": project_uid}).json()
+        assert stats["formal_count"] == len(archive["records"])
+        assert stats["engineering_count"] < stats["formal_count"]
+        post("admin", f"/delivery/records/{formal_uid}/void", {"reason": "测试授权作废"})
+        filtered = clients["team"].get(API + "/delivery/statistics", params={"project_uid": project_uid}).json()
+        assert filtered["formal_count"] == stats["formal_count"] - 1
+        with SessionLocal() as db:
+            from app.models.central_record import CentralSurveyRecord
+            db.execute(delete(CentralSurveyRecord).where(CentralSurveyRecord.survey_record_uid == formal_uid))
+            db.execute(delete(FormalVersion).where(FormalVersion.record_uid.in_([item["uid"] for item in archive["records"]])))
+            db.commit()
     finally:
         for online_uid in reversed(online_uids):
             cleanup_workflow(online_uid, None, None, None)

@@ -13,7 +13,7 @@ from app.services.security import permissions_for_role
 BUSINESS_PERMISSIONS = {
     "center": {"projects.write", "batches.write", "business.team", "business.people", "tasks.write", "tasks.download",
                "online_entries.review", "results.read", "results.upload", "results.verify",
-               "results.preflight", "results.review", "results.import", "central_records.read"},
+               "results.preflight", "results.review", "results.import", "central_records.read", "handover.manage", "tasks.import_legacy"},
     "team_lead": {"business.team", "business.people", "tasks.write", "tasks.download", "online_entries.review",
                   "central_records.read"},
     "team_member": {"tasks.write", "tasks.download", "online_entries.review"},
@@ -77,6 +77,8 @@ def project_filter(user: User):
 
 
 def require_project_write(user: User, project: Project) -> None:
+    if project.archive_json:
+        raise HTTPException(status_code=409, detail="该项目已经结项。")
     if project.managed:
         if not is_center(user):
             forbid()

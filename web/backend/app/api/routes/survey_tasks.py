@@ -225,6 +225,9 @@ def to_detail(row: SurveyTask, project: Project, batch: SurveyBatch, user: User)
     assignee = get_user_by_uid(object_session(row), row.assignee_user_uid) if row.assignee_user_uid else None
     return SurveyTaskDetail(
         **base,
+        coverage=row.coverage_json or {},
+        can_confirm_scope=project.managed and not project.archive_json and business.can_handle(user, row)
+        and row.status in {"issued", "downloaded", "in_progress", "result_received"},
         assignee_username=assignee.username if assignee else None,
         selected_management_scope_uids=[str(v) for v in row.selected_scope_uids],
         form_codes=[item["form_code"] for item in frozen.get("forms", [])],

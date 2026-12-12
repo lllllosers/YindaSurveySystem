@@ -47,6 +47,9 @@ export interface CentralRecordSummary {
 }
 
 export interface CentralRecordFilters {
+  project_uid?: string;
+  survey_batch_uid?: string;
+  grade?: string;
   search?: string;
   form_code?: string;
   engineering_asset_uid?: string;

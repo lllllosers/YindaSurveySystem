@@ -91,8 +91,11 @@ async function logout() {
             <span>{{ auth.hasPermission("online_entries.write") ? "在线录入" : "在线记录" }}</span>
           </el-menu-item>
         </el-menu-item-group>
-        <el-menu-item-group v-if="anyPermission('online_entries.review', 'results.read', 'central_records.read')">
+        <el-menu-item-group v-if="anyPermission('online_entries.review', 'results.read', 'central_records.read', 'projects.read')">
           <template #title><span class="menu-group-title">成果管理</span></template>
+          <el-menu-item v-if="auth.hasPermission('projects.read')" index="/delivery">
+            <el-icon><Files /></el-icon><span>成果交付</span>
+          </el-menu-item>
           <el-menu-item v-if="auth.hasPermission('online_entries.review')" index="/online-reviews">
             <el-icon><Tickets /></el-icon>
             <span>在线记录审核</span>

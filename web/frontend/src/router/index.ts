@@ -80,6 +80,11 @@ export const router = createRouter({
           meta: { permission: "central_records.read" },
         },
         {
+          path: "delivery",
+          component: () => import("../views/DeliveryView.vue"),
+          meta: { permission: "projects.read" },
+        },
+        {
           path: "central-records",
           name: "central-records",
           component: () => import("../views/CentralRecordsView.vue"),

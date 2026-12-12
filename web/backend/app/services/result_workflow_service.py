@@ -226,6 +226,8 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
     from app.models.project import Project, SurveyBatch
 
     project = db.get(Project, task.project_id)
+    if project is not None and project.archive_json:
+        _issue(issues, "PROJECT_CLOSED", "项目已结项，不能登记新成果。")
     batch = db.get(SurveyBatch, task.survey_batch_id)
     if project is None or project.project_uid != project_uid:
         _issue(issues, "PROJECT_TASK_MISMATCH", "成果所属项目与中心下发任务不一致。")
@@ -346,6 +348,9 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
             summary["new_records"] += 1
             continue
         state = _compare_revision(item, existing.revision_no, existing.content_sha256, existing.payload_json, kind="record")
+        if (state != "existing" and (existing.record_status == "voided"
+                or existing.payload_json.get("source_channel") == "web_online_entry")):
+            _issue(issues, "RECORD_WEB_PROTECTED", "该成果须经 Web 正式修订，不能以源成果包覆盖。", entity_uid=uid)
         summary[f"{state}_records"] += 1
         if state == "stale":
             _issue(issues, "RECORD_STALE", "调查记录版本早于中心现有版本。", entity_uid=uid)
@@ -429,6 +434,10 @@ def review_submission(
 def import_submission(db: Session, row: ResultSubmission, path: Path) -> dict[str, int]:
     if row.status != "accepted":
         raise WorkflowStateError("只有审核接收的成果才能正式入库。")
+    from app.models.project import Project
+    from app.services import formal_records
+
+    db.scalar(select(Project.id).where(Project.project_uid == row.project_uid).with_for_update())
     preflight = evaluate_preflight(db, row, path)
     if preflight.error_count or preflight.documents is None:
         # No formal data has been written. Persist the invalidated approval so
@@ -472,6 +481,8 @@ def import_submission(db: Session, row: ResultSubmission, path: Path) -> dict[st
         if existing is None:
             existing = CentralSurveyRecord(survey_record_uid=uid, imported_at=datetime.now().astimezone())
             db.add(existing)
+        else:
+            formal_records.preserve(db, existing)
         form = item.get("form") if isinstance(item.get("form"), dict) else {}
         existing.engineering_asset_uid = str(item["engineering_asset_uid"])
         existing.project_uid = str(item["project_uid"])

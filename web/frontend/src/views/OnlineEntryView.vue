@@ -463,7 +463,10 @@ function openDetail(row: OnlineEntry) {
 
 onMounted(async () => {
   await loadAll();
-  if (route.query.new === "1" && canWrite.value) await openCreate();
+  if (typeof route.query.entry === "string" && canWrite.value) {
+    try { await openEdit(await getOnlineEntry(route.query.entry)); }
+    catch (error) { ElMessage.error(errorMessage(error, "修订草稿读取失败")); }
+  } else if (route.query.new === "1" && canWrite.value) await openCreate();
 });
 </script>
 

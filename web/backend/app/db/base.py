@@ -1,6 +1,7 @@
 from app.db.base_class import Base
 from app.models.audit import AuditEvent
 from app.models.business import BusinessGrant
+from app.models.delivery import FormalVersion, HandoverRecord, HandoverRun
 from app.models.auth import AuthSession, RegistrationInvite, User
 from app.models.central_record import (
     CentralEngineeringAsset,
@@ -30,6 +31,9 @@ __all__ = [
     "RegistrationInvite",
     "AuditEvent",
     "BusinessGrant",
+    "FormalVersion",
+    "HandoverRecord",
+    "HandoverRun",
     "CentralEngineeringAsset",
     "CentralSurveyRecord",
     "CentralInspectionResult",
