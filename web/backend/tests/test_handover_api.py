@@ -23,10 +23,13 @@ def test_backup_handover_is_read_only_idempotent_and_blocks_missing_media(tmp_pa
     original = sha256(source.read_bytes()).hexdigest()
     admin = create_test_user("admin")
     manager = create_test_user("manager")
+    reviewer = create_test_user("reviewer")
     client = TestClient(app)
     manager_client = TestClient(app)
+    reviewer_client = TestClient(app)
     headers = {"X-CSRF-Token": login_client(client, admin.username)}
-    login_client(manager_client, manager.username)
+    manager_headers = {"X-CSRF-Token": login_client(manager_client, manager.username)}
+    reviewer_headers = {"X-CSRF-Token": login_client(reviewer_client, reviewer.username)}
     runs = []
 
     def preview(with_media, path=source):
@@ -78,8 +81,24 @@ def test_backup_handover_is_read_only_idempotent_and_blocks_missing_media(tmp_pa
         assert fourth["summary"]["conflict"] == 1
         assert not resolve(fourth, conflicting[ids["formal_uid"]], "formal")["ok"]
         assert client.get(f"/api/v1/central-records/{ids['formal_uid']}").json()["record_payload"]["survey_comment"] == "原现场调查结论"
+        draft_path = f"/api/v1/online-entries/{ids['draft_uid']}"
+        draft = continued.json()
+        saved = manager_client.put(draft_path, headers=manager_headers, json={
+            "revision_no": draft["revision_no"], "form_data": draft["form_data"], "evaluations": draft["evaluations"],
+            "conclusion": {**draft["conclusion"], "survey_comment": "在 Web 延续原调查"},
+        })
+        assert saved.status_code == 200, saved.text
+        submitted = manager_client.post(draft_path + "/submit", headers=manager_headers,
+                                       params={"revision_no": saved.json()["revision_no"]})
+        assert submitted.status_code == 200, submitted.text
+        final = reviewer_client.post(draft_path + "/review", headers=reviewer_headers, json={"decision": "accept"})
+        assert final.status_code == 200, final.text
+        effective = client.get(f"/api/v1/central-records/{ids['draft_uid']}").json()
+        assert effective["engineering_asset_uid"] == ids["draft_asset"]
+        assert effective["record_payload"]["survey_comment"] == "在 Web 延续原调查"
         assert sha256(source.read_bytes()).hexdigest() == original
     finally:
+        cleanup_workflow(ids["draft_uid"], None, None, None)
         for run_uid in runs:
             cleanup_workflow(run_uid, None, None, None)
         cleanup_workflow(None, None, None, ids["draft_asset"])
@@ -95,3 +114,4 @@ def test_backup_handover_is_read_only_idempotent_and_blocks_missing_media(tmp_pa
             db.commit()
         cleanup_test_user(admin.user_uid)
         cleanup_test_user(manager.user_uid)
+        cleanup_test_user(reviewer.user_uid)

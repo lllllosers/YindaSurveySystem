@@ -15,7 +15,8 @@ def main():
     if (settings.db_name != "yinda_b05a_demo" or settings.db_host != "127.0.0.1"
             or settings.app_env != "development" or settings.data_root is None):
         raise SystemExit("仅可在现有本机模拟库运行。")
-    output = settings.data_root.parent / "b05c-sources"
+    source_root = settings.data_root.parent / "b05c-sources"
+    output = source_root / "v1.2.2"
     metadata = output / "source.json"
     master = get_snapshot()
     if metadata.is_file():
@@ -68,6 +69,17 @@ def main():
     })
     if not applied[0]["ok"]:
         raise RuntimeError(applied[0]["detail"])
+
+    existing_demo = source_root / "source.json"
+    if existing_demo.is_file():
+        previous = json.loads(existing_demo.read_text(encoding="utf-8"))
+        for key in ("revision_uid", "revision_task_uid", "closure_project_uid"):
+            if key in previous:
+                ids[key] = previous[key]
+        ids["run_uid"] = run["uid"]
+        metadata.write_text(json.dumps(ids, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(metadata.read_text(encoding="utf-8"))
+        return
 
     formal = call("admin", "GET", "/central-records", params={"search": "已入库的模拟渠段", "limit": 1})
     if formal["items"]:

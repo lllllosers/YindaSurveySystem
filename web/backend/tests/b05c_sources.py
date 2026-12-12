@@ -10,6 +10,7 @@ from zipfile import ZipFile
 from zlib import compress, crc32
 
 from tests.task_fixtures import write_desktop_task_history
+from shared.forms.engineering.registry import get_engineering_form_definition
 
 
 def demo_png():
@@ -29,6 +30,7 @@ def build_sources(folder: Path, master=None):
     if source.exists() or media_zip.exists():
         raise FileExistsError("Demo source already exists")
     ids = write_desktop_task_history(source)
+    definition = get_engineering_form_definition("form_2_1")
     if master:
         scope = master.management_scopes[0]
         office = next(item for item in master.offices if item.master_key == scope.organization_master_key)
@@ -60,28 +62,35 @@ def build_sources(folder: Path, master=None):
           CREATE TABLE survey_result_imports(id INTEGER PRIMARY KEY, package_uid TEXT, result_uid TEXT, package_sha256 TEXT, imported_at TEXT);
           CREATE TABLE survey_result_import_record_changes(id INTEGER PRIMARY KEY, survey_record_uid TEXT, result_import_id INTEGER,
               change_type TEXT, incoming_revision_no INTEGER);
-          INSERT INTO form_definitions VALUES (1, 'form_2_1', '2.1', '模拟渠道调查表', 'lined_channel');
           INSERT INTO form_versions VALUES (1, 1, '1', '正式附表2.1', '2026-01-01');
         """)
+        db.execute("INSERT INTO form_definitions VALUES (1, ?, ?, ?, ?)",
+                   (definition.form_code, definition.form_number, definition.form_name, definition.asset_type))
         db.execute("UPDATE organization_units SET organization_unit_uid=? WHERE id=1", (ids["department_uid"],))
         db.execute("UPDATE organization_units SET organization_unit_uid=? WHERE id=2", (ids["office_uid"],))
         db.execute("UPDATE canal_units SET canal_unit_uid=? WHERE id=2", (ids["canal_uid"],))
         db.execute("UPDATE survey_task_issues SET department_uid=?, organization_unit_uid=?, project_name_snapshot=?",
-                   (ids["department_uid"], ids["office_uid"], "B05-C · Desktop 历史项目"))
+                   (ids["department_uid"], ids["office_uid"], "B05-C · Desktop V1.2.2 接续样例"))
         db.execute("UPDATE survey_task_issue_scopes SET management_scope_uid=?, canal_unit_uid=?, organization_unit_uid=?",
                    (ids["scope_uid"], ids["canal_uid"], ids["office_uid"]))
-        db.execute("INSERT INTO projects VALUES (1, ?, ?, ?)", (ids["project_uid"], "B05-C · Desktop 历史项目", "接续演示"))
+        db.execute("INSERT INTO projects VALUES (1, ?, ?, ?)", (ids["project_uid"], "B05-C · Desktop V1.2.2 接续样例", "接续演示"))
         db.execute("INSERT INTO survey_batches VALUES (1, ?, 1, ?, 'HISTORY-2026')", (ids["batch_uid"], "历史批次"))
         for n, label, state in ((1, "draft", "draft"), (2, "formal", "completed")):
             title = "Desktop · 在办调查" if n == 1 else "Desktop · 历史已完成渠段"
-            db.execute("INSERT INTO engineering_assets VALUES (?, ?, 1, 2, 2, ?, 'lined_channel', ?, 1, 1)",
-                       (n, ids[f"{label}_asset"], title, f"DT-{n:03}"))
+            db.execute("INSERT INTO engineering_assets VALUES (?, ?, 1, 2, 2, ?, ?, ?, 1, 1)",
+                       (n, ids[f"{label}_asset"], title, definition.asset_type, f"DT-{n:03}"))
+            form_data = {
+                field.key: (field.choices[0] if field.choices else "2026-09" if field.input_type == "month"
+                            else 1 if field.input_type in {"decimal", "signed_decimal", "integer"} else "模拟资料")
+                for field in definition.fields if field.required
+            }
+            form_data.update({definition.asset_name_field: title, "start_stake": "0+000", "end_stake": "1+000"})
             db.execute("INSERT INTO survey_records VALUES (?, ?, ?, ?, 1,1,2,2,?,1,'engineering',?,?,2,?, '2026-09-01','A',?,?)",
                        (n, ids[f"{label}_uid"], ids["task_uid"], ids["scope_uid"], n, state, f"DT-{n:03}",
-                        json.dumps({"canal_name": title, "start_stake": "0+000", "end_stake": "1+000"}, ensure_ascii=False),
+                        json.dumps(form_data, ensure_ascii=False),
                         "原现场调查结论", "Desktop 模拟调查员"))
-            db.execute("INSERT INTO inspection_results VALUES (?, ?, 'surface', ?, ?, 'A', ?, '')",
-                       (n, n, "外观", "衬砌外观", "原调查评价"))
+            db.executemany("INSERT INTO inspection_results VALUES (NULL, ?, ?, ?, ?, 'A', '原调查评价', '')",
+                           [(n, item["item_code"], item["category"], item["item_name"]) for item in definition.evaluation_items])
         db.execute("INSERT INTO survey_media VALUES (1, 2, ?, ?, ?, ?, ?, 'photo', 'overview', NULL, NULL)",
                    (ids["media_uid"], "现场影像.png", relative, len(blob), sha256(blob).hexdigest()))
         db.execute("INSERT INTO survey_result_imports VALUES (1, ?, ?, ?, '2026-09-02 15:00:00')",

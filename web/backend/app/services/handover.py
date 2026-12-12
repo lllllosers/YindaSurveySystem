@@ -20,6 +20,7 @@ from app.models.project import Project, SurveyBatch
 from app.models.survey_task import SurveyTask
 from app.services import formal_records, online_entry_service as online
 from app.services.disk_space import require_free_space
+from shared.forms.engineering.registry import get_engineering_form_definition
 
 
 ROOT = settings.storage_dir / "desktop_handover"
@@ -175,6 +176,9 @@ def inspect(tables, unit_uid, archive=None):
                           canal_unit_uid=data["canal_unit_uid"],
                           first_survey_batch_uid=index["survey_batches"].get(asset.get("first_survey_batch_id"), {}).get("survey_batch_uid"))
         errors = []
+        definition = get_engineering_form_definition(form.get("form_code")) if form.get("form_code") else None
+        if definition is None or definition.asset_type != asset.get("asset_type"):
+            errors.append("来源调查表与工程类型无法按正式附表确认。")
         if not all(UID.fullmatch(str(data.get(k) or "")) for k in (
             "survey_record_uid", "project_uid", "survey_batch_uid", "organization_unit_uid", "canal_unit_uid",
             "engineering_asset_uid",
