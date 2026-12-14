@@ -20,12 +20,15 @@ ROOT = WEB.parent
 WINSW_SHA256 = WIN_SW_SHA
 
 
-def clean_build_environment() -> dict[str, str]:
+def clean_build_environment(*, collect_python_dlls: bool = False) -> dict[str, str]:
     """Keep unrelated Qt/ICU DLLs on the developer's PATH out of the bundle."""
     env = os.environ.copy()
     windows = Path(env.get("SystemRoot", r"C:\Windows"))
-    search_dirs = (Path(sys.executable).parent, Path(sys.base_prefix),
-                   windows / "System32", windows, windows / "System32" / "Wbem")
+    base = Path(sys.base_prefix)
+    search_dirs = [Path(sys.executable).parent, base]
+    if collect_python_dlls:
+        search_dirs.append(base / "Library" / "bin")
+    search_dirs.extend((windows / "System32", windows, windows / "System32" / "Wbem"))
     env["PATH"] = os.pathsep.join(str(path) for path in search_dirs if path.is_dir())
     for name in ("PYTHONPATH", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
         env.pop(name, None)
@@ -122,13 +125,16 @@ def main():
         "--add-data", f"{ROOT / 'shared' / 'master_data' / 'official_master_contract.json'}{os.pathsep}shared/master_data",
         "--add-data", f"{form_contract}{os.pathsep}shared/forms",
         "--add-data", f"{ROOT / 'templates' / 'excel'}{os.pathsep}templates/excel", str(WEB / "server_entry.py")]
-    subprocess.run(server, cwd=WEB, env=env, check=True)
+    freeze_env = clean_build_environment(collect_python_dlls=True) | {
+        key: env[key] for key in ("PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "DB_PASSWORD", "APP_ENV", "YINDA_CONFIG_FILE")
+    }
+    subprocess.run(server, cwd=WEB, env=freeze_env, check=True)
     console_name = PRODUCT_EXE.removesuffix(".exe")
     console = common + ["--name", console_name, "--windowed", "--exclude-module", "app",
                        "--icon", str(WEB / "assets/YindaWebCenter.ico"),
                        "--add-data", f"{gui_assets}{os.pathsep}assets",
                        str(WEB / "launcher.py")]
-    subprocess.run(console, cwd=WEB, env=env, check=True)
+    subprocess.run(console, cwd=WEB, env=freeze_env, check=True)
     service = package / "service"
     service.mkdir()
     shutil.copytree(stage / "dist" / "YindaWebServer", service / "YindaWebServer")
