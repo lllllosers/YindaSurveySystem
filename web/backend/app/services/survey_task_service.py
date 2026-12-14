@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from fastapi import UploadFile
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -641,7 +641,9 @@ async def import_existing_task_package(
         batch_doc = task.get("survey_batch") if isinstance(task.get("survey_batch"), dict) else {}
         project_uid = str(project_doc.get("project_uid") or "")
         batch_uid = str(batch_doc.get("survey_batch_uid") or "")
-        project = db.scalar(select(Project).where(Project.project_uid == project_uid))
+        project = db.scalar(select(Project).where(Project.project_uid == project_uid).with_for_update())
+        if project is not None and project.archive_json:
+            raise TaskPackageConflictError("项目已结项，不能接续新任务。")
         if project is not None and project.managed:
             raise TaskPackageConflictError("历史任务请先登记到原有项目，分级授权项目的接续需另行处理。")
         if project is None:
@@ -1043,8 +1045,10 @@ def _build_desktop_history_documents(
 def _ensure_handover_project_batch(db: Session, issue: dict) -> tuple[Project, SurveyBatch, bool, bool]:
     project_uid = _require_desktop_uid(issue.get("project_uid"), "project_uid")
     batch_uid = _require_desktop_uid(issue.get("survey_batch_uid"), "survey_batch_uid")
-    project = db.scalar(select(Project).where(Project.project_uid == project_uid))
+    project = db.scalar(select(Project).where(Project.project_uid == project_uid).with_for_update())
     created_project = project is None
+    if project is not None and project.archive_json:
+        raise TaskPackageConflictError("项目已结项，不能接续新任务。")
     if project is not None and project.managed:
         raise TaskPackageConflictError("历史任务请先登记到原有项目，分级授权项目的接续需另行处理。")
     if project is None:
@@ -1164,13 +1168,16 @@ async def import_desktop_task_history_database(
         for issue in issues:
             label = str(issue.get("task_name") or issue.get("task_uid") or "未命名任务")
             final_dir: Path | None = None
+            committing = False
             try:
                 task_uid = _require_desktop_uid(issue.get("task_uid"), "task_uid")
                 package_uid = _require_desktop_uid(issue.get("source_package_uid"), "source_package_uid")
+                db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": f"desktop-task:{task_uid}"})
                 existing = db.scalar(select(SurveyTask).where(SurveyTask.task_uid == task_uid))
                 if existing is not None:
                     if existing.package_uid == package_uid:
                         report["existing_tasks"] += 1
+                        db.commit()
                         continue
                     raise TaskPackageConflictError("相同任务身份已登记，但任务文件身份不同。")
                 package_owner = db.scalar(select(SurveyTask).where(SurveyTask.package_uid == package_uid))
@@ -1227,6 +1234,8 @@ async def import_desktop_task_history_database(
                     created_by_username=importer.username,
                 )
                 db.add(row)
+                db.flush()
+                committing = True
                 db.commit()
                 report["imported_tasks"] += 1
                 report["imported_task_uids"].append(task_uid)
@@ -1235,9 +1244,11 @@ async def import_desktop_task_history_database(
                 if created_batch:
                     created_batch_uids.add(batch.survey_batch_uid)
             except Exception as exc:
-                db.rollback()
-                if final_dir is not None:
+                # Before commit, the task lock still excludes competing writers.
+                # A commit exception may have followed a successful commit.
+                if final_dir is not None and not committing:
                     shutil.rmtree(final_dir, ignore_errors=True)
+                db.rollback()
                 report["conflict_tasks"] += 1
                 if len(report["issues"]) < 100:
                     report["issues"].append(f"{label}：{str(exc) or '无法接续'}")

@@ -188,6 +188,34 @@ async def confirm(uid: str, request: Request, user: Operator, db: Db):
         raise HTTPException(409, "接续原件缺失或与预检时的 SHA-256 不一致。")
     counts = Counter(new=0, duplicate=0, conflict=0, missing=0, failed=0)
     tables = handover.read_database(source)
+    if not run.summary_json.get("records_registered"):
+        register_candidates(db, run, tables, archive, counts)
+        run.summary_json = {**run.summary_json, **counts, "records_registered": True}
+        db.commit()
+    # Each task importer can commit independently. Keep this batch retryable
+    # until both stages finish, with the candidate counts kept from the first pass.
+    if run.summary_json.get("tasks") and "task_result" not in run.summary_json:
+        unit_uids = set(run.summary_json["unit_uids"])
+        with source.open("rb") as file:
+            try:
+                report = await survey_task_service.import_desktop_task_history_database(
+                    db, upload=UploadFile(file, filename="desktop.db"), importer=user, source_units=unit_uids,
+                )
+            except ValueError as exc:
+                report = {"issues": [str(exc)]}
+        run.summary_json = {**run.summary_json, "task_result": report}
+        db.commit()
+    if run.summary_json.get("workspaces") and "workspace_result" not in run.summary_json:
+        result = await import_workspaces(db, run, tables, folder, archive, user)
+        run.summary_json = {**run.summary_json, "workspace_result": result}
+    run.status = "confirmed"
+    db.commit()
+    request.state.audit_summary = "确认接续候选及历史任务"
+    request.state.audit_details = {"run_uid": uid, "counts": {key: run.summary_json[key] for key in counts}}
+    return brief(run)
+
+
+def register_candidates(db, run, tables, archive, counts):
     # Serialize candidate identity decisions so repeated source batches cannot
     # create duplicate candidates, including simultaneous uploads.
     db.execute(text("SELECT pg_advisory_xact_lock(hashtext('desktop-intake'))"))
@@ -227,68 +255,51 @@ async def confirm(uid: str, request: Request, user: Operator, db: Db):
                 db.add(HandoverRecord(run_uid=run.uid, source_uid=source_uid, source_sha256=fingerprint,
                                       stage=snapshot["stage"], snapshot_json=snapshot))
             db.flush()
-    run.summary_json = {**run.summary_json, **counts}
-    run.status = "confirmed"
-    db.commit()
-    # Reuse the established archived task-package renderer and identity checks.
-    if run.summary_json.get("tasks"):
-        unit_uids = set(run.summary_json["unit_uids"])
-        with source.open("rb") as file:
+
+
+async def import_workspaces(db, run, tables, folder, archive, user):
+    workspace_result = Counter(imported=0, missing=0, failed=0)
+    problems = []
+    units = handover.source_units(tables, run.unit_uid)
+    with (ZipFile(archive) if archive.exists() else nullcontext()) as package_zip:
+        members = handover.safe_archive_members(package_zip) if package_zip else {}
+        for workspace in tables["survey_task_workspaces"]:
+            if workspace["organization_unit_id"] not in units:
+                continue
+            relative = str(workspace.get("managed_package_relative_path") or "").replace("\\", "/")
+            member = members.get(relative)
+            if member is None:
+                workspace_result["missing"] += 1
+                problems.append(f"{workspace['task_uid']}：缺少原始任务包")
+                continue
+            temp = folder / f"{uuid4().hex}.ydtask"
             try:
-                report = await survey_task_service.import_desktop_task_history_database(
-                    db, upload=UploadFile(file, filename="desktop.db"), importer=user, source_units=unit_uids,
-                )
-            except ValueError as exc:
-                report = {"issues": [str(exc)]}
-        run.summary_json = {**run.summary_json, "task_result": report}
-        db.commit()
-    if run.summary_json.get("workspaces"):
-        workspace_result = Counter(imported=0, missing=0, failed=0)
-        problems = []
-        units = handover.source_units(tables, run.unit_uid)
-        with (ZipFile(archive) if archive.exists() else nullcontext()) as package_zip:
-            members = handover.safe_archive_members(package_zip) if package_zip else {}
-            for workspace in tables["survey_task_workspaces"]:
-                if workspace["organization_unit_id"] not in units:
-                    continue
-                relative = str(workspace.get("managed_package_relative_path") or "").replace("\\", "/")
-                member = members.get(relative)
-                if member is None:
-                    workspace_result["missing"] += 1
-                    problems.append(f"{workspace['task_uid']}：缺少原始任务包")
-                    continue
-                temp = folder / f"{uuid4().hex}.ydtask"
-                try:
-                    if member.file_size > settings.max_task_upload_bytes:
-                        raise ValueError("原始任务包超过容量上限。")
-                    require_free_space(folder, member.file_size)
-                    checksum = sha256()
-                    with package_zip.open(member) as source_file, temp.open("xb") as output:
-                        while chunk := source_file.read(handover.CHUNK):
-                            checksum.update(chunk)
-                            output.write(chunk)
-                    if checksum.hexdigest() != workspace.get("source_package_sha256"):
-                        raise ValueError("原始任务包校验失败。")
-                    parsed = survey_task_service._task_package_reader(temp)
-                    if (parsed.task.get("task_uid") != workspace["task_uid"] or
-                            parsed.task.get("assignment", {}).get("organization_unit_uid")
-                            != units[workspace["organization_unit_id"]].get("organization_unit_uid")):
-                        raise ValueError("任务包身份或来源单位不一致。")
-                    with temp.open("rb") as file:
-                        await survey_task_service.import_existing_task_package(
-                            db, upload=UploadFile(file, filename="workspace.ydtask"), importer=user,
-                        )
-                    workspace_result["imported"] += 1
-                except (ValueError, OSError, BadZipFile) as exc:
-                    workspace_result["failed"] += 1
-                    problems.append(f"{workspace['task_uid']}：{exc}")
-                finally:
-                    temp.unlink(missing_ok=True)
-        run.summary_json = {**run.summary_json, "workspace_result": {**workspace_result, "issues": problems}}
-        db.commit()
-    request.state.audit_summary = "确认接续候选及历史任务"
-    request.state.audit_details = {"run_uid": uid, "counts": dict(counts)}
-    return brief(run)
+                if member.file_size > settings.max_task_upload_bytes:
+                    raise ValueError("原始任务包超过容量上限。")
+                require_free_space(folder, member.file_size)
+                checksum = sha256()
+                with package_zip.open(member) as source_file, temp.open("xb") as output:
+                    while chunk := source_file.read(handover.CHUNK):
+                        checksum.update(chunk)
+                        output.write(chunk)
+                if checksum.hexdigest() != workspace.get("source_package_sha256"):
+                    raise ValueError("原始任务包校验失败。")
+                parsed = survey_task_service._task_package_reader(temp)
+                if (parsed.task.get("task_uid") != workspace["task_uid"] or
+                        parsed.task.get("assignment", {}).get("organization_unit_uid")
+                        != units[workspace["organization_unit_id"]].get("organization_unit_uid")):
+                    raise ValueError("任务包身份或来源单位不一致。")
+                with temp.open("rb") as file:
+                    await survey_task_service.import_existing_task_package(
+                        db, upload=UploadFile(file, filename="workspace.ydtask"), importer=user,
+                    )
+                workspace_result["imported"] += 1
+            except (ValueError, OSError, BadZipFile) as exc:
+                workspace_result["failed"] += 1
+                problems.append(f"{workspace['task_uid']}：{exc}")
+            finally:
+                temp.unlink(missing_ok=True)
+    return {**workspace_result, "issues": problems}
 
 
 @router.post("/{uid}/enable-project")
@@ -311,7 +322,8 @@ def enable_project(uid: str, payload: EnableProject, request: Request, user: Ope
 
 @router.post("/{uid}/resolve")
 def resolve(uid: str, payload: Resolution, request: Request, user: Operator, db: Db):
-    get_run(db, uid)
+    if get_run(db, uid).status != "confirmed":
+        raise HTTPException(409, "请先完成接续批次登记。")
     if not payload.notes.strip():
         raise HTTPException(400, "请填写接续依据。")
     assignee = user

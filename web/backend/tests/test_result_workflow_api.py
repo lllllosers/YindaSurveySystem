@@ -28,6 +28,7 @@ from app.models.central_record import (
 from app.models.result_submission import ResultSubmission
 from app.models.online_entry import OnlineSurveyEntry
 from app.models.survey_task import SurveyTask
+from app.models.delivery import FormalVersion
 from app.services.master_data_service import get_snapshot
 from app.services.result_submission_service import BACKEND_ROOT as RESULT_BACKEND_ROOT
 from app.services.survey_task_service import BACKEND_ROOT as TASK_BACKEND_ROOT
@@ -480,6 +481,102 @@ def accept_formal(client, csrf, uid):
                            json={"decision": "accepted", "notes": "回归审核"})
     assert reviewed.status_code == 200, reviewed.text
     return reviewed.json()
+
+
+def test_desktop_followup_requires_complete_children_and_preserves_original():
+    admin = create_test_user("admin")
+    client = TestClient(app)
+    csrf = login_client(client, admin.username)
+    headers = {"X-CSRF-Token": csrf}
+    project, batch, task, scope = create_project_batch_and_task(client, csrf, uuid4().hex[:8])
+    task_uid = task["task_uid"]
+    original, asset_uid, record_uid = make_formal_result_package(
+        project_uid=project, batch_uid=batch, task_uid=task_uid, scope=scope, media_count=1,
+    )
+    uploads = []
+
+    def upload(data):
+        response = client.post("/api/v1/result-submissions/upload", headers=headers,
+                               files={"file": ("version.ydresult", data, "application/octet-stream")})
+        assert response.status_code == 201, response.text
+        uid = response.json()["submission_uid"]
+        uploads.append(uid)
+        return uid
+
+    def followup(mode):
+        with zipfile.ZipFile(io.BytesIO(original)) as archive:
+            payload = {name: archive.read(name) for name in archive.namelist()}
+        manifest = json.loads(payload.pop("manifest.json"))
+        result = json.loads(payload["result.json"])
+        manifest["package_uid"] = uuid4().hex
+        manifest["result_uid"] = result["result_uid"] = uuid4().hex
+        evaluations_path = "data/inspection_results.json"
+        evaluation = json.loads(payload[evaluations_path])
+        if mode == "same-version":
+            evaluation["items"][0]["description"] = "同版本不应改写评价"
+        if mode == "missing":
+            media_path = "data/survey_media.json"
+            attachment = json.loads(payload[media_path])["items"][0]
+            del payload[attachment["package_path"]]
+            payload[media_path] = encode_json({"items": []})
+            result["counts"]["survey_media"] = 0
+        if mode in {"missing", "complete"}:
+            name = "data/survey_records.json"
+            records = json.loads(payload[name])
+            records["items"][0]["revision_no"] = 2
+            payload[name] = encode_json(records)
+        if mode == "complete":
+            name = "data/engineering_assets.json"
+            assets = json.loads(payload[name])
+            assets["items"][0].update(asset_name="新版工程名称", revision_no=2)
+            payload[name] = encode_json(assets)
+            evaluation["items"][0]["description"] = "比对通过后的新版评价"
+        payload[evaluations_path] = encode_json(evaluation)
+        payload["result.json"] = encode_json(result)
+        manifest["files"] = [{"path": name, "sha256": sha256(data).hexdigest(), "size": len(data)}
+                             for name, data in sorted(payload.items())]
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("manifest.json", encode_json(manifest))
+            for name, data in payload.items():
+                archive.writestr(name, data)
+        return stream.getvalue()
+
+    def import_result(uid):
+        accept_formal(client, csrf, uid)
+        response = client.post(f"/api/v1/result-submissions/{uid}/import", headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    try:
+        initial_uid = upload(original)
+        assert import_result(initial_uid)["changed_records"] == 1
+        record_path = f"/api/v1/central-records/{record_uid}"
+        before = client.get(record_path).json()
+        assert import_result(upload(followup("repeat")))["changed_records"] == 0
+        for mode, code in (("same-version", "RECORD_REVISION_CONFLICT"), ("missing", "RECORD_INCOMPLETE_REPLACEMENT")):
+            uid = upload(followup(mode))
+            response = client.post(f"/api/v1/result-submissions/{uid}/preflight", headers=headers)
+            assert response.status_code == 200 and response.json()["status"] == "conflict", response.text
+            assert code in {item["code"] for item in response.json()["preflight_issues"]}
+            assert client.get(record_path).json() == before
+        assert import_result(upload(followup("complete")))["changed_records"] == 1
+        current = client.get(record_path).json()
+        assert current["revision_no"] == 2 and current["asset_name"] == "新版工程名称"
+        version = client.get(f"/api/v1/delivery/records/{record_uid}/versions").json()["history"][0]
+        assert version["asset"]["asset_name"] == before["asset_name"]
+        assert version["evaluations"][0]["description"] == "结构完整"
+        assert current["media"][0]["file_sha256"] == before["media"][0]["file_sha256"]
+    finally:
+        with SessionLocal() as db:
+            db.execute(delete(FormalVersion).where(FormalVersion.record_uid == record_uid))
+            db.commit()
+        for uid in reversed(uploads):
+            cleanup_workflow(uid, None, record_uid, asset_uid)
+        cleanup_workflow(None, task_uid, None, None)
+        client.delete(f"/api/v1/survey-batches/{batch}", headers=headers)
+        client.delete(f"/api/v1/projects/{project}", headers=headers)
+        cleanup_test_user(admin.user_uid)
 
 
 def assert_formal_counts(uid, expected):

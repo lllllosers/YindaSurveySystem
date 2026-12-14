@@ -247,7 +247,9 @@ def test_project_grants_subdivision_and_explicit_close(tmp_path: Path):
         records = clients["admin"].get(API + "/central-records", params={"engineering_asset_uid": asset_uid}).json()
         assert records["total"] == 2
         assert clients["admin"].get(API + f"/central-records/{formal_uid}/media/{media['media_uid']}").content == blob
-        assert clients["team"].get(API + f"/central-records/{formal_uid}").status_code == 403
+        assert clients["team"].get(API + f"/central-records/{formal_uid}").status_code == 200
+        assert clients["outside"].get(API + f"/central-records/{formal_uid}").status_code == 403
+        post("team", f"/delivery/records/{formal_uid}/revise", {"reason": "只读角色不能发起修订"}, 403)
         grant("center", "team", "team_lead")
         lead_ledger = clients["team"].get(API + "/central-records/engineering-assets", params={"search": first["asset_name"]})
         assert lead_ledger.status_code == 200, lead_ledger.text
@@ -279,6 +281,9 @@ def test_project_grants_subdivision_and_explicit_close(tmp_path: Path):
             files={"file": ("survey.pdf", b"%PDF-1.4\n%%EOF", "application/pdf")})
         assert report.status_code == 200, report.text
         archive = post("center", f"/delivery/projects/{project_uid}/close", {"reason": "模拟结项确认"})
+        post("center", f"/projects/{project_uid}/batches", {
+            "batch_name": "结项后禁止新增批次", "batch_code": "ARCHIVED-WRITE",
+        }, 409)
         frozen = next(item["sha256"] for item in archive["records"] if item["uid"] == formal_uid)
         original_version = clients["team"].get(API + f"/delivery/records/{formal_uid}/versions").json()["effective"]
         revised = post("surveyor", f"/delivery/records/{formal_uid}/revise", {"reason": "补正调查结论"})
@@ -305,7 +310,8 @@ def test_project_grants_subdivision_and_explicit_close(tmp_path: Path):
             import json
             assert json.loads(bundle.read(f"records/{formal_uid}.json")) == original_version
             assert frozen in bundle.read("archive.json").decode()
-            assert any(name.startswith("reports/") for name in bundle.namelist())
+            reports = [name for name in bundle.namelist() if name.startswith("reports/")]
+            assert len(reports) == 1 and bundle.read(reports[0]) == b"%PDF-1.4\n%%EOF"
         stats = clients["team"].get(API + "/delivery/statistics", params={"project_uid": project_uid}).json()
         assert stats["formal_count"] == len(archive["records"])
         assert stats["engineering_count"] < stats["formal_count"]

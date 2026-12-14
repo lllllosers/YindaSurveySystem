@@ -88,24 +88,51 @@ def business_snapshot(connection, tables, files, storage):
     quote = connection.dialect.identifier_preparer.quote_identifier
     counts = {name: connection.scalar(text(f"SELECT count(*) FROM public.{quote(name)}"))
               for name in sorted(tables) if name != "auth_sessions"}
-    references = connection.execute(text("""
+    historical_media = """
+        UNION SELECT item->>'media_uid', item->>'current_submission_uid', item->>'package_path',
+                     (item->>'file_size')::bigint, item->>'file_sha256', NULL::text
+        FROM public.formal_versions, json_array_elements(snapshot_json->'media') AS item
+    """ if "formal_versions" in tables else ""
+    media_references = f"""
+        SELECT media_uid::text, current_submission_uid::text, package_path::text, file_size, file_sha256::text,
+               NULL::text AS storage_path
+        FROM public.central_survey_media
+        UNION SELECT item->>'media_uid', item->>'current_submission_uid', item->>'package_path',
+                     (item->>'file_size')::bigint, item->>'file_sha256', item->>'storage_relative_path'
+        FROM public.online_survey_entries, json_array_elements(media_json) AS item
+        {historical_media}
+    """
+    references = connection.execute(text(f"""
         SELECT stored_relative_path, file_sha256 FROM public.survey_tasks
         UNION SELECT stored_relative_path, file_sha256 FROM public.result_submissions
-        UNION SELECT substring(package_path FROM 8), file_sha256
-              FROM public.central_survey_media WHERE package_path LIKE 'online:%'
-        UNION SELECT item->>'storage_relative_path', item->>'file_sha256'
-              FROM public.online_survey_entries, json_array_elements(media_json) AS item
+        UNION SELECT coalesce(CASE WHEN package_path LIKE 'online:%' THEN substring(package_path FROM 8) END,
+                              storage_path), file_sha256
+              FROM ({media_references}) AS media
+              WHERE package_path LIKE 'online:%' OR package_path IS NULL OR storage_path IS NOT NULL
     """))
     seen = set()
     for name, digest in references:
         if not storage_relative(name) or name not in files or files[name]["sha256"] != digest:
             raise RuntimeError("数据库中的任务包、成果包或独立影像与 storage 不一致，请核对文件及存储检查记录。")
         seen.add(name)
-    packaged = connection.execute(text("""
-        SELECT r.stored_relative_path, m.package_path, m.file_size, m.file_sha256
-        FROM public.central_survey_media m
+    if "formal_versions" in tables:
+        reports = connection.execute(text("""
+            SELECT project_uid, item FROM public.projects, json_array_elements(reports_json) AS item
+            UNION ALL
+            SELECT project_uid, item FROM public.projects, json_array_elements(archive_json->'reports') AS item
+        """))
+        for project_uid, item in reports:
+            name = f"storage/project_reports/{project_uid}/{item['uid']}{Path(item['filename']).suffix.lower()}"
+            if (not storage_relative(name) or name not in files or files[name]["sha256"] != item["sha256"]
+                    or files[name]["size"] != item["size"]):
+                raise RuntimeError("项目报告或结项归档引用与存储文件不一致。")
+            seen.add(name)
+    packaged = connection.execute(text(f"""
+        SELECT DISTINCT r.stored_relative_path, m.package_path, m.file_size, m.file_sha256, m.media_uid
+        FROM ({media_references}) m
         LEFT JOIN public.result_submissions r ON r.submission_uid=m.current_submission_uid
-        WHERE m.package_path NOT LIKE 'online:%' ORDER BY r.stored_relative_path
+        WHERE m.package_path NOT LIKE 'online:%' AND m.storage_path IS NULL
+        ORDER BY r.stored_relative_path
     """))
     media_count = 0
     for name, items in groupby(packaged, key=lambda item: item[0]):
@@ -115,7 +142,7 @@ def business_snapshot(connection, tables, files, storage):
         safe_path(archive_path)
         try:
             with ZipFile(archive_path) as archive:
-                for _, member, expected_size, digest in items:
+                for _, member, expected_size, digest, _ in items:
                     with archive.open(member) as stream:
                         if (archive.getinfo(member).file_size != expected_size
                                 or hashlib.file_digest(stream, "sha256").hexdigest() != digest):

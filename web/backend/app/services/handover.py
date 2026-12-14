@@ -247,7 +247,7 @@ def register_asset(db, snapshot, source_uid):
 
 def ensure_project_batch(db, snapshot):
     record = snapshot["record"]
-    project = db.scalar(select(Project).where(Project.project_uid == record["project_uid"]))
+    project = db.scalar(select(Project).where(Project.project_uid == record["project_uid"]).with_for_update())
     if project is None:
         project = Project(project_uid=record["project_uid"], name=snapshot["project"]["name"] or "Desktop 历史项目",
                           short_name=snapshot["project"]["short_name"], managed=False)
@@ -303,12 +303,12 @@ def apply_record(db, item, actor, action, notes):
     if item.action_json:
         raise ValueError("该版本已经处理。")
     db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:uid))"), {"uid": item.source_uid})
-    current = formal_records.locked_record(db, item.source_uid)
-    if conflict := record_conflict(db, snapshot):
-        raise ValueError(conflict)
     project, batch = ensure_project_batch(db, snapshot)
     if project.archive_json:
         raise ValueError("项目已结项，历史接续需先核对归档。")
+    current = formal_records.locked_record(db, item.source_uid)
+    if conflict := record_conflict(db, snapshot):
+        raise ValueError(conflict)
     if action == "formal":
         if item.stage not in {"completed", "reported", "unknown"} or not notes.strip():
             raise ValueError("历史正式成果须经核实并填写确认依据。")

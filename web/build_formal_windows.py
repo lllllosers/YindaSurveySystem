@@ -65,7 +65,7 @@ def main():
         parser.error("--rc must be a positive integer")
     built_at = datetime.now().astimezone()
     stamp = built_at.strftime("%Y%m%d-%H%M%S-%f")
-    version_tag = f"v{WEB_VERSION}" + (f"-rc{args.rc}" if args.rc is not None else "")
+    version_tag = f"v{WEB_VERSION}" + (f"-rc.{args.rc}" if args.rc is not None else "")
     stage = WEB / "build" / "formal-v1" / stamp
     output = WEB / "release" / "web-center-windows" / f"{version_tag}_{built_at:%Y%m%d}"
     if not args.smoke_only and output.exists():

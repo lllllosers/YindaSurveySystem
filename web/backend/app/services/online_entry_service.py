@@ -527,7 +527,9 @@ def snapshot(row: OnlineSurveyEntry) -> dict:
 def submit_entry(db: Session, row: OnlineSurveyEntry, project: Project, actor: User) -> OnlineSurveyEntry:
     if row.status not in {"draft", "rejected"}:
         raise OnlineEntryStateError("只有草稿或退回记录可以提交。")
-    db.scalar(select(Project.id).where(Project.id == project.id).with_for_update())
+    db.refresh(project, with_for_update=True)
+    if project.archive_json and not row.revision_base_sha256:
+        raise OnlineEntryStateError("该项目已经结项。")
     errors = validate_for_submit(db, row)
     if errors:
         raise ValueError("；".join(errors[:8]))
@@ -655,7 +657,9 @@ def _import_approved(db: Session, row: OnlineSurveyEntry, task: SurveyTask, proj
                 digest.update(chunk)
         if path.stat().st_size != item["file_size"] or digest.hexdigest() != item["file_sha256"]:
             raise OnlineEntryStateError("影像文件完整性校验失败，无法完成正式入库。")
-    db.scalar(select(Project.id).where(Project.id == project.id).with_for_update())
+    db.refresh(project, with_for_update=True)
+    if project.archive_json and not row.revision_base_sha256:
+        raise OnlineEntryStateError("该项目已经结项。")
     errors = validate_for_submit(db, row)
     if errors:
         raise OnlineEntryStateError("；".join(errors[:8]))

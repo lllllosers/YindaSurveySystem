@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 from pathlib import Path
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.auth import User
@@ -19,6 +20,7 @@ from app.models.central_record import (
 from app.models.result_submission import ResultSubmission
 from app.models.online_entry import OnlineSurveyEntry
 from app.models.survey_task import SurveyTask
+from shared.forms.engineering.registry import get_engineering_form_definition
 from shared.protocol.result_package_reader import inspect_survey_result_package
 from shared.protocol.revision import canonical_json, classify_revision_values
 
@@ -55,6 +57,8 @@ class PreflightResult:
     summary: dict[str, int]
     documents: PackageDocuments | None
     task: SurveyTask | None
+    changed_records: frozenset[str] = frozenset()
+    changed_assets: frozenset[str] = frozenset()
 
     @property
     def error_count(self) -> int:
@@ -157,6 +161,7 @@ def _compare_revision(
     existing_payload: dict,
     *,
     kind: str,
+    same_children: bool = True,
 ) -> str:
     digest = _content_hash(incoming, kind=kind)
     detailed_state, _ = classify_revision_values(
@@ -164,7 +169,7 @@ def _compare_revision(
             canonical_json(_identity_signature(existing_payload, kind=kind))
             == canonical_json(_identity_signature(incoming, kind=kind))
         ),
-        same_content=digest == existing_hash,
+        same_content=digest == existing_hash and same_children,
         incoming_revision=incoming.get("revision_no"),
         local_revision=existing_revision,
         # The central library does not edit accepted packages in place, so its
@@ -173,7 +178,21 @@ def _compare_revision(
     )
     if detailed_state in {"identity_conflict", "same_revision_conflict", "diverged"}:
         return "conflict"
+    if detailed_state == "update":
+        return "updated"
     return detailed_state
+
+
+def _children(rows, key, *, media=False):
+    by_record = defaultdict(dict)
+    for item in rows:
+        ignored = {"created_at", "updated_at"}
+        if media:
+            ignored.update({"package_path", "stored_relative_path"})
+        by_record[item["survey_record_uid"]][item[key]] = {
+            name: value for name, value in item.items() if name not in ignored
+        }
+    return by_record
 
 
 def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> PreflightResult:
@@ -198,6 +217,10 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
         _issue(issues, "STRUCTURE_CHECK_REQUIRED", "成果包结构检查未通过，不能执行业务预检。")
         return PreflightResult(tuple(issues), summary, None, None)
 
+    with path.open("rb") as source:
+        if file_digest(source, "sha256").hexdigest() != row.file_sha256:
+            _issue(issues, "PACKAGE_CHANGED", "已接收成果包的摘要不一致，请重新接收原包。")
+            return PreflightResult(tuple(issues), summary, None, None)
     documents = _load_desktop_package(path, issues)
     if documents is None:
         return PreflightResult(tuple(issues), summary, None, None)
@@ -244,7 +267,7 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
         str(item.get("form_code")) for item in frozen.get("forms", [])
         if isinstance(item, dict)
     }
-    asset_uids = {str(item.get("engineering_asset_uid")) for item in documents.assets}
+    assets_by_uid = {str(item.get("engineering_asset_uid")): item for item in documents.assets}
     record_uids = {str(item.get("survey_record_uid")) for item in documents.records}
     form_code_by_asset = {
         str(item.get("engineering_asset_uid") or ""): str(
@@ -252,6 +275,8 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
         )
         for item in documents.records
     }
+    for uid in assets_by_uid.keys() - form_code_by_asset.keys():
+        _issue(issues, "ASSET_WITHOUT_RECORD", "成果包的工程未关联本次任务调查记录。", entity_uid=uid)
 
     assigned_assets = frozen.get("engineering_asset_uids")
     for record in documents.records:
@@ -277,8 +302,15 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
         form = record.get("form") if isinstance(record.get("form"), dict) else {}
         if form.get("form_code") not in form_codes:
             _issue(issues, "RECORD_FORM_NOT_AUTHORIZED", "调查记录使用了任务未冻结的表单。", entity_uid=uid)
-        if record.get("engineering_asset_uid") not in asset_uids:
+        asset = assets_by_uid.get(record.get("engineering_asset_uid"))
+        if asset is None:
             _issue(issues, "RECORD_ASSET_MISSING", "调查记录引用的工程对象不在成果包内。", entity_uid=uid)
+        else:
+            definition = get_engineering_form_definition(form.get("form_code") or "")
+            if (asset.get("organization_unit_uid") != record.get("organization_unit_uid")
+                    or asset.get("canal_unit_uid") != record.get("canal_unit_uid")
+                    or definition is None or asset.get("asset_type") != definition.asset_type):
+                _issue(issues, "ASSET_RECORD_MISMATCH", "工程归属、渠道或类型与调查记录及冻结表不一致。", entity_uid=uid)
         if record.get("record_status") != "completed":
             _issue(issues, "RECORD_NOT_COMPLETED", "成果包只能提交已完成调查记录。", entity_uid=uid)
 
@@ -296,6 +328,7 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
             select(CentralEngineeringAsset).where(CentralEngineeringAsset.engineering_asset_uid.in_(incoming_asset_uids))
         )
     } if incoming_asset_uids else {}
+    changed_assets = set()
     for item in documents.assets:
         uid = str(item.get("engineering_asset_uid") or "")
         existing = existing_assets.get(uid)
@@ -326,6 +359,7 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
                 if duplicate is not None or pending_web is not None:
                     _issue(issues, "ASSET_POSSIBLE_DUPLICATE", "中心已有相同项目、渠道、单位和名称的调查对象，请核对后再入库，避免 Web 与桌面端重复建档。", entity_uid=uid)
             summary["new_assets"] += 1
+            changed_assets.add(uid)
             continue
         state = _compare_revision(item, existing.revision_no, existing.content_sha256, existing.payload_json, kind="asset")
         summary[f"{state}_assets"] += 1
@@ -333,6 +367,12 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
             _issue(issues, "ASSET_STALE", "工程对象版本早于中心现有版本。", entity_uid=uid)
         elif state == "conflict":
             _issue(issues, "ASSET_REVISION_CONFLICT", "工程对象同一版本包含不同内容。", entity_uid=uid)
+        elif state == "updated":
+            if db.scalar(select(CentralSurveyRecord.id).where(CentralSurveyRecord.engineering_asset_uid == uid, or_(
+                    CentralSurveyRecord.payload_json["source_channel"].as_string() == "web_online_entry",
+                    CentralSurveyRecord.record_status == "voided")).limit(1)):
+                _issue(issues, "ASSET_WEB_PROTECTED", "工程关联 Web 正式调查，不能以源成果包改写。", entity_uid=uid)
+            changed_assets.add(uid)
 
     incoming_record_uids = [str(item.get("survey_record_uid") or "") for item in documents.records]
     existing_records = {
@@ -341,13 +381,24 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
             select(CentralSurveyRecord).where(CentralSurveyRecord.survey_record_uid.in_(incoming_record_uids))
         )
     } if incoming_record_uids else {}
+    prior_inspections = _children((item.payload_json for item in db.scalars(select(CentralInspectionResult).where(
+        CentralInspectionResult.survey_record_uid.in_(existing_records)))), "item_code")
+    prior_media = _children(({**item.payload_json, "file_sha256": item.file_sha256, "file_size": item.file_size}
+        for item in db.scalars(select(CentralSurveyMedia).where(
+            CentralSurveyMedia.survey_record_uid.in_(existing_records)))), "media_uid", media=True)
+    next_inspections = _children(documents.inspections, "item_code")
+    next_media = _children(documents.media, "media_uid", media=True)
+    changed_records = set()
     for item in documents.records:
         uid = str(item.get("survey_record_uid") or "")
         existing = existing_records.get(uid)
         if existing is None:
             summary["new_records"] += 1
+            changed_records.add(uid)
             continue
-        state = _compare_revision(item, existing.revision_no, existing.content_sha256, existing.payload_json, kind="record")
+        same_children = prior_inspections[uid] == next_inspections[uid] and prior_media[uid] == next_media[uid]
+        state = _compare_revision(item, existing.revision_no, _content_hash(existing.payload_json, kind="record"),
+                                  existing.payload_json, kind="record", same_children=same_children)
         if (state != "existing" and (existing.record_status == "voided"
                 or existing.payload_json.get("source_channel") == "web_online_entry")):
             _issue(issues, "RECORD_WEB_PROTECTED", "该成果须经 Web 正式修订，不能以源成果包覆盖。", entity_uid=uid)
@@ -355,7 +406,12 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
         if state == "stale":
             _issue(issues, "RECORD_STALE", "调查记录版本早于中心现有版本。", entity_uid=uid)
         elif state == "conflict":
-            _issue(issues, "RECORD_REVISION_CONFLICT", "调查记录同一版本包含不同内容。", entity_uid=uid)
+            _issue(issues, "RECORD_REVISION_CONFLICT", "调查记录同一版本的正文、评价或影像不一致。", entity_uid=uid)
+        elif state == "updated":
+            if not (prior_inspections[uid].keys() <= next_inspections[uid].keys()
+                    and prior_media[uid].keys() <= next_media[uid].keys()):
+                _issue(issues, "RECORD_INCOMPLETE_REPLACEMENT", "新版缺少原成果的评价或影像，请补齐或走正式修订。", entity_uid=uid)
+            changed_records.add(uid)
 
     inspection_keys = [(str(item.get("survey_record_uid") or ""), str(item.get("item_code") or "")) for item in documents.inspections]
     for record_uid, item_code in inspection_keys:
@@ -368,13 +424,16 @@ def evaluate_preflight(db: Session, row: ResultSubmission, path: Path) -> Prefli
         summary["existing_inspections" if existing else "new_inspections"] += 1
 
     media_uids = [str(item.get("media_uid") or "") for item in documents.media]
-    existing_media = set(
-        db.scalars(select(CentralSurveyMedia.media_uid).where(CentralSurveyMedia.media_uid.in_(media_uids)))
-    ) if media_uids else set()
-    for uid in media_uids:
+    existing_media = dict(tuple(item) for item in db.execute(
+        select(CentralSurveyMedia.media_uid, CentralSurveyMedia.survey_record_uid)
+        .where(CentralSurveyMedia.media_uid.in_(media_uids)))) if media_uids else {}
+    for item in documents.media:
+        uid = item["media_uid"]
+        if uid in existing_media and existing_media[uid] != item["survey_record_uid"]:
+            _issue(issues, "MEDIA_IDENTITY_CONFLICT", "影像 UID 已属于其他调查记录。", entity_uid=uid)
         summary["existing_media" if uid in existing_media else "new_media"] += 1
 
-    return PreflightResult(tuple(issues), summary, documents, task)
+    return PreflightResult(tuple(issues), summary, documents, task, frozenset(changed_records), frozenset(changed_assets))
 
 
 def _save_preflight(row: ResultSubmission, result: PreflightResult) -> None:
@@ -437,7 +496,8 @@ def import_submission(db: Session, row: ResultSubmission, path: Path) -> dict[st
     from app.models.project import Project
     from app.services import formal_records
 
-    db.scalar(select(Project.id).where(Project.project_uid == row.project_uid).with_for_update())
+    db.scalar(select(Project).where(Project.project_uid == row.project_uid).with_for_update()
+              .execution_options(populate_existing=True))
     preflight = evaluate_preflight(db, row, path)
     if preflight.error_count or preflight.documents is None:
         # No formal data has been written. Persist the invalidated approval so
@@ -446,21 +506,28 @@ def import_submission(db: Session, row: ResultSubmission, path: Path) -> dict[st
         db.commit()
         raise WorkflowStateError("成果在入库前复检发现问题，请重新执行业务预检。")
     documents = preflight.documents
-    changed_records: set[str] = set()
-    incoming_record_uids: set[str] = {
-        str(item["survey_record_uid"])
-        for item in documents.records
-    }
+    changed_records = preflight.changed_records
+    asset_digests = {item["engineering_asset_uid"]: _content_hash(item, kind="asset") for item in documents.assets}
+    for existing in db.scalars(select(CentralSurveyRecord).where(or_(
+            CentralSurveyRecord.survey_record_uid.in_(changed_records),
+            CentralSurveyRecord.engineering_asset_uid.in_(preflight.changed_assets)))):
+        formal_records.preserve(db, existing)
+        if existing.survey_record_uid not in changed_records:
+            existing.content_sha256 = sha256(_canonical({
+                "prior": existing.content_sha256, "asset": asset_digests[existing.engineering_asset_uid],
+            }).encode("utf-8")).hexdigest()
+    inspections = _children(documents.inspections, "item_code")
+    media = _children(documents.media, "media_uid", media=True)
 
     for item in documents.assets:
         uid = str(item["engineering_asset_uid"])
+        if uid not in preflight.changed_assets:
+            continue
         existing = db.scalar(select(CentralEngineeringAsset).where(CentralEngineeringAsset.engineering_asset_uid == uid))
-        digest = _content_hash(item, kind="asset")
+        digest = asset_digests[uid]
         if existing is None:
             existing = CentralEngineeringAsset(engineering_asset_uid=uid)
             db.add(existing)
-        elif digest == existing.content_sha256:
-            continue
         existing.project_uid = str(item["project_uid"])
         existing.asset_name = item.get("asset_name")
         existing.asset_type = item.get("asset_type")
@@ -474,15 +541,12 @@ def import_submission(db: Session, row: ResultSubmission, path: Path) -> dict[st
 
     for item in documents.records:
         uid = str(item["survey_record_uid"])
-        existing = db.scalar(select(CentralSurveyRecord).where(CentralSurveyRecord.survey_record_uid == uid))
-        digest = _content_hash(item, kind="record")
-        if existing is not None and digest == existing.content_sha256:
+        if uid not in changed_records:
             continue
+        existing = db.scalar(select(CentralSurveyRecord).where(CentralSurveyRecord.survey_record_uid == uid))
         if existing is None:
             existing = CentralSurveyRecord(survey_record_uid=uid, imported_at=datetime.now().astimezone())
             db.add(existing)
-        else:
-            formal_records.preserve(db, existing)
         form = item.get("form") if isinstance(item.get("form"), dict) else {}
         existing.engineering_asset_uid = str(item["engineering_asset_uid"])
         existing.project_uid = str(item["project_uid"])
@@ -494,27 +558,28 @@ def import_submission(db: Session, row: ResultSubmission, path: Path) -> dict[st
         existing.source_management_scope_uid = item.get("source_management_scope_uid")
         existing.record_status = item.get("record_status")
         existing.revision_no = max(1, int(item.get("revision_no") or 1))
-        existing.content_sha256 = digest
+        existing.content_sha256 = sha256(_canonical({
+            "record": _content_hash(item, kind="record"), "revision": existing.revision_no,
+            "asset": asset_digests[existing.engineering_asset_uid], "inspections": inspections[uid], "media": media[uid],
+        }).encode("utf-8")).hexdigest()
         existing.payload_json = item
         existing.current_submission_uid = row.submission_uid
-        changed_records.add(uid)
 
-    # 分项评价和影像没有独立版本号。每次正式导入都以成果包中的
-    # 完整子集合替换中心现有值，避免主记录未变时遗漏子项更新。
-    if incoming_record_uids:
+    # 只有新记录或通过完整性复检的新版本才替换子集合。
+    if changed_records:
         db.execute(
             delete(CentralInspectionResult).where(
-                CentralInspectionResult.survey_record_uid.in_(incoming_record_uids)
+                CentralInspectionResult.survey_record_uid.in_(changed_records)
             )
         )
         db.execute(
             delete(CentralSurveyMedia).where(
-                CentralSurveyMedia.survey_record_uid.in_(incoming_record_uids)
+                CentralSurveyMedia.survey_record_uid.in_(changed_records)
             )
         )
         db.flush()
     for item in documents.inspections:
-        if str(item.get("survey_record_uid")) in incoming_record_uids:
+        if str(item.get("survey_record_uid")) in changed_records:
             db.add(CentralInspectionResult(
                 survey_record_uid=str(item["survey_record_uid"]),
                 item_code=str(item["item_code"]),
@@ -522,7 +587,7 @@ def import_submission(db: Session, row: ResultSubmission, path: Path) -> dict[st
                 current_submission_uid=row.submission_uid,
             ))
     for item in documents.media:
-        if str(item.get("survey_record_uid")) in incoming_record_uids:
+        if str(item.get("survey_record_uid")) in changed_records:
             db.add(CentralSurveyMedia(
                 media_uid=str(item["media_uid"]),
                 survey_record_uid=str(item["survey_record_uid"]),
