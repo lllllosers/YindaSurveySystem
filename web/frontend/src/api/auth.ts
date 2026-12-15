@@ -17,7 +17,7 @@ export interface PersonProfile {
   standing_duty?: StandingDuty | null;
   requested_duty?: StandingDuty | null;
 }
-export interface Department { uid: string; name: string; kind: "department" | "office" }
+export interface Department { uid: string; name: string; kind: "headquarters" | "department" | "office" }
 export interface InvitationPolicy {
   department_uid?: string | null;
   standing_duty?: StandingDuty | null;

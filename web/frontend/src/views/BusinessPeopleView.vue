@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 
+import { listDepartments, type Department } from "../api/auth";
 import { batchGrant, businessRoleLabels, copyGrants, findPersonnel, inviteForProject, listGrants, revokeGrant, saveGrant, saveTeam,
   type BusinessRole, type Grant, type GrantReport, type Person } from "../api/business";
 import { getMasterDataSnapshot, type MasterDataSnapshot } from "../api/masterData";
@@ -14,6 +15,7 @@ const route = useRoute();
 const props = defineProps<{ team?: boolean }>();
 const projects = ref<Project[]>([]);
 const master = ref<MasterDataSnapshot>();
+const departments = ref<Department[]>([]);
 const projectUid = ref("");
 const project = computed(() => projects.value.find((item) => item.project_uid === projectUid.value));
 const rows = ref<Grant[]>([]);
@@ -31,7 +33,7 @@ const report = ref<GrantReport[]>([]);
 const reviewVisible = ref(false);
 const action = ref<(confirm: boolean) => Promise<GrantReport[]>>();
 const inviteVisible = ref(false);
-const projectInvite = reactive({ label: "", code: "", max_uses: 20, valid_days: 7 });
+const projectInvite = reactive({ label: "", code: "", department_uid: "", max_uses: 20, valid_days: 7 });
 let peopleRequest = 0;
 const officeRoles: BusinessRole[] = ["office_head", "surveyor"];
 const departmentRoles: BusinessRole[] = ["team_member", "department_head"];
@@ -51,7 +53,11 @@ const unitOptions = computed(() => {
 const unitNames = computed(() => new Map(
   [...(master.value?.departments ?? []), ...(master.value?.offices ?? [])].map((unit) => [unit.stable_uid, unit.name]),
 ));
-const departments = computed(() => [...(master.value?.departments ?? []), ...(master.value?.offices ?? [])]);
+const departmentNames = computed(() => new Map(departments.value.map(item => [item.uid, item.name])));
+const canChooseAffiliation = computed(() => auth.isAdmin || auth.user?.business_roles?.includes("center") ||
+  auth.user?.assignments?.some(row => row.project_uid === projectUid.value && row.role === "team_lead"));
+const assignableDepartments = computed(() => canChooseAffiliation.value ? departments.value :
+  departments.value.filter(item => item.uid === form.unit_uid));
 const recommendation = computed(() => {
   const duties = selected.value.map(uid => peopleByUid.get(uid)?.standing_duty);
   if (!duties.length || !duties[0] || !duties.every(duty => duty === duties[0])) return "";
@@ -86,6 +92,9 @@ watch([projectUid, () => form.role, () => form.unit_uid, department], () => {
   selected.value = [];
   void searchPeople();
 });
+watch(assignableDepartments, (options) => {
+  if (!options.some(item => item.uid === form.department_uid)) form.department_uid = "";
+});
 
 async function searchPeople(term = "") {
   const request = ++peopleRequest;
@@ -104,12 +113,14 @@ async function searchPeople(term = "") {
 
 onMounted(async () => {
   try {
-    const [data, snapshot] = await Promise.all([
+    const [data, snapshot, affiliations] = await Promise.all([
       listProjects(),
       auth.hasPermission("master_data.read") ? getMasterDataSnapshot() : Promise.resolve(undefined),
+      listDepartments(),
     ]);
     projects.value = data.filter((item) => item.managed);
     master.value = snapshot;
+    departments.value = affiliations;
     projectUid.value = projects.value.find((item) => item.project_uid === route.query.project)?.project_uid
       ?? ((!auth.isAdmin || props.team) ? projects.value[0]?.project_uid ?? "" : "");
     form.role = roleOptions.value[0] ?? "";
@@ -137,9 +148,9 @@ async function submit() {
     const { username, role, unit_uid, display_name, password } = form;
     await saveGrant({
       username, role, unit_uid: unit_uid || null, project_uid: projectUid.value || null,
-      display_name, password, department_uid: form.department_uid || unit_uid || null,
+      display_name, password, department_uid: form.department_uid,
     }, createAccount.value);
-    Object.assign(form, { username: "", display_name: "", password: "" });
+    Object.assign(form, { username: "", display_name: "", password: "", department_uid: "" });
     await refresh();
     ElMessage.success("业务授权已保存");
   } catch (error) { showError(error); }
@@ -166,10 +177,16 @@ async function commitGrants() {
   finally { busy.value = false; }
 }
 
+function openProjectInvite() {
+  projectInvite.code = "";
+  projectInvite.department_uid = form.department_uid;
+  inviteVisible.value = true;
+}
+
 async function makeProjectInvite() {
   try {
     projectInvite.code = (await inviteForProject({ label: projectInvite.label, role: "participant", standing_duty: "staff",
-      department_uid: form.unit_uid, project_uid: projectUid.value, project_role: form.role,
+      department_uid: projectInvite.department_uid, project_uid: projectUid.value, project_role: form.role,
       project_unit_uid: form.unit_uid, max_uses: projectInvite.max_uses, valid_days: projectInvite.valid_days })).code;
   } catch (error) { showError(error); }
 }
@@ -230,16 +247,16 @@ async function revoke(row: Grant) {
         <el-form-item label="登录账号"><el-input v-model="form.username" maxlength="80" /></el-form-item>
         <el-form-item label="姓名"><el-input v-model="form.display_name" maxlength="120" /></el-form-item>
         <el-form-item label="初始密码"><el-input v-model="form.password" type="password" show-password autocomplete="new-password" /></el-form-item>
-        <el-form-item v-if="!form.unit_uid" label="所属部门"><el-select v-model="form.department_uid" filterable clearable><el-option v-for="unit in departments" :key="unit.stable_uid" :label="unit.name" :value="unit.stable_uid" /></el-select></el-form-item>
+        <el-form-item label="所属部门"><el-select v-model="form.department_uid" filterable placeholder="选择人员的行政部门"><el-option v-for="item in assignableDepartments" :key="item.uid" :label="item.name" :value="item.uid" /></el-select></el-form-item>
       </template>
       <template v-else>
-        <el-form-item label="筛选所属部门"><el-select v-model="department" filterable clearable><el-option v-for="unit in departments" :key="unit.stable_uid" :label="unit.name" :value="unit.stable_uid" /></el-select></el-form-item>
-        <el-form-item label="已有人员"><el-select v-model="selected" multiple filterable remote :remote-method="searchPeople" :loading="loadingPeople" placeholder="按姓名或用户名搜索"><el-option v-for="person in people" :key="person.user_uid" :label="`${person.display_name} · ${person.username} · ${unitNames.get(person.department_uid || '') || '资料待补全'}`" :value="person.user_uid" /></el-select></el-form-item>
+        <el-form-item label="筛选所属部门"><el-select v-model="department" filterable clearable><el-option v-for="item in departments" :key="item.uid" :label="item.name" :value="item.uid" /></el-select></el-form-item>
+        <el-form-item label="已有人员"><el-select v-model="selected" multiple filterable remote :remote-method="searchPeople" :loading="loadingPeople" placeholder="按姓名或用户名搜索"><el-option v-for="person in people" :key="person.user_uid" :label="`${person.display_name} · ${person.username} · ${departmentNames.get(person.department_uid || '') || '资料待补全'}`" :value="person.user_uid" /></el-select></el-form-item>
       </template>
       </div>
       <p v-if="recommendation">按常设职责推荐项目角色：{{ recommendation }}</p>
-      <el-button type="primary" native-type="submit" :loading="busy" :disabled="!form.role || (unitOptions.length > 0 && !form.unit_uid) || (createAccount ? !form.username || !form.display_name || form.password.length < 8 : !selected.length)">{{ createAccount ? "创建并授权" : "预览授权" }}</el-button>
-      <el-button v-if="projectUid && form.unit_uid && form.role" @click="projectInvite.code = ''; inviteVisible = true">发放项目注册邀请</el-button>
+      <el-button type="primary" native-type="submit" :loading="busy" :disabled="!form.role || (unitOptions.length > 0 && !form.unit_uid) || (createAccount ? !form.username || !form.display_name || form.password.length < 8 || !form.department_uid : !selected.length)">{{ createAccount ? "创建并授权" : "预览授权" }}</el-button>
+      <el-button v-if="projectUid && form.unit_uid && form.role" @click="openProjectInvite">发放项目注册邀请</el-button>
     </el-form>
   </el-card>
   <el-card v-if="project" shadow="never" class="business-card" style="margin-top:16px">
@@ -248,7 +265,7 @@ async function revoke(row: Grant) {
   </el-card>
   <el-dialog v-model="reviewVisible" title="人员授权范围" width="700px">
     <el-table :data="report" max-height="390" empty-text="没有可处理的授权">
-      <el-table-column prop="display_name" label="人员" /><el-table-column label="项目角色"><template #default="{ row }">{{ row.role ? businessRoleLabels[row.role as BusinessRole] : "—" }}</template></el-table-column>
+      <el-table-column prop="display_name" label="人员" /><el-table-column label="所属部门"><template #default="{ row }">{{ departmentNames.get(row.department_uid || "") || "—" }}</template></el-table-column><el-table-column label="项目角色"><template #default="{ row }">{{ row.role ? businessRoleLabels[row.role as BusinessRole] : "—" }}</template></el-table-column>
       <el-table-column label="责任单位"><template #default="{ row }">{{ unitNames.get(row.unit_uid) || "—" }}</template></el-table-column>
       <el-table-column label="处理结果"><template #default="{ row }">{{ row.reason || ({ ready: '待确认', duplicate: '已有授权', granted: '已授权' }[row.status as 'ready' | 'duplicate' | 'granted']) }}</template></el-table-column>
     </el-table>
@@ -256,9 +273,10 @@ async function revoke(row: Grant) {
   </el-dialog>
   <el-dialog v-model="inviteVisible" title="发放项目注册邀请" width="460px" @closed="projectInvite.code = ''">
     <p>{{ project?.name }} · {{ form.role && businessRoleLabels[form.role] }} · {{ unitNames.get(form.unit_uid) }}</p>
+    <el-form-item label="所属部门"><el-select v-model="projectInvite.department_uid" filterable placeholder="选择人员的行政部门"><el-option v-for="item in assignableDepartments" :key="item.uid" :label="item.name" :value="item.uid" /></el-select></el-form-item>
     <el-form label-position="top"><el-form-item label="邀请用途"><el-input v-model="projectInvite.label" maxlength="120" /></el-form-item><el-form-item label="人数上限"><el-input-number v-model="projectInvite.max_uses" :min="1" :max="200" /></el-form-item><el-form-item label="有效天数"><el-input-number v-model="projectInvite.valid_days" :min="1" :max="30" /></el-form-item></el-form>
     <el-input v-if="projectInvite.code" :model-value="projectInvite.code" readonly />
-    <template #footer><el-button v-if="!projectInvite.code" type="primary" :disabled="!projectInvite.label.trim()" @click="makeProjectInvite">生成口令</el-button></template>
+    <template #footer><el-button v-if="!projectInvite.code" type="primary" :disabled="!projectInvite.label.trim() || !projectInvite.department_uid" @click="makeProjectInvite">生成口令</el-button></template>
   </el-dialog>
 </template>
 

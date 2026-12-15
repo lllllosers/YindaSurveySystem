@@ -73,7 +73,7 @@ async function submit() {
 
 async function submitRegistration() {
   if (!(await registerFormRef.value?.validate())) return;
-  if (!registerForm.invite_code.trim() && !profile.department_uid && profile.requested_duty !== "center") {
+  if (!registerForm.invite_code.trim() && !profile.department_uid) {
     ElMessage.warning("请选择所属部门");
     return;
   }

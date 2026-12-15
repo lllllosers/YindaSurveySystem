@@ -94,17 +94,22 @@ def validated_office_scope(db: Session, role: str, office_uid: str | None) -> st
     return office_uid
 
 
+# Stable personnel affiliation, outside the survey organization registry.
+HEADQUARTERS_UID = "71bf15896f0f41d0ac7580ac267f2f87"
+
+
 def validate_department(db: Session, uid: str | None) -> str | None:
-    if uid and not any(db.scalar(select(model.id).where(model.stable_uid == uid)) is not None
+    if uid and uid != HEADQUARTERS_UID and not any(db.scalar(select(model.id).where(model.stable_uid == uid)) is not None
                        for model in (MasterDepartment, MasterOffice)):
         raise ValueError("请选择已存在的所属部门。")
     return uid
 
 
 def departments(db: Session) -> list[dict]:
-    return [dict(uid=row.stable_uid, name=row.name, kind=kind)
+    choices = [dict(uid=row.stable_uid, name=row.name, kind=kind)
             for model, kind in ((MasterDepartment, "department"), (MasterOffice, "office"))
             for row in db.scalars(select(model).where(model.status == "active").order_by(model.sort_order, model.name))]
+    return [dict(uid=HEADQUARTERS_UID, name="机关", kind="headquarters"), *choices]
 
 
 def profile_values(row) -> dict:

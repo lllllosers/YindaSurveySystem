@@ -7,7 +7,7 @@ defineProps<{ record: PersonProfile; departments: Department[]; self?: boolean; 
 <template>
   <div class="person-fields">
     <el-form-item v-if="!self" label="所属部门">
-      <el-select v-model="record.department_uid" filterable clearable placeholder="选择中心部门、管理处或水管所" @clear="record.department_uid = null">
+      <el-select v-model="record.department_uid" filterable clearable placeholder="选择机关、管理处或水管所" @clear="record.department_uid = null">
         <el-option v-for="item in departments" :key="item.uid" :label="item.name" :value="item.uid" />
       </el-select>
     </el-form-item>

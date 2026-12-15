@@ -73,16 +73,28 @@ def grant_read(row: BusinessGrant, user: User, *, can_revoke: bool = True) -> di
     }
 
 
-def personnel_scope(db: Session, actor: User, project: Project | None, unit_uid: str | None):
+def manages_project_personnel(actor: User, project: Project | None) -> bool:
+    return bool(project and "team_lead" in business.roles(actor, project.id))
+
+
+def personnel_scope(actor: User, project: Project | None, unit_uid: str | None):
     if actor.role == "admin" or business.is_center(actor):
         return true()
-    current = select(BusinessGrant.user_uid).where(BusinessGrant.project_id == project.id,
-                                                  BusinessGrant.revoked_at.is_(None))
+    current = select(BusinessGrant.user_uid).where(
+        BusinessGrant.project_id == project.id, BusinessGrant.revoked_at.is_(None),
+    )
     if unit_uid is None:
         return User.user_uid.in_(current)
     offices = select(MasterOffice.stable_uid).where(MasterOffice.parent_department_uid == unit_uid)
-    return or_(User.department_uid == unit_uid, User.department_uid.in_(offices), User.office_scope_uid == unit_uid,
-               User.user_uid.in_(current.where(BusinessGrant.unit_uid == unit_uid)))
+    if not manages_project_personnel(actor, project):
+        current = current.where(BusinessGrant.unit_uid == unit_uid)
+    return or_(User.department_uid == unit_uid, User.department_uid.in_(offices),
+               User.department_uid.is_(None) & (User.office_scope_uid == unit_uid), User.user_uid.in_(current))
+
+
+def can_set_personnel_department(actor: User, project: Project | None, department_uid: str | None, unit_uid: str | None) -> bool:
+    return (department_uid == unit_uid or actor.role == "admin" or business.is_center(actor)
+            or manages_project_personnel(actor, project))
 
 
 def person_payload(user: User) -> dict:
@@ -98,7 +110,7 @@ def find_personnel(db: Db, actor: People, project_uid: DepartmentUid | None = No
     if not business.can_grant(db, actor, project, role, unit_uid):
         business.forbid()
     query = select(User).where(User.is_active.is_(True), User.is_approved.is_(True),
-                              personnel_scope(db, actor, project, unit_uid))
+                              personnel_scope(actor, project, unit_uid))
     if department_uid:
         query = query.where(or_(User.department_uid == department_uid,
                                 User.department_uid.is_(None) & (User.office_scope_uid == department_uid)))
@@ -117,7 +129,7 @@ def scoped_invite(payload: InviteCreate, request: Request, db: Db, actor: People
     target = payload.project_unit_uid
     if not business.can_grant(db, actor, project, payload.project_role, target):
         business.forbid()
-    if actor.role != "admin" and not business.is_center(actor) and (not target or payload.department_uid != target):
+    if not can_set_personnel_department(actor, project, payload.department_uid, target):
         business.forbid()
     try:
         invite, code = auth_service.create_invite(db, payload, actor)
@@ -157,7 +169,7 @@ def batch_grants(payload: BatchGrant, request: Request, db: Db, actor: People):
     if (project and project.archive_json) or not business.can_grant(db, actor, project, payload.role, payload.unit_uid):
         business.forbid()
     query = select(User).where(User.user_uid.in_(payload.user_uids),
-                               personnel_scope(db, actor, project, payload.unit_uid)).order_by(User.id)
+                               personnel_scope(actor, project, payload.unit_uid)).order_by(User.id)
     rows = list(db.scalars(query.with_for_update() if payload.confirm else query))
     report = process_grants(db, project, actor, [(user, payload.role, payload.unit_uid) for user in rows], payload.confirm)
     found = {user.user_uid for user in rows}
@@ -249,12 +261,12 @@ def post_account(payload: AccountCreate, request: Request, db: Db, actor: People
     project = project_for(db, payload.project_uid, lock=True)
     if not business.can_grant(db, actor, project, payload.role, payload.unit_uid):
         business.forbid()
-    if payload.department_uid and payload.department_uid != payload.unit_uid and actor.role != "admin" and not business.is_center(actor):
+    if not can_set_personnel_department(actor, project, payload.department_uid, payload.unit_uid):
         business.forbid()
     try:
         user = auth_service.create_user(db, UserCreate(
             username=payload.username, display_name=payload.display_name,
-            password=payload.password, role="participant", department_uid=payload.department_uid or payload.unit_uid,
+            password=payload.password, role="participant", department_uid=payload.department_uid,
             gender=payload.gender, phone=payload.phone, job_title=payload.job_title,
         ), commit=False)
         result = save_grant(db, project, actor, user, payload)
