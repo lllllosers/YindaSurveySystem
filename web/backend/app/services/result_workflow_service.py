@@ -459,6 +459,9 @@ def run_preflight(db: Session, row: ResultSubmission, path: Path) -> PreflightRe
         raise WorkflowStateError("已经正式入库的成果不能重新预检。")
     result = evaluate_preflight(db, row, path)
     _save_preflight(row, result)
+    from app.services.collaboration import package_event
+
+    package_event(db, row)
     db.commit()
     db.refresh(row)
     return result
@@ -485,6 +488,9 @@ def review_submission(
     row.reviewed_by_user_uid = reviewer.user_uid
     row.reviewed_by_username = reviewer.username
     row.reviewed_at = datetime.now().astimezone()
+    from app.services.collaboration import package_event
+
+    package_event(db, row)
     db.commit()
     db.refresh(row)
     return row
@@ -600,6 +606,9 @@ def import_submission(db: Session, row: ResultSubmission, path: Path) -> dict[st
 
     row.status = "imported"
     row.imported_at = datetime.now().astimezone()
+    from app.services.collaboration import package_event
+
+    package_event(db, row)
     db.commit()
     return {
         "assets": len(documents.assets),

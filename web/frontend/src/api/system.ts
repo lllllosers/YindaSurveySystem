@@ -15,6 +15,8 @@ export interface DatabaseHealthResponse {
 
 export interface OverviewResponse {
   product_version: string;
+  web_version: string;
+  form_contract_version: string;
   web_stage: string;
   task_protocol: string;
   result_protocol: string;

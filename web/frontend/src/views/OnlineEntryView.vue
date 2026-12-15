@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { Edit, Plus, Refresh, UploadFilled, View } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
@@ -460,6 +460,12 @@ function openDetail(row: OnlineEntry) {
   selectedEntry.value = row;
   detailVisible.value = true;
 }
+
+watch(() => route.query.entry_uid, async (uid) => {
+  if (typeof uid !== "string") return;
+  try { openDetail(await getOnlineEntry(uid)); }
+  catch (error) { ElMessage.error(errorMessage(error, "调查记录无权访问或已不存在")); }
+}, { immediate: true });
 
 onMounted(async () => {
   await loadAll();

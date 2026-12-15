@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session, object_session
 
 from app.models.auth import User
 from app.models.business import BusinessGrant
+from app.models.master_data import MasterDepartment, MasterOffice
 from app.models.project import Project
 from app.models.result_submission import ResultSubmission
 from app.models.survey_task import SurveyTask
@@ -59,6 +60,49 @@ def is_center(user: User) -> bool:
 
 def forbid() -> None:
     raise HTTPException(status_code=403, detail="当前业务授权不允许此操作。")
+
+
+def can_grant(db: Session, actor: User, project: Project | None, role: str, unit_uid: str | None) -> bool:
+    if project is None:
+        return actor.role == "admin" and role == "center" and unit_uid is None
+    if role == "center":
+        return False
+    office = None
+    if role in {"team_member", "department_head"}:
+        if db.scalar(select(MasterDepartment.id).where(MasterDepartment.stable_uid == unit_uid)) is None:
+            return False
+    elif role in {"office_head", "surveyor"}:
+        office = db.scalar(select(MasterOffice).where(MasterOffice.stable_uid == unit_uid))
+        if office is None:
+            return False
+    elif unit_uid is not None:
+        return False
+    if actor.role == "admin" or is_center(actor):
+        return True
+    if role != "team_lead" and "team_lead" in roles(actor, project.id):
+        return True
+    if office is not None and "department_head" in roles(actor, project.id, office.parent_department_uid):
+        return True
+    return role == "surveyor" and "office_head" in roles(actor, project.id, unit_uid)
+
+
+def add_grant(db: Session, project: Project | None, actor: User, user: User, role: str, unit_uid: str | None):
+    project_id = project.id if project else None
+    db.scalar(select(User.id).where(User.id == user.id).with_for_update())
+    row = db.scalar(select(BusinessGrant).where(
+        BusinessGrant.project_id == project_id, BusinessGrant.user_uid == user.user_uid,
+        BusinessGrant.role == role, BusinessGrant.unit_uid == unit_uid, BusinessGrant.revoked_at.is_(None),
+    ))
+    if row is not None:
+        return row, False
+    row = BusinessGrant(project_id=project_id, user_uid=user.user_uid, role=role,
+                        unit_uid=unit_uid, granted_by=actor.user_uid)
+    db.add(row)
+    db.flush()
+    from app.services.collaboration import notify
+
+    notify(db, [user], "grant_added", project.project_uid if project else user.user_uid, row.id)
+    return row, True
 
 
 def project_filter(user: User):

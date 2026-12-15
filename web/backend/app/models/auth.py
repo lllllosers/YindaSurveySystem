@@ -25,6 +25,12 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     is_approved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     office_scope_uid: Mapped[str | None] = mapped_column(String(32), index=True)
+    department_uid: Mapped[str | None] = mapped_column(String(32), index=True)
+    gender: Mapped[str | None] = mapped_column(String(12))
+    job_title: Mapped[str | None] = mapped_column(String(80))
+    phone: Mapped[str | None] = mapped_column(String(32))
+    standing_duty: Mapped[str | None] = mapped_column(String(20))
+    requested_duty: Mapped[str | None] = mapped_column(String(20))
     failed_login_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -66,6 +72,11 @@ class RegistrationInvite(Base):
     label: Mapped[str] = mapped_column(String(120), nullable=False)
     role: Mapped[str] = mapped_column(String(20), nullable=False)
     office_scope_uid: Mapped[str | None] = mapped_column(String(32))
+    department_uid: Mapped[str | None] = mapped_column(String(32))
+    standing_duty: Mapped[str | None] = mapped_column(String(20))
+    project_uid: Mapped[str | None] = mapped_column(String(32))
+    project_role: Mapped[str | None] = mapped_column(String(24))
+    project_unit_uid: Mapped[str | None] = mapped_column(String(32))
     max_uses: Mapped[int] = mapped_column(Integer, nullable=False)
     used_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
@@ -74,7 +85,7 @@ class RegistrationInvite(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     __table_args__ = (
-        CheckConstraint("role IN ('manager','reviewer','viewer')", name="ck_registration_invites_role"),
+        CheckConstraint("role IN ('manager','reviewer','viewer','participant')", name="ck_registration_invites_role"),
         CheckConstraint("max_uses >= 1 AND max_uses <= 200", name="ck_registration_invites_max_uses"),
         CheckConstraint("used_count >= 0 AND used_count <= max_uses", name="ck_registration_invites_used_count"),
     )

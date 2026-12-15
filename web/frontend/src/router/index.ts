@@ -21,6 +21,7 @@ export const router = createRouter({
           name: "dashboard",
           component: () => import("../views/DashboardView.vue"),
         },
+        { path: "profile", component: () => import("../views/ProfileView.vue") },
         {
           path: "projects",
           name: "projects",

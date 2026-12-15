@@ -38,3 +38,23 @@ export async function saveGrant(payload: object, createAccount: boolean): Promis
 export async function revokeGrant(id: number): Promise<void> {
   await api.post(`/business/grants/${id}/revoke`);
 }
+
+export interface Person {
+  user_uid: string; username: string; display_name: string; department_uid: string | null;
+  standing_duty?: import("./auth").StandingDuty | null;
+}
+export interface GrantReport extends Partial<Person> { role?: BusinessRole; unit_uid?: string | null; status: string; reason?: string }
+export async function findPersonnel(params: object): Promise<Person[]> {
+  return (await api.get<Person[]>("/business/personnel", { params })).data;
+}
+export async function batchGrant(payload: object): Promise<GrantReport[]> {
+  return (await api.post<GrantReport[]>("/business/grants/batch", payload)).data;
+}
+export async function copyGrants(source: string, target: string, confirm: boolean): Promise<GrantReport[]> {
+  return (await api.post<GrantReport[]>("/business/grants/copy", {
+    source_project_uid: source, target_project_uid: target, confirm,
+  })).data;
+}
+export async function inviteForProject(payload: object): Promise<{ code: string }> {
+  return (await api.post("/business/invites", payload)).data;
+}

@@ -100,6 +100,12 @@ def test_project_grants_subdivision_and_explicit_close(tmp_path: Path):
         result = post("department", "/survey-tasks", {**child, "assignee_username": actors["surveyor"].username}, 201)
         child_uid = result["task_uid"]
         task_uids.append(child_uid)
+        assert any(child_uid in row["path"] for row in clients["surveyor"].get(API + "/collaboration/todos").json()["items"])
+        inbox = clients["surveyor"].get(API + "/collaboration/notices").json()
+        issued = next(row for row in inbox["items"] if child_uid in row["path"])
+        assert post("outside", f"/collaboration/notices/read?notice_id={issued['id']}")["changed"] == 0
+        assert post("surveyor", f"/collaboration/notices/read?notice_id={issued['id']}")["changed"] == 1
+        assert any(child_uid in row["path"] for row in clients["surveyor"].get(API + "/collaboration/todos").json()["items"])
         assert result["root_task_uid"] == result["parent_task_uid"] == root_uid
         assert result["task_depth"] == 1
         assert result["form_codes"] == ["form_2_1"]
@@ -183,6 +189,8 @@ def test_project_grants_subdivision_and_explicit_close(tmp_path: Path):
         first = clients["department"].get(API + f"/online-entries/{uid}").json()
         second = clients["department"].get(API + f"/online-entries/{second['entry_uid']}").json()
         assert first["review_stage"] == second["review_stage"] == "department"
+        assert any(uid in row["path"] for row in clients["department"].get(API + "/collaboration/todos").json()["items"])
+        assert not any(uid in row["path"] for row in clients["outside"].get(API + "/collaboration/notices").json()["items"])
         assert first["submitted_by_username"] == actors["surveyor"].username
         post("admin", f"/online-entries/{uid}/review", {**version(first), "decision": "accept"}, 403)
         assert clients["outside"].get(API + f"/online-entries/{uid}").status_code == 404
@@ -196,6 +204,9 @@ def test_project_grants_subdivision_and_explicit_close(tmp_path: Path):
             **version(first), "decision": "reject", "notes": "请补充现场情况",
         })
         assert refused["status"] == "rejected"
+        assert any(uid in row["path"] and "退回" in row["title"]
+                   for row in clients["surveyor"].get(API + "/collaboration/notices").json()["items"])
+        assert not any(uid in row["path"] for row in clients["team"].get(API + "/collaboration/todos").json()["items"])
         post("team", f"/online-entries/{second['entry_uid']}/review", {**version(second), "decision": "accept"})
 
         repaired = clients["surveyor"].put(API + f"/online-entries/{uid}", headers=headers["surveyor"], json={

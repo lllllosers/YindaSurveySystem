@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
+import { useRoute } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import {
   getOnlineEntry,
@@ -83,7 +84,7 @@ async function refresh() {
   }
 }
 
-async function openDetail(row: OnlineEntry) {
+async function openDetail(row: Pick<OnlineEntry, "entry_uid">) {
   try {
     selected.value = await getOnlineEntry(row.entry_uid);
     drawerVisible.value = true;
@@ -91,6 +92,9 @@ async function openDetail(row: OnlineEntry) {
     ElMessage.error(errorMessage(error));
   }
 }
+
+const route = useRoute();
+watch(() => route.query.entry_uid, (uid) => { if (typeof uid === "string") void openDetail({ entry_uid: uid }); }, { immediate: true });
 
 async function review(decision: "accept" | "reject", batch = false) {
   const entries = batch ? [...selectedRows.value] : selected.value ? [selected.value] : [];

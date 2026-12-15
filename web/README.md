@@ -4,6 +4,10 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 
 ## 开发和验证
 
+### B06-B5 人员与协同体验
+
+迁移 `20261215_0218` 新增可空人员资料和站内消息，保留旧账号、密码、角色及项目授权。沿用 `yinda_b05a_demo` 和 [8848 模拟环境](http://127.0.0.1:8848)。使用 `b05a_admin` 查看「用户与权限」和「中心权限」，使用 `b05a_center` 查看项目人员、专班及批量授权，以 `b05a_dept`、`b05a_surveyor` 查看任务待办和站内消息。账号右上角提供个人中心。所属部门引用既有部门、管理处或水管所稳定身份。常设职责只用于人员管理和角色推荐，项目权限仍独立授权。
+
 在仓库根目录准备 `web/backend/.venv`，依赖入口为 `web/backend/requirements-dev.txt`。使用独立开发 PostgreSQL，从 `web/backend/.env.example` 创建本机忽略文件 `web/backend/.env`。在 `web/frontend` 用 `npm ci` 安装前端依赖。
 
 - 从仓库根运行 `web\run_dev.bat --check-only` 预检环境，再运行 `web\run_dev.bat` 启动。也可分别运行 `web\backend\run_backend.bat` 和 `web\frontend\run_frontend.bat`。

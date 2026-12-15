@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
+import { useRoute } from "vue-router";
 import {
   ElMessage,
   ElMessageBox,
@@ -19,6 +20,10 @@ import {
   revokeUserSessions,
   revokeInvite,
   updateUser,
+  importRoster,
+  listDepartments,
+  standingDutyLabels,
+  type Department, type PersonProfile, type InvitationPolicy, type RosterRow,
   type UserRecord,
   type UserRole,
   type CreatedInvite,
@@ -26,8 +31,24 @@ import {
 } from "../api/auth";
 import { useAuthStore } from "../stores/auth";
 import { getMasterDataSnapshot, type Office } from "../api/masterData";
+import { listProjects, type Project } from "../api/projects";
+import PersonFields from "../components/PersonFields.vue";
+import GrantPolicyFields from "../components/GrantPolicyFields.vue";
 
 const auth = useAuthStore();
+const route = useRoute();
+const departments = ref<Department[]>([]);
+const projects = ref<Project[]>([]);
+const newProfile = reactive<PersonProfile>({});
+const editedProfile = reactive<PersonProfile>({});
+const invitePolicy = reactive<InvitationPolicy>({});
+const approvalPolicy = reactive<InvitationPolicy>({});
+const search = ref("");
+const departmentFilter = ref("");
+const rosterDialog = ref(false);
+const rosterBusy = ref(false);
+const rosterFile = ref<File>();
+const rosterRows = ref<RosterRow[]>([]);
 const loading = ref(false);
 const users = ref<UserRecord[]>([]);
 const offices = ref<Office[]>([]);
@@ -36,16 +57,18 @@ const inviteDialog = ref(false);
 const createdInvite = ref<CreatedInvite | null>(null);
 const inviteResultVisible = ref(false);
 const inviteBusy = ref(false);
-const inviteForm = reactive({ label: "", role: "viewer" as Exclude<UserRole, "admin">, max_uses: 20, valid_days: 7, office_scope_uid: null as string | null });
-const pendingOnly = ref(false);
+const inviteForm = reactive({ label: "", role: "participant" as Exclude<UserRole, "admin">, max_uses: 20, valid_days: 7, office_scope_uid: null as string | null });
+const pendingOnly = ref(route.query.pending === "1");
 const selectedPending = ref<UserRecord[]>([]);
 const approvalDialog = ref(false);
 const approvalBusy = ref(false);
 const dismissBusy = ref(false);
-const approvalRole = ref<Exclude<UserRole, "admin">>("viewer");
+const approvalRole = ref<Exclude<UserRole, "admin">>("participant");
 const approvalOfficeScopeUid = ref<string | null>(null);
 const pendingCount = computed(() => users.value.filter((user) => !user.is_approved).length);
-const visibleUsers = computed(() => pendingOnly.value ? users.value.filter((user) => !user.is_approved) : users.value);
+const visibleUsers = computed(() => users.value.filter((user) =>
+  (!pendingOnly.value || !user.is_approved) && (!departmentFilter.value || (user.department_uid || user.office_scope_uid) === departmentFilter.value)
+  && `${user.username} ${user.display_name}`.toLowerCase().includes(search.value.trim().toLowerCase())));
 const createDialog = ref(false);
 const editDialog = ref(false);
 const createFormRef = ref<FormInstance>();
@@ -54,7 +77,7 @@ const createForm = reactive({
   username: "",
   display_name: "",
   password: "",
-  role: "viewer" as UserRole,
+  role: "participant" as UserRole,
   is_active: true,
   office_scope_uid: null as string | null,
 });
@@ -79,9 +102,9 @@ const rules: FormRules = {
 
 const roleLabels: Record<UserRole, string> = {
   admin: "系统管理员",
-  manager: "管理人员",
-  reviewer: "审核人员",
-  viewer: "查询人员",
+  manager: "旧版管理人员",
+  reviewer: "旧版审核人员",
+  viewer: "旧版查询人员",
   participant: "调查业务账号",
 };
 
@@ -121,7 +144,7 @@ async function submitInvite() {
   }
   inviteBusy.value = true;
   try {
-    createdInvite.value = await createInvite({ ...inviteForm, label: inviteForm.label.trim() });
+    createdInvite.value = await createInvite({ ...inviteForm, ...invitePolicy, label: inviteForm.label.trim() });
     inviteResultVisible.value = true;
     inviteDialog.value = false;
     inviteForm.label = "";
@@ -170,9 +193,10 @@ function openCreate() {
   createForm.username = "";
   createForm.display_name = "";
   createForm.password = "";
-  createForm.role = "viewer";
+  createForm.role = "participant";
   createForm.is_active = true;
   createForm.office_scope_uid = null;
+  Object.assign(newProfile, { department_uid: null, phone: null, gender: null, standing_duty: null, job_title: null });
   createDialog.value = true;
 }
 
@@ -183,13 +207,16 @@ function openEdit(user: UserRecord) {
   editForm.role = user.role;
   editForm.is_active = user.is_active;
   editForm.office_scope_uid = user.office_scope_uid;
+  Object.assign(editedProfile, { department_uid: user.department_uid, phone: user.phone,
+    gender: user.gender, standing_duty: user.standing_duty, job_title: user.job_title });
   editDialog.value = true;
 }
 
 async function saveCreate() {
   if (!(await createFormRef.value?.validate())) return;
+  if (createForm.role === "participant" && !newProfile.department_uid) { ElMessage.warning("请选择所属部门"); return; }
   try {
-    await createUser({ ...createForm });
+    await createUser({ ...createForm, ...newProfile });
     createDialog.value = false;
     ElMessage.success("用户已创建");
     await refresh();
@@ -207,6 +234,7 @@ async function saveEdit() {
       role: editForm.role,
       is_active: editForm.is_active,
       office_scope_uid: editForm.office_scope_uid,
+      ...editedProfile,
     });
     editDialog.value = false;
     ElMessage.success("用户已更新");
@@ -230,8 +258,9 @@ function openBatchApproval() {
     ElMessage.warning("每次最多审核 200 个申请，请分批选择");
     return;
   }
-  approvalRole.value = "viewer";
+  approvalRole.value = "participant";
   approvalOfficeScopeUid.value = null;
+  Object.assign(approvalPolicy, { department_uid: undefined, standing_duty: null, project_uid: null, project_role: null, project_unit_uid: null });
   approvalDialog.value = true;
 }
 
@@ -265,7 +294,9 @@ async function submitBatchApproval() {
   approvalBusy.value = true;
   try {
     const count = selectedPending.value.length;
-    await approveUsers(selectedPending.value.map((user) => user.user_uid), approvalRole.value, approvalRole.value === "manager" ? null : approvalOfficeScopeUid.value);
+    await approveUsers(selectedPending.value.map((user) => user.user_uid), approvalRole.value,
+      approvalRole.value === "manager" ? null : approvalOfficeScopeUid.value,
+      { ...approvalPolicy, department_uid: approvalPolicy.department_uid || undefined });
     approvalDialog.value = false;
     ElMessage.success(`已启用 ${count} 个账户`);
     await refresh();
@@ -324,9 +355,23 @@ function formatTime(value: string | null) {
   return new Date(value).toLocaleString("zh-CN", { hour12: false });
 }
 
+async function processRoster(confirm: boolean) {
+  if (!rosterFile.value) return;
+  if (confirm && !await ElMessageBox.confirm(`拟导入 ${rosterRows.value.filter(row => row.status === "ready").length} 名人员。新账号先保持停用。`,
+    "确认名册导入", { type: "warning" }).then(() => true, () => false)) return;
+  rosterBusy.value = true;
+  try {
+    rosterRows.value = await importRoster(rosterFile.value, confirm);
+    if (confirm) await refresh();
+  } catch (error: any) { ElMessage.error(error?.response?.data?.detail || "名册处理失败"); }
+  finally { rosterBusy.value = false; }
+}
+
 onMounted(() => {
   void refresh();
   void refreshInvites();
+  void listDepartments().then((data) => { departments.value = data; }).catch(() => ElMessage.error("所属部门加载失败"));
+  void listProjects().then((data) => { projects.value = data.filter(row => row.managed && row.status === "active"); });
   void getMasterDataSnapshot().then((snapshot) => { offices.value = snapshot.offices; }).catch(() => ElMessage.error("管理所资料加载失败"));
 });
 </script>
@@ -338,12 +383,13 @@ onMounted(() => {
       <h1>用户与权限</h1>
       <p>为中心管理、任务安排、成果审核和成果查询人员分配合适权限。</p>
     </div>
-    <div class="header-actions"><el-button @click="inviteDialog = true">发放注册邀请</el-button><el-button type="primary" @click="openCreate">新建用户</el-button></div>
+    <div class="header-actions"><el-button @click="rosterDialog = true">导入人员名册</el-button><el-button @click="inviteDialog = true">发放注册邀请</el-button><el-button type="primary" @click="openCreate">新建用户</el-button></div>
   </div>
 
   <el-card shadow="never" class="business-card">
     <div class="user-batch-toolbar">
       <div><el-switch v-model="pendingOnly" active-text="只看待审核" /><el-tag type="warning" effect="plain">{{ pendingCount }} 项待审核</el-tag></div>
+      <div class="header-actions"><el-input v-model="search" clearable placeholder="搜索姓名或用户名" style="width: 180px" /><el-select v-model="departmentFilter" clearable filterable placeholder="筛选所属部门" style="width: 180px"><el-option v-for="item in departments" :key="item.uid" :label="item.name" :value="item.uid" /></el-select></div>
       <div>
         <el-button :disabled="!selectedPending.length" :loading="dismissBusy" @click="dismissSelected">清理无效申请</el-button>
         <el-button type="primary" :disabled="!selectedPending.length" @click="openBatchApproval">批量审核（{{ selectedPending.length }}）</el-button>
@@ -353,7 +399,8 @@ onMounted(() => {
       <el-table-column type="selection" width="50" :selectable="(row: UserRecord) => !row.is_approved" />
       <el-table-column prop="username" label="用户名" width="170" />
       <el-table-column prop="display_name" label="姓名" min-width="160" />
-      <el-table-column label="数据范围" min-width="145"><template #default="{ row }">{{ scopeName(row.office_scope_uid) }}</template></el-table-column>
+      <el-table-column label="所属部门" min-width="145"><template #default="{ row }">{{ departments.find(item => item.uid === (row.department_uid || row.office_scope_uid))?.name ?? "待补全" }}</template></el-table-column>
+      <el-table-column label="常设职责" min-width="130"><template #default="{ row }">{{ row.standing_duty ? standingDutyLabels[row.standing_duty as keyof typeof standingDutyLabels] : "—" }}</template></el-table-column>
       <el-table-column label="角色" width="135">
         <template #default="{ row }">
           <el-tag :type="row.role === 'admin' ? 'danger' : 'info'">
@@ -401,8 +448,9 @@ onMounted(() => {
     <el-alert title="请通过可信渠道交付口令；口令泄露时可立即停用。" type="warning" :closable="false" show-icon />
     <el-form :model="inviteForm" label-position="top" style="margin-top: 16px">
       <el-form-item label="用途或人员范围"><el-input v-model="inviteForm.label" maxlength="120" placeholder="例如：某管理所本周新员工" /></el-form-item>
-      <el-form-item label="注册后角色"><el-select v-model="inviteForm.role" style="width: 100%"><el-option label="查询人员" value="viewer" /><el-option label="审核人员" value="reviewer" /><el-option label="管理人员" value="manager" /></el-select></el-form-item>
-      <el-form-item v-if="inviteForm.role !== 'manager'" label="可查看的数据范围"><el-select v-model="inviteForm.office_scope_uid" clearable placeholder="全中心" style="width: 100%"><el-option v-for="office in offices" :key="office.stable_uid" :label="`${office.parent_name} · ${office.name}`" :value="office.stable_uid" /></el-select></el-form-item>
+      <el-form-item label="账号类型"><el-select v-model="inviteForm.role" style="width: 100%"><el-option label="调查业务账号" value="participant" /><el-option-group label="旧版兼容"><el-option label="查询人员" value="viewer" /><el-option label="审核人员" value="reviewer" /><el-option label="管理人员" value="manager" /></el-option-group></el-select></el-form-item>
+      <GrantPolicyFields :policy="invitePolicy" :departments="departments" :projects="projects" />
+      <el-form-item v-if="['viewer', 'reviewer'].includes(inviteForm.role)" label="旧版数据范围"><el-select v-model="inviteForm.office_scope_uid" clearable placeholder="全中心" style="width: 100%"><el-option v-for="office in offices" :key="office.stable_uid" :label="`${office.parent_name} · ${office.name}`" :value="office.stable_uid" /></el-select></el-form-item>
       <el-form-item label="最多可注册人数"><el-input-number v-model="inviteForm.max_uses" :min="1" :max="200" /></el-form-item>
       <el-form-item label="有效天数"><el-input-number v-model="inviteForm.valid_days" :min="1" :max="30" /></el-form-item>
     </el-form>
@@ -419,10 +467,10 @@ onMounted(() => {
     <p>已选择 {{ selectedPending.length }} 名申请人。请为这一批账户指定相同的工作角色，启用后即可登录。</p>
     <el-select v-model="approvalRole" style="width: 100%" aria-label="批量指定角色">
       <el-option label="调查业务账号（待项目授权）" value="participant" />
-      <el-option label="查询人员（只读）" value="viewer" />
-      <el-option label="审核人员" value="reviewer" />
-      <el-option label="管理人员" value="manager" />
+      <el-option-group label="旧版兼容"><el-option label="查询人员（只读）" value="viewer" /><el-option label="审核人员" value="reviewer" /><el-option label="管理人员" value="manager" /></el-option-group>
     </el-select>
+    <p v-for="row in selectedPending.slice(0, 5)" :key="row.user_uid">{{ row.display_name }} · {{ departments.find(item => item.uid === row.department_uid)?.name || "部门待核对" }} · {{ row.requested_duty ? standingDutyLabels[row.requested_duty] : "未申请特殊职责" }}</p>
+    <el-form label-position="top"><GrantPolicyFields :policy="approvalPolicy" :departments="departments" :projects="projects" /></el-form>
     <el-select v-if="['viewer', 'reviewer'].includes(approvalRole)" v-model="approvalOfficeScopeUid" clearable placeholder="全中心数据范围" style="width: 100%; margin-top: 12px" aria-label="指定管理所数据范围">
       <el-option v-for="office in offices" :key="office.stable_uid" :label="`${office.parent_name} · ${office.name}`" :value="office.stable_uid" />
     </el-select>
@@ -444,13 +492,12 @@ onMounted(() => {
       <el-form-item label="初始密码" prop="password">
         <el-input v-model="createForm.password" type="password" show-password />
       </el-form-item>
+      <PersonFields :record="newProfile" :departments="departments" manage />
       <el-form-item label="角色">
         <el-select v-model="createForm.role" style="width: 100%">
           <el-option label="系统管理员" value="admin" />
-          <el-option label="管理人员" value="manager" />
-          <el-option label="审核人员" value="reviewer" />
-          <el-option label="查询人员" value="viewer" />
           <el-option label="调查业务账号（待项目授权）" value="participant" />
+          <el-option-group label="旧版兼容"><el-option label="管理人员" value="manager" /><el-option label="审核人员" value="reviewer" /><el-option label="查询人员" value="viewer" /></el-option-group>
         </el-select>
       </el-form-item>
       <el-form-item v-if="['viewer', 'reviewer'].includes(createForm.role)" label="数据范围"><el-select v-model="createForm.office_scope_uid" clearable placeholder="全中心" style="width: 100%"><el-option v-for="office in offices" :key="office.stable_uid" :label="`${office.parent_name} · ${office.name}`" :value="office.stable_uid" /></el-select></el-form-item>
@@ -472,13 +519,12 @@ onMounted(() => {
       <el-form-item label="姓名">
         <el-input v-model="editForm.display_name" />
       </el-form-item>
+      <PersonFields :record="editedProfile" :departments="departments" manage />
       <el-form-item label="角色">
         <el-select v-model="editForm.role" style="width: 100%">
           <el-option label="系统管理员" value="admin" />
-          <el-option label="管理人员" value="manager" />
-          <el-option label="审核人员" value="reviewer" />
-          <el-option label="查询人员" value="viewer" />
           <el-option label="调查业务账号（待项目授权）" value="participant" />
+          <el-option-group label="旧版兼容"><el-option label="管理人员" value="manager" /><el-option label="审核人员" value="reviewer" /><el-option label="查询人员" value="viewer" /></el-option-group>
         </el-select>
       </el-form-item>
       <el-form-item v-if="['viewer', 'reviewer'].includes(editForm.role)" label="数据范围"><el-select v-model="editForm.office_scope_uid" clearable placeholder="全中心" style="width: 100%"><el-option v-for="office in offices" :key="office.stable_uid" :label="`${office.parent_name} · ${office.name}`" :value="office.stable_uid" /></el-select></el-form-item>
@@ -490,5 +536,14 @@ onMounted(() => {
       <el-button @click="editDialog = false">取消</el-button>
       <el-button type="primary" @click="saveEdit">保存</el-button>
     </template>
+  </el-dialog>
+  <el-dialog v-model="rosterDialog" title="导入人员名册" width="660px">
+    <p>下载固定模板，按组织机构名称填写所属部门。重复账号保留。新账号由管理员设置初始密码后启用。</p>
+    <div class="header-actions"><el-link href="/api/v1/users/roster-template" type="primary">下载 Excel 模板</el-link><input type="file" accept=".xlsx" aria-label="选择人员名册" @change="rosterFile = ($event.target as HTMLInputElement).files?.[0]; rosterRows = []" /></div>
+    <el-table :data="rosterRows" max-height="300" empty-text="选择文件后预览">
+      <el-table-column prop="row" label="行" width="50" /><el-table-column prop="username" label="用户名" />
+      <el-table-column prop="department" label="所属部门" /><el-table-column label="结果"><template #default="{ row }">{{ row.reason || ({ ready: '待导入', created: '已建停用账号' }[row.status as 'ready' | 'created']) }}</template></el-table-column>
+    </el-table>
+    <template #footer><el-button :loading="rosterBusy" :disabled="!rosterFile" @click="processRoster(false)">预览</el-button><el-button type="primary" :loading="rosterBusy" :disabled="!rosterRows.some(row => row.status === 'ready')" @click="processRoster(true)">确认导入</el-button></template>
   </el-dialog>
 </template>

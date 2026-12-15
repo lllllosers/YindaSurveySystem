@@ -15,6 +15,7 @@ import {
 } from "../api/system";
 import aqueductHero from "../assets/zhuanglang-aqueduct-hero.png";
 import { useAuthStore } from "../stores/auth";
+import { listTodos, type Todo } from "../api/collaboration";
 
 type ServiceState = "checking" | "online" | "offline";
 interface WorkPrompt { title: string; description: string; path: string; action: string; tone: "blue" | "amber" | "green"; }
@@ -23,6 +24,7 @@ const apiState = ref<ServiceState>("checking");
 const dbState = ref<ServiceState>("checking");
 const overview = ref<OverviewResponse | null>(null);
 const checking = ref(false);
+const todos = ref<Todo[]>([]);
 const auth = useAuthStore();
 const roleTitle = computed(() => ({
   admin: "系统管理与业务总览",
@@ -50,9 +52,6 @@ const workPrompts = computed<WorkPrompt[]>(() => {
     || auth.hasPermission("master_data.write")
     || auth.hasPermission("tasks.write");
   const canReview = auth.hasPermission("results.review") || auth.hasPermission("online_entries.review");
-  if (auth.isAdmin && data.pending_user_count > 0) {
-    items.push({ title: `审核 ${data.pending_user_count} 项账户申请`, description: "核对申请人身份，在用户与权限页面启用账户并分配工作角色。", path: "/users", action: "审核账户", tone: "amber" });
-  }
   if (canPrepare && data.active_batch_count === 0) {
     items.push({ title: "建立进行中的调查批次", description: "任务必须归入一个进行中的批次，项目、任务和成果才能对应起来。", path: "/projects", action: "前往项目批次", tone: "blue" });
   }
@@ -65,12 +64,6 @@ const workPrompts = computed<WorkPrompt[]>(() => {
     && data.survey_task_count === 0
   ) {
     items.push({ title: "下发第一项调查任务", description: "选择调查单位和分管范围，生成桌面端任务文件，也可供 Web 在线录入使用。", path: "/tasks", action: "前往任务中心", tone: "blue" });
-  }
-  if (auth.hasPermission("results.review") && data.pending_package_review_count > 0) {
-    items.push({ title: `审核 ${data.pending_package_review_count} 份桌面成果包`, description: "核对成果文件的任务范围和调查内容。", path: "/results?queue=review", action: "前往成果审核", tone: "amber" });
-  }
-  if (auth.hasPermission("online_entries.review") && data.pending_online_review_count > 0) {
-    items.push({ title: `审核 ${data.pending_online_review_count} 条在线调查记录`, description: "检查 Web 录入的调查记录，决定通过入库或退回修改。", path: "/online-reviews", action: "前往在线审核", tone: "amber" });
   }
   if (auth.user?.role === "participant" && auth.hasPermission("tasks.read")) {
     items.push({ title: "查看调查任务", description: `当前授权范围共有 ${data.survey_task_count} 项任务。`, path: "/tasks", action: "打开任务管理", tone: "blue" });
@@ -103,6 +96,7 @@ async function checkServices() {
   dbState.value = "checking";
 
   await Promise.all([
+    listTodos().then((data) => (todos.value = data)).catch(() => (todos.value = [])),
     getHealth()
       .then((data) => {
         apiState.value = data.status === "ok" ? "online" : "offline";
@@ -146,9 +140,9 @@ onMounted(checkServices);
       <p>庄浪河大渡槽 · 中心统一安排，现场离线采集与在线补录协同开展，成果集中管理。</p>
     </div>
     <div class="hero-version">
-      <span>当前调查版本</span>
-      <strong>{{ overview?.product_version ?? "V1.2.0" }}</strong>
-      <small>桌面端与中心端数据标准一致</small>
+      <span>Web 软件版本</span>
+      <strong>{{ overview?.web_version?.replace("Web Center ", "") ?? "—" }}</strong>
+      <small>调查表单标准 {{ overview?.form_contract_version ?? "—" }}</small>
     </div>
   </section>
 
@@ -171,6 +165,13 @@ onMounted(checkServices);
     </div>
   </div>
 
+  <el-card shadow="never" class="business-card" style="margin-top: 16px">
+    <template #header>我的待办</template>
+    <el-empty v-if="!todos.length" description="暂无待办" :image-size="50" />
+    <el-table v-else :data="todos" :show-header="false" style="max-height: 295px; overflow: auto">
+      <el-table-column><template #default="{ row }"><router-link :to="row.path">{{ row.title }}</router-link></template></el-table-column>
+    </el-table>
+  </el-card>
   <section class="work-prompts" aria-label="当前建议办理事项">
     <div class="work-prompts-heading">
       <div><span class="eyebrow">按业务顺序推进</span><h2>当前建议先做</h2></div>

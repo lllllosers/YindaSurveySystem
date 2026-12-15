@@ -81,7 +81,7 @@ class UpgradePage(QWidget):
 
     def choose_home(self):
         path = QFileDialog.getExistingDirectory(self, "选择已安装的旧试用版程序目录",
-                                                options=QFileDialog.ShowDirsOnly | QFileDialog.DontUseNativeDialog)
+                                                options=QFileDialog.ShowDirsOnly)
         if path:
             home = Path(path)
             self.window.submit("upgrade_first_status", lambda: self.load_installation(home))
@@ -136,8 +136,7 @@ class UpgradePage(QWidget):
         self.update_controls()
 
     def choose_zip(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择完整升级包", filter="完整 ZIP (*.zip)",
-                                             options=QFileDialog.DontUseNativeDialog)
+        path, _ = QFileDialog.getOpenFileName(self, "选择完整升级包", filter="完整 ZIP (*.zip)")
         if path:
             self.archive = Path(path)
             self.archive_label.setText(str(self.archive))

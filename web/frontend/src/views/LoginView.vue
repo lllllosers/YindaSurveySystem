@@ -4,7 +4,8 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage, type FormInstance, type FormRules } from "element-plus";
 
 import { useAuthStore } from "../stores/auth";
-import { register } from "../api/auth";
+import { listDepartments, register, type Department, type PersonProfile } from "../api/auth";
+import PersonFields from "../components/PersonFields.vue";
 import aqueductHero from "../assets/zhuanglang-aqueduct-hero.png";
 
 const router = useRouter();
@@ -26,6 +27,14 @@ const form = reactive({
   password: "",
 });
 const registerForm = reactive({ username: "", display_name: "", password: "", confirmPassword: "", invite_code: "" });
+const profile = reactive<PersonProfile>({});
+const departments = ref<Department[]>([]);
+
+async function openRegistration() {
+  registerMode.value = true;
+  registered.value = false;
+  try { departments.value = await listDepartments(true); } catch { ElMessage.error("所属部门加载失败"); }
+}
 
 const rules: FormRules = {
   username: [{ required: true, message: "请输入用户名", trigger: "blur" }],
@@ -64,9 +73,13 @@ async function submit() {
 
 async function submitRegistration() {
   if (!(await registerFormRef.value?.validate())) return;
+  if (!registerForm.invite_code.trim() && !profile.department_uid && profile.requested_duty !== "center") {
+    ElMessage.warning("请选择所属部门");
+    return;
+  }
   registering.value = true;
   try {
-    const result = await register({ username: registerForm.username, display_name: registerForm.display_name, password: registerForm.password, invite_code: registerForm.invite_code.trim() || undefined });
+    const result = await register({ ...profile, username: registerForm.username, display_name: registerForm.display_name, password: registerForm.password, invite_code: registerForm.invite_code.trim() || undefined });
     registered.value = true;
     registeredByInvite.value = result.active;
     ElMessage.success(result.message);
@@ -117,6 +130,7 @@ async function submitRegistration() {
         >
           <el-form-item label="用户名" prop="username"><el-input v-model="registerForm.username" size="large" autocomplete="username" placeholder="3～80 位字母、数字或 _ -" /></el-form-item>
           <el-form-item label="姓名" prop="display_name"><el-input v-model="registerForm.display_name" size="large" autocomplete="name" placeholder="请输入姓名" /></el-form-item>
+          <PersonFields :record="profile" :departments="departments" :registration="!registerForm.invite_code.trim()" />
           <el-form-item label="密码" prop="password"><el-input v-model="registerForm.password" type="password" size="large" show-password autocomplete="new-password" /></el-form-item>
           <el-form-item label="确认密码" prop="confirmPassword"><el-input v-model="registerForm.confirmPassword" type="password" size="large" show-password autocomplete="new-password" /></el-form-item>
           <el-form-item label="邀请口令（选填）"><el-input v-model="registerForm.invite_code" size="large" placeholder="由系统管理员提供" autocomplete="off" /></el-form-item>
@@ -156,12 +170,12 @@ async function submitRegistration() {
 
         <div class="register-switch">
           <template v-if="registerMode || registered">已有账户？<el-link type="primary" @click="registerMode = false; registered = false">返回登录</el-link></template>
-          <template v-else>还没有账户？<el-link type="primary" @click="registerMode = true; registered = false">申请注册</el-link></template>
+          <template v-else>还没有账户？<el-link type="primary" @click="openRegistration">申请注册</el-link></template>
         </div>
 
         <div class="login-security-note"><span></span>登录信息和业务数据均已安全保护</div>
       </div>
-      <div class="login-footer">引大入秦灌区现状调查 · V1.2.0</div>
+      <div class="login-footer">引大入秦灌区现状调查 · Web Center</div>
     </div>
   </div>
 </template>

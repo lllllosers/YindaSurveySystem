@@ -7,7 +7,26 @@ export type UserRole =
   | "viewer"
   | "participant";
 
-export interface CurrentUser {
+export const standingDutyLabels = { center: "中心分管领导", department_head: "处级负责人", office_head: "所级负责人", staff: "普通工作人员" };
+export type StandingDuty = keyof typeof standingDutyLabels;
+export interface PersonProfile {
+  gender?: "male" | "female" | "undisclosed" | null;
+  department_uid?: string | null;
+  job_title?: string | null;
+  phone?: string | null;
+  standing_duty?: StandingDuty | null;
+  requested_duty?: StandingDuty | null;
+}
+export interface Department { uid: string; name: string; kind: "department" | "office" }
+export interface InvitationPolicy {
+  department_uid?: string | null;
+  standing_duty?: StandingDuty | null;
+  project_uid?: string | null;
+  project_role?: import("./business").BusinessRole | null;
+  project_unit_uid?: string | null;
+}
+
+export interface CurrentUser extends PersonProfile {
   user_uid: string;
   username: string;
   display_name: string;
@@ -18,9 +37,10 @@ export interface CurrentUser {
   created_at: string;
   permissions: string[];
   business_roles?: import("./business").BusinessRole[];
+  assignments?: { project_uid: string; project_name: string; role: import("./business").BusinessRole; unit_uid: string | null }[];
 }
 
-export interface UserRecord {
+export interface UserRecord extends PersonProfile {
   user_uid: string;
   username: string;
   display_name: string;
@@ -32,7 +52,7 @@ export interface UserRecord {
   created_at: string;
 }
 
-export interface RegistrationInvite {
+export interface RegistrationInvite extends InvitationPolicy {
   invite_uid: string;
   code_prefix: string;
   label: string;
@@ -68,7 +88,7 @@ export async function login(
   return response.data.user;
 }
 
-export async function register(payload: {
+export async function register(payload: PersonProfile & {
   username: string;
   display_name: string;
   password: string;
@@ -81,7 +101,7 @@ export async function listInvites(): Promise<RegistrationInvite[]> {
   return (await api.get<RegistrationInvite[]>("/users/invites")).data;
 }
 
-export async function createInvite(payload: {
+export async function createInvite(payload: InvitationPolicy & {
   label: string;
   role: Exclude<UserRole, "admin">;
   max_uses: number;
@@ -122,7 +142,7 @@ export async function listUsers(): Promise<UserRecord[]> {
 }
 
 export async function createUser(
-  payload: {
+  payload: PersonProfile & {
     username: string;
     display_name: string;
     password: string;
@@ -142,11 +162,13 @@ export async function approveUsers(
   userUids: string[],
   role: Exclude<UserRole, "admin">,
   officeScopeUid: string | null = null,
+  policy: InvitationPolicy = {},
 ): Promise<UserRecord[]> {
   const response = await api.post<UserRecord[]>("/users/batch-approve", {
     user_uids: userUids,
     role,
     office_scope_uid: officeScopeUid,
+    ...policy,
   });
   return response.data;
 }
@@ -160,7 +182,7 @@ export async function dismissPendingUsers(userUids: string[]): Promise<number> {
 
 export async function updateUser(
   userUid: string,
-  payload: Partial<{
+  payload: PersonProfile & Partial<{
     display_name: string;
     role: UserRole;
     is_active: boolean;
@@ -196,4 +218,23 @@ export async function revokeUserSessions(
   await api.post(
     `/users/${userUid}/revoke-sessions`,
   );
+}
+
+export async function listDepartments(publicRegistration = false): Promise<Department[]> {
+  return (await api.get<Department[]>(publicRegistration ? "/auth/registration-departments" : "/auth/departments")).data;
+}
+
+export async function saveMyProfile(payload: Pick<PersonProfile, "gender" | "phone">): Promise<CurrentUser> {
+  return (await api.patch<CurrentUser>("/auth/me", payload)).data;
+}
+
+export async function changePassword(current: string, next: string): Promise<void> {
+  await api.post("/auth/change-password", { current_password: current, new_password: next });
+}
+
+export interface RosterRow { row: number; username: string; display_name: string; department: string; status: string; reason?: string }
+export async function importRoster(file: File, confirm: boolean): Promise<RosterRow[]> {
+  const data = new FormData();
+  data.append("file", file);
+  return (await api.post<RosterRow[]>("/users/roster", data, { params: { confirm } })).data;
 }

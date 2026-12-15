@@ -493,6 +493,10 @@ def create_task(db: Session, payload: SurveyTaskCreate, creator: User) -> Survey
     if parent is not None and not payload.draft and parent.status in {"issued", "downloaded"}:
         parent.status = "in_progress"
     try:
+        if not payload.draft:
+            from app.services.collaboration import task_event
+
+            task_event(db, row, project, "issued", "initial")
         db.commit()
     except Exception:
         db.rollback()
@@ -1460,6 +1464,10 @@ def transition_task(db: Session, row: SurveyTask, project: Project, user: User, 
         "issue": "issued", "start": "in_progress", "request_close": "pending_close",
         "close": "closed", "return": "in_progress", "cancel": "cancelled",
     }[action]
+    if action in {"issue", "request_close", "close", "return"}:
+        from app.services.collaboration import task_event
+
+        task_event(db, row, project, "issued" if action == "issue" else action, datetime.now().isoformat())
     db.commit()
 
 

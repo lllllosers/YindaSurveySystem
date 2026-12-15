@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -13,7 +13,7 @@ from app.models.auth import User
 from app.models.business import BusinessGrant
 from app.models.master_data import MasterDepartment, MasterOffice
 from app.models.project import Project
-from app.schemas.auth import UserCreate
+from app.schemas.auth import DepartmentUid, InviteCreate, PendingUserSelection, ProfileFields, UserCreate
 from app.services import auth_service, business
 
 
@@ -36,13 +36,23 @@ class GrantCreate(GrantScope):
     username: str = Field(min_length=1, max_length=80)
 
 
-class AccountCreate(GrantCreate):
+class AccountCreate(GrantCreate, ProfileFields):
     display_name: str = Field(min_length=1, max_length=120)
     password: str = Field(min_length=8, max_length=128)
 
 
 class TeamName(BaseModel):
     name: str = Field(min_length=1, max_length=160, pattern=r"\S")
+
+
+class BatchGrant(GrantScope, PendingUserSelection):
+    confirm: bool = False
+
+
+class CopyGrants(BaseModel):
+    source_project_uid: DepartmentUid
+    target_project_uid: DepartmentUid
+    confirm: bool = False
 
 
 def project_for(db: Session, uid: str | None, *, lock: bool = False) -> Project | None:
@@ -55,36 +65,127 @@ def project_for(db: Session, uid: str | None, *, lock: bool = False) -> Project 
     return project
 
 
-def allowed(db: Session, actor: User, project: Project | None, role: str, unit_uid: str | None) -> bool:
-    if project is None:
-        return actor.role == "admin" and role == "center" and unit_uid is None
-    if role == "center":
-        return False
-    if role in DEPARTMENT_ROLES:
-        unit = db.scalar(select(MasterDepartment).where(MasterDepartment.stable_uid == unit_uid))
-        if unit is None:
-            return False
-    elif role in OFFICE_ROLES:
-        office = db.scalar(select(MasterOffice).where(MasterOffice.stable_uid == unit_uid))
-        if office is None:
-            return False
-    elif unit_uid is not None:
-        return False
-    if actor.role == "admin" or business.is_center(actor):
-        return True
-    if role != "team_lead" and "team_lead" in business.roles(actor, project.id):
-        return True
-    if role in OFFICE_ROLES and "department_head" in business.roles(actor, project.id, office.parent_department_uid):
-        return True
-    return role == "surveyor" and "office_head" in business.roles(actor, project.id, unit_uid)
-
-
 def grant_read(row: BusinessGrant, user: User, *, can_revoke: bool = True) -> dict:
     return {
         "id": row.id, "user_uid": user.user_uid, "username": user.username,
         "display_name": user.display_name, "role": row.role, "unit_uid": row.unit_uid,
         "granted_at": row.granted_at, "revoked_at": row.revoked_at, "can_revoke": can_revoke,
     }
+
+
+def personnel_scope(db: Session, actor: User, project: Project | None, unit_uid: str | None):
+    if actor.role == "admin" or business.is_center(actor):
+        return true()
+    current = select(BusinessGrant.user_uid).where(BusinessGrant.project_id == project.id,
+                                                  BusinessGrant.revoked_at.is_(None))
+    if unit_uid is None:
+        return User.user_uid.in_(current)
+    offices = select(MasterOffice.stable_uid).where(MasterOffice.parent_department_uid == unit_uid)
+    return or_(User.department_uid == unit_uid, User.department_uid.in_(offices), User.office_scope_uid == unit_uid,
+               User.user_uid.in_(current.where(BusinessGrant.unit_uid == unit_uid)))
+
+
+def person_payload(user: User) -> dict:
+    return dict(user_uid=user.user_uid, username=user.username, display_name=user.display_name,
+                department_uid=user.department_uid or user.office_scope_uid, standing_duty=user.standing_duty)
+
+
+@router.get("/personnel")
+def find_personnel(db: Db, actor: People, project_uid: DepartmentUid | None = None, role: Role = "center",
+                   unit_uid: DepartmentUid | None = None, department_uid: DepartmentUid | None = None,
+                   search: str = ""):
+    project = project_for(db, project_uid)
+    if not business.can_grant(db, actor, project, role, unit_uid):
+        business.forbid()
+    query = select(User).where(User.is_active.is_(True), User.is_approved.is_(True),
+                              personnel_scope(db, actor, project, unit_uid))
+    if department_uid:
+        query = query.where(or_(User.department_uid == department_uid,
+                                User.department_uid.is_(None) & (User.office_scope_uid == department_uid)))
+    if term := search.strip()[:80]:
+        query = query.where(or_(User.username.icontains(term, autoescape=True),
+                                User.display_name.icontains(term, autoescape=True)))
+    return [person_payload(user) for user in db.scalars(query.order_by(User.display_name, User.id).limit(100))]
+
+
+@router.post("/invites", status_code=201)
+def scoped_invite(payload: InviteCreate, request: Request, db: Db, actor: People):
+    if (payload.role != "participant" or not payload.project_uid or not payload.project_role
+            or payload.standing_duty not in {None, "staff"}):
+        business.forbid()
+    project = project_for(db, payload.project_uid)
+    target = payload.project_unit_uid
+    if not business.can_grant(db, actor, project, payload.project_role, target):
+        business.forbid()
+    if actor.role != "admin" and not business.is_center(actor) and (not target or payload.department_uid != target):
+        business.forbid()
+    try:
+        invite, code = auth_service.create_invite(db, payload, actor)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_summary = "创建项目人员注册邀请"
+    request.state.audit_details = {"invite_uid": invite.invite_uid, "project_uid": payload.project_uid}
+    return {"code": code, "invite_uid": invite.invite_uid, "expires_at": invite.expires_at}
+
+
+def process_grants(db, project, actor, targets, confirm):
+    report = []
+    for user, role, unit_uid in targets:
+        item = dict(**person_payload(user), role=role, unit_uid=unit_uid)
+        if not user.is_active or not user.is_approved:
+            item.update(status="failed", reason="账号未启用或未批准。")
+        elif not business.can_grant(db, actor, project, role, unit_uid):
+            item.update(status="failed", reason="项目角色或责任范围超出授权。")
+        elif confirm:
+            _, created = business.add_grant(db, project, actor, user, role, unit_uid)
+            item["status"] = "granted" if created else "duplicate"
+        else:
+            existing = db.scalar(select(BusinessGrant.id).where(
+                BusinessGrant.user_uid == user.user_uid, BusinessGrant.project_id == (project.id if project else None),
+                BusinessGrant.role == role, BusinessGrant.unit_uid == unit_uid, BusinessGrant.revoked_at.is_(None),
+            ).limit(1))
+            item["status"] = "duplicate" if existing else "ready"
+        report.append(item)
+    if confirm:
+        db.commit()
+    return report
+
+
+@router.post("/grants/batch")
+def batch_grants(payload: BatchGrant, request: Request, db: Db, actor: People):
+    project = project_for(db, payload.project_uid, lock=payload.confirm)
+    if (project and project.archive_json) or not business.can_grant(db, actor, project, payload.role, payload.unit_uid):
+        business.forbid()
+    query = select(User).where(User.user_uid.in_(payload.user_uids),
+                               personnel_scope(db, actor, project, payload.unit_uid)).order_by(User.id)
+    rows = list(db.scalars(query.with_for_update() if payload.confirm else query))
+    report = process_grants(db, project, actor, [(user, payload.role, payload.unit_uid) for user in rows], payload.confirm)
+    found = {user.user_uid for user in rows}
+    report.extend(dict(user_uid=uid, status="failed", reason="该人员不存在或超出查询范围。")
+                  for uid in payload.user_uids if uid not in found)
+    request.state.audit_summary = "批量业务授权" if payload.confirm else "预览批量业务授权"
+    request.state.audit_details = {"project_uid": payload.project_uid, "role": payload.role, "count": len(report)}
+    return report
+
+
+@router.post("/grants/copy")
+def copy_grants(payload: CopyGrants, request: Request, db: Db, actor: People):
+    from app.services.access_scope import require_project
+
+    source = project_for(db, payload.source_project_uid)
+    target = project_for(db, payload.target_project_uid, lock=payload.confirm)
+    require_project(db, actor, source.id)
+    require_project(db, actor, target.id)
+    if source.id == target.id or target.archive_json:
+        raise HTTPException(status_code=400, detail="请选择另一个未结项的目标项目。")
+    query = select(BusinessGrant, User).join(User, User.user_uid == BusinessGrant.user_uid).where(
+        BusinessGrant.project_id == source.id, BusinessGrant.revoked_at.is_(None)).order_by(User.id, BusinessGrant.id)
+    rows = db.execute(query.with_for_update(of=User) if payload.confirm else query).all()
+    targets = [(user, grant.role, grant.unit_uid) for grant, user in rows
+               if business.can_grant(db, actor, source, grant.role, grant.unit_uid)]
+    request.state.audit_summary = "复制项目人员授权" if payload.confirm else "预览复制项目人员授权"
+    request.state.audit_details = {"source": source.project_uid, "target": target.project_uid, "count": len(targets)}
+    return process_grants(db, target, actor, targets, payload.confirm)
 
 
 @router.get("/grants")
@@ -102,7 +203,7 @@ def list_grants(db: Db, actor: People, project_uid: str | None = None):
     )
     result = []
     for row, user in rows:
-        can_manage = allowed(db, actor, project, row.role, row.unit_uid)
+        can_manage = business.can_grant(db, actor, project, row.role, row.unit_uid)
         if can_manage or business.roles(actor, project.id if project else None) & {"center", "team_lead"}:
             result.append(grant_read(row, user, can_revoke=can_manage))
     return result
@@ -121,20 +222,10 @@ def save_team(project_uid: str, payload: TeamName, request: Request, db: Db, act
 
 
 def save_grant(db: Session, project: Project | None, actor: User, user: User, payload: GrantScope):
+    db.refresh(user, with_for_update=True)
     if not user.is_active or not user.is_approved:
         raise HTTPException(status_code=400, detail="请先启用并批准该账号。")
-    project_id = project.id if project else None
-    # Lock the target account to serialize repeated grants, including the global grant.
-    db.scalar(select(User.id).where(User.id == user.id).with_for_update())
-    row = db.scalar(select(BusinessGrant).where(
-        BusinessGrant.project_id == project_id, BusinessGrant.user_uid == user.user_uid,
-        BusinessGrant.role == payload.role, BusinessGrant.unit_uid == payload.unit_uid,
-        BusinessGrant.revoked_at.is_(None),
-    ))
-    if row is None:
-        row = BusinessGrant(project_id=project_id, user_uid=user.user_uid,
-                            role=payload.role, unit_uid=payload.unit_uid, granted_by=actor.user_uid)
-        db.add(row)
+    row, _ = business.add_grant(db, project, actor, user, payload.role, payload.unit_uid)
     db.commit()
     db.refresh(row)
     return grant_read(row, user)
@@ -143,7 +234,7 @@ def save_grant(db: Session, project: Project | None, actor: User, user: User, pa
 @router.post("/grants")
 def post_grant(payload: GrantCreate, request: Request, db: Db, actor: People):
     project = project_for(db, payload.project_uid, lock=True)
-    if not allowed(db, actor, project, payload.role, payload.unit_uid):
+    if not business.can_grant(db, actor, project, payload.role, payload.unit_uid):
         business.forbid()
     user = auth_service.get_user_by_username(db, payload.username.strip().lower())
     if user is None:
@@ -156,12 +247,15 @@ def post_grant(payload: GrantCreate, request: Request, db: Db, actor: People):
 @router.post("/accounts")
 def post_account(payload: AccountCreate, request: Request, db: Db, actor: People):
     project = project_for(db, payload.project_uid, lock=True)
-    if not allowed(db, actor, project, payload.role, payload.unit_uid):
+    if not business.can_grant(db, actor, project, payload.role, payload.unit_uid):
+        business.forbid()
+    if payload.department_uid and payload.department_uid != payload.unit_uid and actor.role != "admin" and not business.is_center(actor):
         business.forbid()
     try:
         user = auth_service.create_user(db, UserCreate(
             username=payload.username, display_name=payload.display_name,
-            password=payload.password, role="participant",
+            password=payload.password, role="participant", department_uid=payload.department_uid or payload.unit_uid,
+            gender=payload.gender, phone=payload.phone, job_title=payload.job_title,
         ), commit=False)
         result = save_grant(db, project, actor, user, payload)
     except (IntegrityError, auth_service.DuplicateUsernameError, ValueError) as exc:
@@ -178,11 +272,16 @@ def revoke(grant_id: int, request: Request, db: Db, actor: People):
     if row is None:
         raise HTTPException(status_code=404, detail="授权记录不存在。")
     project = db.get(Project, row.project_id) if row.project_id is not None else None
-    if not allowed(db, actor, project, row.role, row.unit_uid):
+    if not business.can_grant(db, actor, project, row.role, row.unit_uid):
         business.forbid()
     if row.revoked_at is None:
         row.revoked_at = datetime.now(timezone.utc)
         row.revoked_by = actor.user_uid
+        from app.services.collaboration import notify
+
+        user = auth_service.get_user_by_uid(db, row.user_uid)
+        if user is not None:
+            notify(db, [user], "grant_removed", project.project_uid if project else user.user_uid, row.id)
         db.commit()
     request.state.audit_summary = "撤销调查业务授权"
     request.state.audit_details = {"grant_id": grant_id}

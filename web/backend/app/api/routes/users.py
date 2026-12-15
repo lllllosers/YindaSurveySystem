@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.dependencies.auth import require_permission
@@ -18,6 +18,7 @@ from app.schemas.auth import (
     UserUpdate,
 )
 from app.services import auth_service
+from app.services import personnel_roster
 
 
 router = APIRouter(prefix="/users", tags=["Users"])
@@ -39,6 +40,7 @@ def to_user_read(user: User) -> UserRead:
         office_scope_uid=user.office_scope_uid,
         last_login_at=user.last_login_at,
         created_at=user.created_at,
+        **auth_service.profile_values(user),
     )
 
 
@@ -55,6 +57,8 @@ def to_invite_read(row) -> InviteRead:
         revoked_at=row.revoked_at,
         created_by_username=row.created_by_username,
         created_at=row.created_at,
+        department_uid=row.department_uid, standing_duty=row.standing_duty, project_uid=row.project_uid,
+        project_role=row.project_role, project_unit_uid=row.project_unit_uid,
     )
 
 
@@ -68,6 +72,26 @@ def require_user(db: Session, user_uid: str) -> User:
 @router.get("", response_model=list[UserRead])
 def get_users(_: AdminUser, db: DbSession):
     return [to_user_read(user) for user in auth_service.list_users(db)]
+
+
+@router.get("/roster-template")
+def roster_template(_: AdminUser):
+    return Response(personnel_roster.template(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="personnel-roster.xlsx"'})
+
+
+@router.post("/roster")
+async def roster_import(request: Request, _: AdminUser, db: DbSession, file: UploadFile = File(...), confirm: bool = False):
+    data = await file.read(1024**2 + 1)
+    if len(data) > 1024**2 or not (file.filename or "").lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="请选择不超过 1 MiB 的 .xlsx 名册。")
+    try:
+        rows = personnel_roster.import_rows(db, data, confirm)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.state.audit_summary = "导入人员名册" if confirm else "预览人员名册"
+    request.state.audit_details = {"rows": len(rows)}
+    return rows
 
 
 @router.post(
@@ -87,11 +111,11 @@ def post_user(payload: UserCreate, _: AdminUser, db: DbSession):
 def batch_approve_users(
     payload: UserBatchApprove,
     request: Request,
-    _: AdminUser,
+    actor: AdminUser,
     db: DbSession,
 ):
     try:
-        users = auth_service.approve_pending_users(db, payload)
+        users = auth_service.approve_pending_users(db, payload, actor)
     except (auth_service.PendingApprovalError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     request.state.audit_summary = "批量审核并启用注册账户"

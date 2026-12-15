@@ -546,6 +546,11 @@ def submit_entry(db: Session, row: OnlineSurveyEntry, project: Project, actor: U
         "stages": stages, "decisions": [], "snapshot": snapshot(row),
     }]
     row.review_notes = None
+    task = db.scalar(select(SurveyTask).where(SurveyTask.task_uid == row.task_uid))
+    if task is not None:
+        from app.services.collaboration import entry_event
+
+        entry_event(db, row, task, project, submitted=True)
     db.commit()
     db.refresh(row)
     return row
@@ -633,6 +638,9 @@ def review_entry(db: Session, row: OnlineSurveyEntry, task: SurveyTask, project:
         row.status = "imported"
         row.review_stage = None
         row.imported_at = now
+    from app.services.collaboration import entry_event
+
+    entry_event(db, row, task, project)
     db.commit()
 
 

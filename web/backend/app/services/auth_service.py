@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.models.business import BusinessGrant
 from app.models.auth import AuthSession, RegistrationInvite, User
-from app.models.master_data import MasterOffice
+from app.models.master_data import MasterDepartment, MasterOffice
+from app.models.project import Project
 from app.models.online_entry import OnlineSurveyEntry
 from app.models.result_submission import ResultSubmission
 from app.models.survey_task import SurveyTask
@@ -93,6 +94,37 @@ def validated_office_scope(db: Session, role: str, office_uid: str | None) -> st
     return office_uid
 
 
+def validate_department(db: Session, uid: str | None) -> str | None:
+    if uid and not any(db.scalar(select(model.id).where(model.stable_uid == uid)) is not None
+                       for model in (MasterDepartment, MasterOffice)):
+        raise ValueError("请选择已存在的所属部门。")
+    return uid
+
+
+def departments(db: Session) -> list[dict]:
+    return [dict(uid=row.stable_uid, name=row.name, kind=kind)
+            for model, kind in ((MasterDepartment, "department"), (MasterOffice, "office"))
+            for row in db.scalars(select(model).where(model.status == "active").order_by(model.sort_order, model.name))]
+
+
+def profile_values(row) -> dict:
+    return {name: getattr(row, name) for name in
+            ("gender", "department_uid", "job_title", "phone", "standing_duty", "requested_duty")}
+
+
+def policy_project(db: Session, actor: User, policy):
+    from app.services import business
+
+    if not policy.project_uid and not policy.project_role and not policy.project_unit_uid:
+        return None
+    project = db.scalar(select(Project).where(Project.project_uid == policy.project_uid,
+                                              Project.managed.is_(True)).with_for_update())
+    if (project is None or project.archive_json or not policy.project_role or not actor.is_active
+            or not actor.is_approved or not business.can_grant(db, actor, project, policy.project_role, policy.project_unit_uid)):
+        raise ValueError("目标项目、角色或责任范围未获授权。")
+    return project
+
+
 def create_user(db: Session, payload: UserCreate, *, commit: bool = True) -> User:
     if get_user_by_username(db, payload.username) is not None:
         raise DuplicateUsernameError("Username already exists.")
@@ -104,6 +136,9 @@ def create_user(db: Session, payload: UserCreate, *, commit: bool = True) -> Use
         role=payload.role,
         is_active=payload.is_active,
         office_scope_uid=validated_office_scope(db, payload.role, payload.office_scope_uid),
+        department_uid=validate_department(db, payload.department_uid),
+        gender=payload.gender, phone=payload.phone, job_title=payload.job_title,
+        standing_duty=payload.standing_duty,
     )
     db.add(user)
     if commit:
@@ -134,15 +169,28 @@ def register_user(db: Session, payload: RegisterRequest) -> User:
         username=payload.username,
         display_name=payload.display_name,
         password_hash=hash_password(payload.password),
-        role=invite.role if invite else "viewer",
+        role=invite.role if invite else "participant",
         is_active=invite is not None,
         is_approved=invite is not None,
         office_scope_uid=invite.office_scope_uid if invite else None,
+        department_uid=validate_department(db, (invite.department_uid if invite else None) or payload.department_uid),
+        gender=payload.gender, phone=payload.phone, job_title=payload.job_title,
+        requested_duty=payload.requested_duty if invite is None else None,
+        standing_duty=invite.standing_duty if invite else None,
     )
     db.add(user)
-    if invite is not None:
-        invite.used_count += 1
     try:
+        if invite is not None:
+            if invite.project_uid or invite.project_role:
+                from app.services import business
+
+                issuer = get_user_by_username(db, invite.created_by_username)
+                if issuer is None:
+                    raise InvalidInviteError("发放人账号已不存在，请联系管理员重新发放邀请。")
+                project = policy_project(db, issuer, invite)
+                db.flush()
+                business.add_grant(db, project, issuer, user, invite.project_role, invite.project_unit_uid)
+            invite.used_count += 1
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -152,6 +200,7 @@ def register_user(db: Session, payload: RegisterRequest) -> User:
 
 
 def create_invite(db: Session, payload: InviteCreate, actor: User) -> tuple[RegistrationInvite, str]:
+    policy_project(db, actor, payload)
     code = "YD-" + secrets.token_urlsafe(24)
     row = RegistrationInvite(
         code_hash=sha256(code.encode("utf-8")).hexdigest(),
@@ -162,6 +211,9 @@ def create_invite(db: Session, payload: InviteCreate, actor: User) -> tuple[Regi
         max_uses=payload.max_uses,
         expires_at=utcnow() + timedelta(days=payload.valid_days),
         created_by_username=actor.username,
+        department_uid=validate_department(db, payload.department_uid),
+        standing_duty=payload.standing_duty, project_uid=payload.project_uid, project_role=payload.project_role,
+        project_unit_uid=payload.project_unit_uid,
     )
     db.add(row)
     db.commit()
@@ -212,6 +264,11 @@ def update_user(
         values["display_name"] = values["display_name"].strip()
 
     next_role = values.get("role") or user.role
+    for key in ("role", "display_name", "is_active"):
+        if values.get(key) is None:
+            values.pop(key, None)
+    if "department_uid" in values:
+        validate_department(db, values["department_uid"])
     next_office = values.get("office_scope_uid", user.office_scope_uid)
     values["office_scope_uid"] = validated_office_scope(db, next_role, next_office)
 
@@ -265,9 +322,14 @@ def _pending_users(db: Session, payload: PendingUserSelection) -> list[User]:
     return [by_uid[uid] for uid in payload.user_uids]
 
 
-def approve_pending_users(db: Session, payload: UserBatchApprove) -> list[User]:
+def approve_pending_users(db: Session, payload: UserBatchApprove, actor: User) -> list[User]:
+    from app.services import business
+
+    project = policy_project(db, actor, payload)
     rows = _pending_users(db, payload)
     office_scope_uid = validated_office_scope(db, payload.role, payload.office_scope_uid)
+    if "department_uid" in payload.model_fields_set:
+        validate_department(db, payload.department_uid)
     for user in rows:
         user.role = payload.role
         user.is_approved = True
@@ -275,6 +337,11 @@ def approve_pending_users(db: Session, payload: UserBatchApprove) -> list[User]:
         user.office_scope_uid = office_scope_uid
         user.failed_login_count = 0
         user.locked_until = None
+        if "department_uid" in payload.model_fields_set:
+            user.department_uid = payload.department_uid
+        user.standing_duty = payload.standing_duty
+        if project:
+            business.add_grant(db, project, actor, user, payload.project_role, payload.project_unit_uid)
     db.commit()
     return rows
 

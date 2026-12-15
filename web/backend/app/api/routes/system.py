@@ -15,6 +15,8 @@ from app.models.result_submission import ResultSubmission
 from app.models.survey_task import SurveyTask
 from app.services.master_data_service import get_snapshot
 from app.services import access_scope, business
+from web.branding import product_version
+from app.services.survey_task_service import load_form_contract
 
 
 router = APIRouter(tags=["System"])
@@ -108,6 +110,8 @@ def overview(user: OverviewReader, db: DbSession) -> dict:
 
     return {
         "product_version": "V1.2.0",
+        "form_contract_version": load_form_contract()[1],
+        "web_version": product_version(),
         "web_stage": "中心业务版",
         "task_protocol": ".ydtask V3",
         "result_protocol": ".ydresult 2.2",

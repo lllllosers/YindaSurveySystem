@@ -1,5 +1,6 @@
 from app.db.base_class import Base
 from app.models.audit import AuditEvent
+from app.models.notice import BusinessNotice
 from app.models.business import BusinessGrant
 from app.models.delivery import FormalVersion, HandoverRecord, HandoverRun
 from app.models.auth import AuthSession, RegistrationInvite, User
@@ -31,6 +32,7 @@ __all__ = [
     "RegistrationInvite",
     "AuditEvent",
     "BusinessGrant",
+    "BusinessNotice",
     "FormalVersion",
     "HandoverRecord",
     "HandoverRun",

@@ -27,7 +27,11 @@ from app.schemas.auth import (
     LoginRequest,
     LoginResponse,
     RegisterRequest,
+    SelfProfile,
 )
+from sqlalchemy import select
+from sqlalchemy.orm import object_session
+from app.models.project import Project
 from app.services import auth_service, business
 from app.services.security import (
     verify_password,
@@ -57,6 +61,10 @@ def user_payload(
     user: User,
 ) -> AuthMeResponse:
     assignments = business.grants(user)
+    db = object_session(user)
+    projects = {row.id: row for row in db.scalars(select(Project).where(
+        Project.id.in_([grant.project_id for grant in assignments if grant.project_id is not None])
+    ))} if db is not None and assignments else {}
     return AuthMeResponse(
         user_uid=user.user_uid,
         username=user.username,
@@ -68,6 +76,9 @@ def user_payload(
         created_at=user.created_at,
         permissions=sorted(business.permissions(user, assignments)),
         business_roles=sorted({row.role for row in assignments}),
+        **auth_service.profile_values(user),
+        assignments=[dict(role=row.role, unit_uid=row.unit_uid, project_uid=projects[row.project_id].project_uid,
+                          project_name=projects[row.project_id].name) for row in assignments if row.project_id in projects],
     )
 
 
@@ -190,7 +201,7 @@ def register(
             status_code=status.HTTP_409_CONFLICT,
             detail="Username already exists.",
         ) from exc
-    except auth_service.InvalidInviteError as exc:
+    except (auth_service.InvalidInviteError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     request.state.audit_summary = "受邀用户注册并启用" if user.is_active else "新用户提交注册申请"
@@ -209,6 +220,26 @@ def me(
     user: CurrentUser,
 ):
     return user_payload(user)
+
+
+@router.get("/registration-departments")
+def registration_departments(db: DbSession):
+    return auth_service.departments(db) if settings.effective_registration_mode != "closed" else []
+
+
+@router.get("/departments")
+def profile_departments(_: CurrentUser, db: DbSession):
+    return auth_service.departments(db)
+
+
+@router.patch("/me", response_model=AuthMeResponse)
+def patch_me(payload: SelfProfile, db: DbSession, context: CurrentContext, request: Request):
+    if not auth_service.verify_csrf_token(context.session, request.headers.get("X-CSRF-Token")):
+        raise HTTPException(status_code=403, detail="Invalid CSRF token.")
+    for key, value in payload.model_dump(exclude_unset=True).items():
+        setattr(context.user, key, value)
+    db.commit()
+    return user_payload(context.user)
 
 
 @router.get(

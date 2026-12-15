@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   DataAnalysis,
@@ -11,14 +11,41 @@ import {
   EditPen,
   Tickets,
   UserFilled,
+  Bell,
 } from "@element-plus/icons-vue";
 
 import { businessRoleLabels } from "../api/business";
+import { listNotices, markRead, type Notice } from "../api/collaboration";
 import { useAuthStore } from "../stores/auth";
 
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
+const notices = ref<Notice[]>([]);
+const unread = ref(0);
+const noticeError = ref(false);
+let poll: number | undefined;
+
+async function refreshNotices() {
+  if (!auth.isAuthenticated) return;
+  try {
+    const response = await listNotices();
+    notices.value = response.items;
+    unread.value = response.unread;
+    noticeError.value = false;
+  } catch { noticeError.value = true; }
+}
+
+async function readNotice(row?: Notice) {
+  try { if (!row || !row.read) await markRead(row?.id); }
+  catch { noticeError.value = true; }
+  if (row) await router.push(row.path);
+  await refreshNotices();
+}
+
+onMounted(() => { void refreshNotices(); poll = window.setInterval(refreshNotices, 60000); });
+onUnmounted(() => window.clearInterval(poll));
+watch(() => route.fullPath, refreshNotices);
 const anyPermission = (...permissions: string[]) => permissions.some((permission) => auth.hasPermission(permission));
 const canManageTeam = computed(() => auth.user?.business_roles?.some((role) => role === 'center' || role === 'team_lead'));
 
@@ -136,6 +163,18 @@ async function logout() {
           </div>
         </div>
 
+        <div class="account-actions">
+        <el-popover trigger="click" placement="bottom-end" :width="360" @show="refreshNotices">
+          <template #reference><el-badge :value="unread" :hidden="!unread" :max="99"><el-button :icon="Bell" circle aria-label="站内消息" /></el-badge></template>
+          <div class="notice-heading"><strong>站内消息</strong><el-button link type="primary" :disabled="!unread" @click="readNotice()">全部标为已读</el-button></div>
+          <el-alert v-if="noticeError" title="消息暂时无法更新，请稍后刷新" type="warning" :closable="false" />
+          <el-empty v-else-if="!notices.length" description="暂无消息" :image-size="56" />
+          <div v-else class="notice-list">
+            <button v-for="row in notices" :key="row.id" type="button" :class="{ unread: !row.read }" @click="readNotice(row)">
+              <span>{{ row.title }}</span><small>{{ new Date(row.created_at).toLocaleString('zh-CN') }}</small>
+            </button>
+          </div>
+        </el-popover>
         <el-dropdown>
           <div class="user-menu">
             <div class="user-avatar">
@@ -149,10 +188,12 @@ async function logout() {
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item disabled>{{ auth.user?.username }}</el-dropdown-item>
+              <el-dropdown-item @click="router.push('/profile')">个人中心</el-dropdown-item>
               <el-dropdown-item divided @click="logout">退出登录</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
+        </div>
       </el-header>
 
       <el-main class="content">
@@ -161,3 +202,13 @@ async function logout() {
     </el-container>
   </el-container>
 </template>
+
+<style scoped>
+.account-actions, .notice-heading { display: flex; align-items: center; gap: 16px; }
+.notice-heading { justify-content: space-between; padding-bottom: 6px; }
+.notice-list { max-height: 360px; overflow: auto; }
+.notice-list button { width: 100%; display: grid; gap: 4px; border: 0; border-bottom: 1px solid #e3eaf2; background: #fff; padding: 10px 8px; color: #263a56; text-align: left; cursor: pointer; }
+.notice-list button.unread { border-left: 3px solid #156bc2; background: #f1f7ff; font-weight: 600; }
+.notice-list button:hover { background: #e8f3ff; }
+.notice-list small { color: #506380; font-weight: 400; }
+</style>

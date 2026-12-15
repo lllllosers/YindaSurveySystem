@@ -335,6 +335,11 @@ def update_assignee(task_uid: str, payload: TaskAssigneeUpdate, request: Request
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if row.assignee_user_uid != previous and row.status != "draft":
+        from datetime import datetime
+        from app.services.collaboration import task_event
+
+        task_event(db, row, project, "reassigned", datetime.now().isoformat())
     db.commit()
     request.state.audit_summary = "调整任务指定办理人员"
     request.state.audit_details = {"task_uid": task_uid, "previous_user_uid": previous,

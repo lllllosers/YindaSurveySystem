@@ -61,7 +61,7 @@ class SetupWizard(QWizard):
                 button = QPushButton("选择文件夹")
                 def choose():
                     value = QFileDialog.getExistingDirectory(self, label, edit.text(),
-                                                             QFileDialog.ShowDirsOnly | QFileDialog.DontUseNativeDialog)
+                                                             QFileDialog.ShowDirsOnly)
                     if value:
                         edit.setText(value)
                 button.clicked.connect(choose)

@@ -120,6 +120,7 @@ def main():
     form_contract_sha256 = hashlib.sha256(form_contract.read_bytes()).hexdigest()
     server += [
         "--add-data", f"{migration_assets}{os.pathsep}alembic",
+        "--add-data", f"{gui_assets / 'build-info.json'}{os.pathsep}assets",
         "--add-data", f"{WEB / 'backend' / 'alembic.ini'}{os.pathsep}.",
         "--add-data", f"{WEB / 'frontend' / 'dist'}{os.pathsep}frontend",
         "--add-data", f"{ROOT / 'shared' / 'master_data' / 'official_master_contract.json'}{os.pathsep}shared/master_data",

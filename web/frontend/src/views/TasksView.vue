@@ -464,7 +464,7 @@ async function correctTask(task: SurveyTaskDetail, reopen: boolean) {
   } catch (error) { if (error !== "cancel" && error !== "close") showError(error); }
 }
 
-async function showDetail(task: SurveyTask) {
+async function showDetail(task: Pick<SurveyTask, "task_uid">) {
   try {
     detail.value = await getSurveyTask(task.task_uid);
     detailVisible.value = true;
@@ -502,6 +502,7 @@ async function reassign(task: SurveyTaskDetail) {
 }
 
 onMounted(loadAll);
+watch(() => route.query.task_uid, (uid) => { if (typeof uid === "string") void showDetail({ task_uid: uid }); }, { immediate: true });
 </script>
 
 <template>

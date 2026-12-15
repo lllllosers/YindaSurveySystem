@@ -28,8 +28,7 @@ PHASES = {
 
 
 def save_diagnostics(parent, home):
-    name, _ = QFileDialog.getSaveFileName(parent, "保存脱敏诊断", "Web中心诊断.json", "诊断报告 (*.json)",
-                                         options=QFileDialog.DontUseNativeDialog)
+    name, _ = QFileDialog.getSaveFileName(parent, "保存脱敏诊断", "Web中心诊断.json", "诊断报告 (*.json)")
     if not name:
         return
     try:

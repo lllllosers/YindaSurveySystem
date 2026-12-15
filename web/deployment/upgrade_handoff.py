@@ -130,13 +130,19 @@ def history(config):
 @exclusive_maintenance
 def cleanup_finished(home):
     config = DeploymentConfig.load(home)
+    if status(config).get("phase") not in UPGRADE_TERMINAL:
+        return
     for record in history(config):
         if record.get("service_pending"):
             continue
         work = paths(config, record)
         scratch = config.install_root / (".upgrade-" + record["token"])
         temporary = [work / "worker", work / "target"]
-        if safe_path(scratch, missing=True) is not None:
+        if record["phase"] == "committed":
+            # A committed upgrade cannot roll back. Keep its verified safety
+            # backup and history under data, and free its program snapshots.
+            temporary.append(scratch)
+        elif safe_path(scratch, missing=True) is not None:
             temporary.extend(path for path in scratch.iterdir() if
                              path.name.startswith(("incoming-", "discard-", "release-")) or path.name == "suppressed")
         for path in temporary:
