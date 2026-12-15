@@ -4,6 +4,8 @@ Web Center 使用 Vue、FastAPI 与 PostgreSQL，负责中心任务、在线录�
 
 ## 开发和验证
 
+B06-B1—B7 已接受，v0.10.0-rc.3 已获准甲方业务试用。B06-C 进入甲方部署及实际业务试用。[版本身份、分发范围及验证边界](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#b06-b-正式收口及-rc3-业务试用放行)
+
 ### 人员与协同体验
 
 迁移 `20261215_0218` 新增可空人员资料和站内消息，保留旧账号、密码、角色及项目授权。沿用 `yinda_b05a_demo` 和 [8848 模拟环境](http://127.0.0.1:8848)。使用 `b05a_admin` 查看「用户与权限」和「中心权限」，使用 `b05a_center` 查看项目人员、专班及批量授权，以 `b05a_dept`、`b05a_surveyor` 查看任务待办和站内消息。账号右上角提供个人中心。
@@ -69,7 +71,7 @@ Desktop V1.2.2 使用 SQLite backup API 生成单独的数据库备份。原始�
 
 ## Windows 试用交付和运维
 
-当前试用交付为 [`web-v0.9.2`](https://github.com/lllllosers/YindaSurveySystem/tree/web-v0.9.2)，支持从 v0.9.0 直接升级和全新安装。2026-12-07，本机及甲方升级、甲方本办公室和跨办公室访问均通过模拟数据试用验收，正式生产需另行放行。`web-v0.9.0` 为历史试用版。`web-v0.9.1` 已撤回并停止分发，原包与故障记录归档保留。[试用指南](../docs/web/USER_TRIAL_GUIDE.md) · [交付资产及验收证据](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#05-a3-v092-试用验收及阶段收口)
+甲方部署基线为 [`web-v0.9.2`](https://github.com/lllllosers/YindaSurveySystem/tree/web-v0.9.2)，支持从 v0.9.0 直接升级和全新安装。2026-12-07，本机及甲方升级、甲方本办公室和跨办公室访问均通过该版本的模拟数据试用验收。`web-v0.9.0` 为历史试用版。`web-v0.9.1` 已撤回并停止分发，原包与故障记录归档保留。[v0.9.2 交付资产及验收证据](../docs/web/SERVER_CONSOLE_V1_ACCEPTANCE.md#05-a3-v092-试用验收及阶段收口)
 
 唯一正式部署路线是长期运行的 Windows 电脑、独立 PostgreSQL 17、以 LocalService 运行的 WinSW 后台服务和统一图形控制台。使用冻结包根目录的 `引大调查Web中心.exe` 管理。正式持久化目录直接包含 `config/`、`storage/`、`backups/`、`logs/` 和 `packages/`。候选包使用独立 Windows x64 Python 3.12 构建环境、官方 WinSW 2.12.0 x64 及许可证。生成前端 `dist` 后执行唯一构建入口 `web/build_formal_windows.py --winsw <WinSW-x64.exe>`。源码交付、便携构建及旧控制台兼容构建命令已退役。[部署操作说明](../docs/web/SERVER_CONSOLE_V1.md)
 
